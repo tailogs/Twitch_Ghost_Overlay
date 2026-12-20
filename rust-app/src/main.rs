@@ -1,0 +1,158 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+//! Twitch Ghost Overlay — Rust rewrite.
+//!
+//! The process contains four independent execution contexts:
+//! 1. Tokio network runtime (IRC + HTTP),
+//! 2. eframe/egui UI thread (overlay + control panel),
+//! 3. tray thread with its own Win32 message pump,
+//! 4. short-lived worker callbacks from egui texture loading.
+//! None of them blocks another one, and shutdown is cooperative.
+
+mod app;
+mod config;
+mod http;
+mod i18n;
+mod irc;
+mod irc_handlers;
+mod irc_parse;
+mod log;
+mod model;
+mod overlay;
+mod sanitize;
+mod stats;
+mod tray;
+
+use eframe::egui::ViewportBuilder;
+use model::{AppHandle, ControlCommand};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+fn main() -> eframe::Result<()> {
+    log::init_tracing();
+    config::ensure_dirs();
+
+    let mut overlay_config = config::load::<config::OverlayConfig>(config::OVERLAY_CONFIG_FILE);
+    overlay_config.clamp();
+    let mut app_state = config::load::<config::AppState>(config::APP_STATE_FILE);
+    app_state.clamp();
+    let mut filters = config::load::<config::FiltersConfig>(config::FILTERS_CONFIG_FILE);
+    filters.clamp();
+    let mut alerts = config::load::<config::AlertsConfig>(config::ALERTS_CONFIG_FILE);
+    alerts.clamp();
+
+    let (event_tx, event_rx) = mpsc::channel(256);
+    let (command_tx, command_rx) = mpsc::channel(64);
+    let (irc_tx, irc_rx) = mpsc::channel(64);
+    let (http_tx, http_rx) = mpsc::channel(64);
+
+    let handle = AppHandle {
+        shutdown: Arc::new(AtomicBool::new(false)),
+        control_visible: Arc::new(AtomicBool::new(true)),
+        events: event_tx,
+        commands: command_tx,
+        state: Arc::new(Mutex::new(model::SharedState::new(
+            overlay_config.clone(),
+            app_state,
+            filters,
+            alerts,
+        ))),
+        logs: Arc::new(Mutex::new(log::LogBuffer::new())),
+        ui_ctx: Arc::new(Mutex::new(None)),
+        overlay_ctx: Arc::new(Mutex::new(None)),
+    };
+
+    log::log(&handle.logs, log::Level::Info, "program started");
+
+    let network_handle = handle.clone();
+    let _network_thread = std::thread::Builder::new()
+        .name("network".to_owned())
+        .spawn(move || run_network(network_handle, command_rx, irc_tx, irc_rx, http_tx, http_rx));
+
+    tray::spawn(handle.clone());
+
+    let viewport = ViewportBuilder::default()
+        .with_title("Twitch Ghost Overlay")
+        .with_inner_size(egui::vec2(
+            overlay_config.width as f32,
+            overlay_config.height as f32,
+        ))
+        .with_position(egui::pos2(
+            overlay_config.x as f32,
+            overlay_config.y as f32,
+        ))
+        .with_transparent(true)
+        .with_decorations(false)
+        .with_taskbar(false)
+        .with_window_level(egui::viewport::WindowLevel::AlwaysOnTop);
+
+    let options = eframe::NativeOptions {
+        viewport,
+        vsync: true,
+        ..Default::default()
+    };
+
+    let ui_handle = handle.clone();
+    eframe::run_native(
+        "Twitch Ghost Overlay",
+        options,
+        Box::new(move |cc| {
+            Ok(Box::new(app::OverlayApp::new(
+                cc,
+                ui_handle,
+                event_rx,
+            )) as Box<dyn eframe::App>)
+        }),
+    )
+}
+
+fn run_network(
+    handle: AppHandle,
+    mut commands: mpsc::Receiver<ControlCommand>,
+    irc_tx: mpsc::Sender<ControlCommand>,
+    irc_rx: mpsc::Receiver<ControlCommand>,
+    http_tx: mpsc::Sender<ControlCommand>,
+    http_rx: mpsc::Receiver<ControlCommand>,
+) {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("network-worker")
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            log::log(
+                &handle.logs,
+                log::Level::Error,
+                format!("cannot start network runtime: {}", error),
+            );
+            return;
+        }
+    };
+
+    runtime.block_on(async move {
+        let irc_handle = handle.clone();
+        let http_handle = handle.clone();
+        tokio::spawn(async move { irc::run(irc_handle, irc_rx).await });
+        tokio::spawn(async move { http::run(http_handle, http_rx).await });
+
+        while let Some(command) = commands.recv().await {
+            let stop = matches!(command, ControlCommand::Stop);
+            let result = match command {
+                ControlCommand::Connect(_) | ControlCommand::Disconnect | ControlCommand::Stop => {
+                    irc_tx.send(command).await
+                }
+                ControlCommand::Translate { .. }
+                | ControlCommand::FetchEmote { .. }
+                | ControlCommand::FetchAlert { .. } => http_tx.send(command).await,
+            };
+            if result.is_err() || stop {
+                break;
+            }
+        }
+
+        let _ = irc_tx.send(ControlCommand::Stop).await;
+        let _ = http_tx.send(ControlCommand::Stop).await;
+    });
+}

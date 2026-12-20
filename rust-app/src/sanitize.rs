@@ -1,0 +1,472 @@
+//! Input sanitising, chat commands, profanity filtering and IRC tag parsing.
+//!
+//! Everything in this module is pure and total: no panic, no unwrap, no I/O.
+
+use regex::Regex;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const KNOWN_BOTS: &[&str] = &[
+    "nightbot", "streamelements", "streamlabs", "moobot", "fossabot", "wizebot",
+    "sery_bot", "soundalerts", "stay_hydrated_bot", "commanderroot", "logviewer",
+    "kofistreambot", "pretzelrocks", "creatisbot", "botrixoficial", "own3d",
+    "tangiabot", "slanderbot",
+];
+
+const MAX_MSG_LEN: usize = 500;
+const MAX_WORD_LEN: usize = 60;
+const MAX_USERNAME_LEN: usize = 25;
+const MAX_EMOTES_COUNT: usize = 50;
+const MAX_REPEAT_RUN: usize = 8;
+
+static URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
+static IP_RE: OnceLock<Option<Regex>> = OnceLock::new();
+static PROFANITY_RE: OnceLock<Option<Regex>> = OnceLock::new();
+static MENTION_RE: OnceLock<Option<Regex>> = OnceLock::new();
+static WORD_RE: OnceLock<Option<Regex>> = OnceLock::new();
+
+fn cached(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'static Regex> {
+    cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
+}
+
+const URL_PATTERN: &str = r"(?i)\b(?:https?://|ftp://|//)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|ru|net|org|io|gg|tv|me|co|uk|de|fr|jp|cn|xyz|site|online|club|info|biz|live|stream|watch|bit\.ly|t\.co|goo\.gl|tinyurl)(?:/[^\s]*)?";
+const IP_PATTERN: &str = r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b";
+const PROFANITY_PATTERN: &str = concat!(
+    r"(?i)\b(?:",
+    r"(?:[хx][уy][ёеeийяю])|(?:[хx][уy][йяию])|(?:[пp][иieё][зz3][дd])",
+    r"|(?:[бb6][лl][яыаеёию][дdтt])|(?:[бb6][лl][яь])|(?:[еe][бb6][аaуыоёлнт])",
+    r"|(?:[ёе][бb6][аaуыоёлнтиь])|(?:[сsc][уy][чк][аоиьея])|(?:[сsc][рr][аa][нт])",
+    r"|(?:[мm][уy][дd][аоиьея])|(?:[дd][еe][рr][ьъ][мm])|(?:[жж][оo][пp][аоуые])",
+    r"|(?:[гg][аa][нn][дd][оo][нn])|(?:[зz3][аa][лl][уy][пp])|(?:[пp][иieё][дd][аa][рr])",
+    r"|(?:[пp][еe][дd][иieё][кk])|(?:[шш][лl][юy][хx])|(?:[шш][аa][лl][аa][вв])",
+    r"|(?:[дd][рr][оo][чч])|(?:[тt][рr][аa][хx])|(?:[нn][аa][хx][уy])",
+    r"|(?:f+[uü]+c+k+)|(?:f+[uü]+k+)|(?:s+h+[i1]+t+)|(?:b+[i1]+t+c+h+)",
+    r"|(?:a+s+s+h+[o0]+l+e+)|(?:c+[uü]+n+t+)|(?:d+[i1]+c+k+)|(?:c+[o0]+c+k+)",
+    r"|(?:p+[uü]+s+s+[yie]+)|(?:w+h+[o0]+r+e+)|(?:n+[i1]+g+g+)|(?:f+a+g+)",
+    r"|(?:d+a+m+n+)|(?:b+[o0]+l+l+[o0]+c+k+)|(?:w+a+n+k+)|(?:t+w+a+t+)",
+    r"|(?:p+r+[i1]+c+k+)",
+    r")[a-zA-Zа-яА-ЯёЁ]*\b",
+);
+
+fn is_forbidden_char(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+        return true;
+    }
+    matches!(cp,
+        0x200B..=0x200F | 0x202A..=0x202E | 0x2066..=0x2069 |
+        0xFFF0..=0xFFFF | 0xE0000..=0xE007F | 0xFE00..=0xFE0F |
+        0x034F | 0x00AD | 0xFEFF | 0x7F
+    )
+}
+
+pub fn remove_forbidden_chars(text: &str) -> String {
+    text.chars().filter(|c| !is_forbidden_char(*c)).collect()
+}
+
+pub fn sanitize_username(username: &str) -> String {
+    let clean: String = username
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(MAX_USERNAME_LEN)
+        .collect();
+    if clean.is_empty() {
+        "unknown".to_owned()
+    } else {
+        clean
+    }
+}
+
+pub fn sanitize_color(color: &str) -> String {
+    let trimmed = color.trim();
+    if trimmed.len() == 7
+        && trimmed.starts_with('#')
+        && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return trimmed.to_owned();
+    }
+    if trimmed.len() == 4 && trimmed.starts_with('#') && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+        let chars: Vec<char> = trimmed.chars().collect();
+        return format!("#{0}{0}{1}{1}{2}{2}", chars[1], chars[2], chars[3]);
+    }
+    "#9146FF".to_owned()
+}
+
+/// Mask URLs and IP addresses so the overlay never displays live links.
+pub fn mask_links(text: &str) -> String {
+    let mut result = text.to_owned();
+    if let Some(re) = cached(&URL_RE, URL_PATTERN) {
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let domain = whole
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_start_matches("ftp://")
+                    .trim_start_matches("//")
+                    .split(&['/', '?', '#', ' '][..])
+                    .next()
+                    .unwrap_or("")
+                    .trim_start_matches("www.");
+                let mut domain = domain.to_owned();
+                if domain.chars().count() > 30 {
+                    domain = domain.chars().take(27).collect::<String>() + "...";
+                }
+                if domain.is_empty() {
+                    "[🔗 ссылка]".to_owned()
+                } else {
+                    format!("[🔗 {}]", domain)
+                }
+            })
+            .into_owned();
+    }
+    if let Some(re) = cached(&IP_RE, IP_PATTERN) {
+        result = re.replace_all(&result, "[IP скрыт]").into_owned();
+    }
+    result
+}
+
+/// Collapse runs of 8+ identical characters: "aaaaaaaaaa" -> "a×10".
+pub fn collapse_repeats(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last: Option<char> = None;
+    let mut run: usize = 0;
+    for c in text.chars() {
+        if Some(c) == last {
+            run += 1;
+        } else {
+            if run >= MAX_REPEAT_RUN {
+                if let Some(prev) = last {
+                    out.push(prev);
+                    out.push_str(&format!("×{}", run + 1));
+                }
+            } else {
+                for _ in 0..run {
+                    if let Some(prev) = last {
+                        out.push(prev);
+                    }
+                }
+            }
+            last = Some(c);
+            run = 1;
+        }
+    }
+    if run >= MAX_REPEAT_RUN {
+        if let Some(prev) = last {
+            out.push(prev);
+            out.push_str(&format!("×{}", run));
+        }
+    } else {
+        for _ in 0..run {
+            if let Some(prev) = last {
+                out.push(prev);
+            }
+        }
+    }
+    out
+}
+
+fn truncate_words(text: &str) -> String {
+    text.split(' ')
+        .map(|word| {
+            if word.chars().count() > MAX_WORD_LEN {
+                let short: String = word.chars().take(MAX_WORD_LEN).collect();
+                format!("{}…", short)
+            } else {
+                word.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Sanitise a chat message. `preserve_positions` keeps every input character
+/// in place (replaced with a space when unsafe) so emote offsets stay valid.
+pub fn sanitize_message(text: &str, preserve_positions: bool) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let truncated: String = text.chars().take(MAX_MSG_LEN * 2).collect();
+    let mut result = if preserve_positions {
+        truncated
+            .chars()
+            .map(|c| if is_forbidden_char(c) { ' ' } else { c })
+            .collect()
+    } else {
+        let cleaned = remove_forbidden_chars(&truncated);
+        let masked = mask_links(&cleaned);
+        let collapsed = collapse_repeats(&masked);
+        let short = truncate_words(&collapsed);
+        short.trim().to_owned()
+    };
+    if result.chars().count() > MAX_MSG_LEN {
+        result = result.chars().take(MAX_MSG_LEN - 1).collect::<String>() + "…";
+    }
+    result
+}
+
+/// Returns the sanitised text plus byte ranges of censored fragments.
+pub fn censor_profanity(text: &str) -> (String, Vec<(usize, usize)>) {
+    let re = match cached(&PROFANITY_RE, PROFANITY_PATTERN) {
+        Some(re) => re,
+        None => return (text.to_owned(), Vec::new()),
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut ranges = Vec::new();
+    let mut last = 0usize;
+    for caps in re.find_iter(text) {
+        let (start, end) = (caps.start(), caps.end());
+        if start < last {
+            continue;
+        }
+        out.push_str(&text[last..start]);
+        let word = &text[start..end];
+        let censored = censor_word(word);
+        let new_start = out.len();
+        out.push_str(&censored);
+        ranges.push((new_start, out.len()));
+        last = end;
+    }
+    if ranges.is_empty() {
+        return (text.to_owned(), Vec::new());
+    }
+    out.push_str(&text[last..]);
+    (out, ranges)
+}
+
+fn censor_word(word: &str) -> String {
+    let mut chars = word.chars();
+    let first = chars.next().unwrap_or(' ');
+    let mut out = String::new();
+    out.push(first);
+    let blocks = ['░', '▒', '▓', '█', '◼', '●', '◆'];
+    let mut state = pseudo_random_seed();
+    for _ in chars {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let index = ((state >> 33) as usize) % blocks.len();
+        out.push(blocks[index]);
+    }
+    out
+}
+
+fn pseudo_random_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9E3779B97F4A7C15)
+}
+
+pub fn count_words(text: &str) -> usize {
+    match cached(&WORD_RE, r"[A-Za-zА-Яа-яЁё0-9]+") {
+        Some(re) => re.find_iter(text).count(),
+        None => text.split_whitespace().count(),
+    }
+}
+
+pub fn has_mention(text: &str) -> bool {
+    cached(&MENTION_RE, r"@[A-Za-z0-9_]{1,25}\b")
+        .map(|re| re.is_match(text))
+        .unwrap_or(false)
+}
+
+pub fn is_user_ignored(login: &str, ignored: &[String], auto_bots: bool) -> bool {
+    if login.is_empty() {
+        return false;
+    }
+    let lower = login.trim().to_ascii_lowercase();
+    for user in ignored {
+        if user.trim().eq_ignore_ascii_case(&lower) {
+            return true;
+        }
+    }
+    if auto_bots {
+        for bot in KNOWN_BOTS {
+            if lower == *bot || (lower.ends_with("bot") && lower.contains(bot)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn has_highlight(message: &str, enabled: bool, keywords: &[String]) -> bool {
+    if !enabled || message.is_empty() {
+        return false;
+    }
+    let lower = message.to_lowercase();
+    keywords.iter().any(|kw| {
+        let k = kw.trim().to_lowercase();
+        !k.is_empty() && lower.contains(&k)
+    })
+}
+
+/// Parse the IRC `emotes` tag into (start, end_exclusive, id) triples.
+/// Indices are character offsets (Twitch uses UTF-16-ish byte offsets but
+/// chat is overwhelmingly ASCII; we clamp out-of-range values safely).
+pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let msg_len = message.chars().count();
+    let mut result = Vec::new();
+    for block in raw.split('/') {
+        let Some((id, positions)) = block.split_once(':') else { continue };
+        if !valid_emote_id(id) {
+            continue;
+        }
+        for pos in positions.split(',') {
+            let Some((start_s, end_s)) = pos.split_once('-') else { continue };
+            let Ok(start) = start_s.trim().parse::<usize>() else { continue };
+            let Ok(end_inclusive) = end_s.trim().parse::<usize>() else { continue };
+            let end = end_inclusive.saturating_add(1);
+            if start >= msg_len || end <= start || end > msg_len || result.len() >= MAX_EMOTES_COUNT {
+                continue;
+            }
+            result.push((start, end, id.to_owned()));
+        }
+    }
+    result.sort_by_key(|item| item.0);
+    result
+}
+
+pub fn valid_emote_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Chat commands: returns (possibly modified message, optional response).
+pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<String>) {
+    let lower = message.to_ascii_lowercase();
+    let eight_ball_en = [
+        "It is certain", "Without a doubt", "Yes definitely", "You may rely on it",
+        "Most likely", "Outlook good", "Yes", "Signs point to yes", "Reply hazy, try again",
+        "Ask again later", "Better not tell you now", "Cannot predict now",
+        "Concentrate and ask again", "Don't count on it", "My reply is no",
+        "My sources say no", "Outlook not so good", "Very doubtful",
+    ];
+    let eight_ball_ru = [
+        "Бесспорно", "Без сомнений", "Определённо да", "Можешь положиться на это",
+        "Скорее всего", "Хорошие перспективы", "Да", "Знаки указывают — да",
+        "Пока неясно, попробуй снова", "Спроси позже", "Лучше не говорить сейчас",
+        "Невозможно предсказать", "Сконцентрируйся и спроси снова",
+        "Не рассчитывай на это", "Мой ответ — нет", "Мои источники говорят — нет",
+        "Перспективы не очень", "Весьма сомнительно",
+    ];
+    if lower.contains("!8ball") {
+        let pool = if russian { &eight_ball_ru[..] } else { &eight_ball_en[..] };
+        let idx = (pseudo_random_seed() >> 17) as usize % pool.len();
+        return (message.to_owned(), Some(format!("🎱 {}", pool[idx])));
+    }
+    if let Some(idx) = lower.find("!roll") {
+        let rest = &lower[idx + 5..];
+        let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+        let max_val = digits.parse::<u64>().unwrap_or(100).min(1_000_000).max(1);
+        let value = (pseudo_random_seed() % max_val) + 1;
+        return (message.to_owned(), Some(format!("🎲 {}/{}", value, max_val)));
+    }
+    if lower.contains("!coin") || lower.contains("!flip") {
+        let heads = (pseudo_random_seed() & 1) == 0;
+        let answer = match (russian, heads) {
+            (true, true) => "Орёл 🦅",
+            (true, false) => "Решка 👑",
+            (false, true) => "Heads 🦅",
+            (false, false) => "Tails 👑",
+        };
+        return (message.to_owned(), Some(answer.to_owned()));
+    }
+    for prefix in ["!choose ", "!rate ", "!hug ", "!love "] {
+        if let Some(idx) = lower.find(prefix) {
+            let tail = message[idx + prefix.len()..].trim();
+            match prefix {
+                "!choose " => {
+                    let options: Vec<&str> = if tail.to_ascii_lowercase().contains(" or ") {
+                        regex_split(tail, r"\s+(?:or|или)\s+")
+                    } else if tail.contains(',') {
+                        tail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+                    } else {
+                        tail.split_whitespace().collect()
+                    };
+                    if !options.is_empty() {
+                        let idx = (pseudo_random_seed() >> 9) as usize % options.len();
+                        return (message.to_owned(), Some(format!("👉 {}", options[idx])));
+                    }
+                }
+                "!rate " => {
+                    let score = stable_hash(tail) % 101;
+                    let filled = (score / 10) as usize;
+                    let bar = "█".repeat(filled) + &"░".repeat(10 - filled);
+                    return (message.to_owned(), Some(format!("📊 {}: {}/100 [{}]", tail, score, bar)));
+                }
+                "!hug " => {
+                    let target = tail.trim_start_matches('@').split_whitespace().next().unwrap_or("");
+                    let text = if russian {
+                        format!("🤗 обнимает {}!", target)
+                    } else {
+                        format!("🤗 hugs {}!", target)
+                    };
+                    return (message.to_owned(), Some(text));
+                }
+                "!love " => {
+                    let target = tail.trim_start_matches('@').split_whitespace().next().unwrap_or("");
+                    let score = stable_hash(target) % 101;
+                    return (message.to_owned(), Some(format!("💕 {}: {}% love", target, score)));
+                }
+                _ => {}
+            }
+        }
+    }
+    (message.to_owned(), None)
+}
+
+fn regex_split<'a>(text: &'a str, pattern: &str) -> Vec<&'a str> {
+    match Regex::new(pattern) {
+        Ok(re) => re.split(text).map(str::trim).filter(|s| !s.is_empty()).collect(),
+        Err(_) => text.split_whitespace().collect(),
+    }
+}
+
+pub fn stable_hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.to_ascii_lowercase().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Validate a channel name. Returns the normalised name or an error key.
+pub fn validate_channel(name: &str) -> Result<String, &'static str> {
+    let clean = name.trim().trim_start_matches('#').to_ascii_lowercase();
+    if clean.is_empty() {
+        return Err("err_empty");
+    }
+    if clean.len() < 3 {
+        return Err("err_short");
+    }
+    if clean.len() > 25 {
+        return Err("err_long");
+    }
+    if !clean.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err("err_chars");
+    }
+    Ok(clean)
+}
+
+/// Human-readable duration for timeout events.
+pub fn format_duration(seconds: &str) -> String {
+    let value = match seconds.parse::<u64>() {
+        Ok(v) => v,
+        Err(_) => return seconds.to_owned(),
+    };
+    if value < 60 {
+        format!("{} сек", value)
+    } else if value < 3600 {
+        let m = value / 60;
+        let s = value % 60;
+        if s == 0 { format!("{} мин", m) } else { format!("{} мин {} сек", m, s) }
+    } else {
+        let h = value / 3600;
+        let m = (value % 3600) / 60;
+        if m == 0 { format!("{} ч", h) } else { format!("{} ч {} мин", h, m) }
+    }
+}

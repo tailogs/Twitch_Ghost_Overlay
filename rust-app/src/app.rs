@@ -1,0 +1,775 @@
+//! eframe application: transparent overlay viewport plus control panel viewport.
+
+use crate::config::{
+    AlertConfig, AlertsConfig, AppState, FiltersConfig, OverlayConfig, APP_STATE_FILE,
+    ALERTS_CONFIG_FILE, FILTERS_CONFIG_FILE, OVERLAY_CONFIG_FILE,
+};
+use crate::i18n::{fmt, tr, Lang};
+use crate::log::{log as write_log, Level};
+use crate::model::{AppHandle, ControlCommand, UiEvent};
+use crate::overlay::{hex_color, OverlayView};
+use crate::stats;
+use egui::{
+    Color32, Context, Pos2, RichText, Ui, Vec2, ViewportBuilder, ViewportClass, ViewportCommand,
+    ViewportId,
+};
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+
+fn control_viewport() -> ViewportId {
+    ViewportId::from_hash_of("twitch_ghost_control")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Connection,
+    Logs,
+    Settings,
+    Statistics,
+    Alerts,
+    Filters,
+}
+
+#[derive(Clone)]
+struct Draft {
+    overlay: OverlayConfig,
+    app: AppState,
+    filters: FiltersConfig,
+    alerts: AlertsConfig,
+}
+
+pub struct OverlayApp {
+    handle: AppHandle,
+    events: Mutex<mpsc::Receiver<UiEvent>>,
+    overlay_view: OverlayView,
+    control: ControlUi,
+    last_geometry: Option<(i32, i32, i32, i32)>,
+    last_opacity: f32,
+    #[cfg(windows)]
+    hwnd: Option<isize>,
+}
+
+impl OverlayApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        handle: AppHandle,
+        events: mpsc::Receiver<UiEvent>,
+    ) -> Self {
+        let (overlay, app, filters, alerts) = {
+            let state = handle.state();
+            (
+                state.overlay.clone(),
+                state.app.clone(),
+                state.filters.clone(),
+                state.alerts.clone(),
+            )
+        };
+        let opacity = overlay.opacity;
+        let geometry = (overlay.x, overlay.y, overlay.width, overlay.height);
+
+        let mut app_struct = Self {
+            control: ControlUi::new(Draft {
+                overlay,
+                app,
+                filters,
+                alerts,
+            }),
+            handle: handle.clone(),
+            events: Mutex::new(events),
+            overlay_view: OverlayView::new(),
+            last_geometry: Some(geometry),
+            last_opacity: opacity,
+            #[cfg(windows)]
+            hwnd: None,
+        };
+
+        if let Ok(mut guard) = handle.ui_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
+        if let Ok(mut guard) = handle.overlay_ctx.lock() {
+            *guard = Some(cc.egui_ctx.clone());
+        }
+
+        #[cfg(windows)]
+        {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            if let Ok(window_handle) = cc.window_handle() {
+                if let RawWindowHandle::Win32(win32) = window_handle.as_raw() {
+                    let hwnd = win32.hwnd.get() as isize;
+                    configure_overlay_hwnd(hwnd, opacity);
+                    app_struct.hwnd = Some(hwnd);
+                } else {
+                    write_log(&handle.logs, Level::Warn, "unexpected window handle type");
+                }
+            } else {
+                write_log(&handle.logs, Level::Warn, "cannot obtain overlay window handle");
+            }
+        }
+
+        app_struct
+    }
+
+    fn control_builder(&self, language: Lang) -> ViewportBuilder {
+        ViewportBuilder::default()
+            .with_title(tr(language, "app_title"))
+            .with_inner_size(Vec2::new(820.0, 640.0))
+            .with_min_inner_size(Vec2::new(560.0, 420.0))
+            .with_visible(self.handle.control_visible.load(Ordering::Relaxed))
+            .with_resizable(true)
+    }
+
+    fn apply_geometry(&mut self, ctx: &Context) {
+        let config = self.handle.state().overlay.clone();
+        let geometry = (config.x, config.y, config.width, config.height);
+        if self.last_geometry != Some(geometry) {
+            ctx.send_viewport_cmd_to(
+                ViewportId::ROOT,
+                ViewportCommand::OuterPosition(Pos2::new(config.x as f32, config.y as f32)),
+            );
+            ctx.send_viewport_cmd_to(
+                ViewportId::ROOT,
+                ViewportCommand::InnerSize(Vec2::new(config.width as f32, config.height as f32)),
+            );
+            self.last_geometry = Some(geometry);
+        }
+        if (self.last_opacity - config.opacity).abs() > 0.001 {
+            #[cfg(windows)]
+            if let Some(hwnd) = self.hwnd {
+                set_window_alpha(hwnd, config.opacity);
+            }
+            self.last_opacity = config.opacity;
+        }
+    }
+}
+
+impl eframe::App for OverlayApp {
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        if self.handle.is_shutting_down() {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+
+        let language = Lang::from_str(&self.handle.state().app.language);
+        let max_messages = self.handle.state().overlay.max_messages;
+
+        let events = match self.events.lock() {
+            Ok(mut receiver) => {
+                let mut collected = Vec::new();
+                while let Ok(event) = receiver.try_recv() {
+                    collected.push(event);
+                }
+                collected
+            }
+            Err(poisoned) => {
+                let mut receiver = poisoned.into_inner();
+                let mut collected = Vec::new();
+                while let Ok(event) = receiver.try_recv() {
+                    collected.push(event);
+                }
+                collected
+            }
+        };
+        for event in events {
+            self.overlay_view.apply_event(ctx, event, max_messages, language);
+        }
+        self.apply_geometry(ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let (config, alerts) = {
+                    let state = self.handle.state();
+                    (state.overlay.clone(), state.alerts.clone())
+                };
+                self.overlay_view.ui(ui, &config, &alerts);
+            });
+
+        let builder = self.control_builder(language);
+        let control = &mut self.control;
+        let handle = self.handle.clone();
+        ctx.show_viewport_immediate(control_viewport(), builder, move |ctx, class| {
+            if class == ViewportClass::Embedded {
+                egui::Window::new(tr(language, "app_title"))
+                    .resizable(true)
+                    .show(ctx, |ui| control.render(ui, &handle, language));
+            } else {
+                if ctx.input(|input| input.viewport().close_requested()) {
+                    handle.hide_control();
+                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                    return;
+                }
+                control.update(ctx, &handle, language);
+            }
+        });
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // Fully transparent framebuffer; message backgrounds are drawn only
+        // when the user enables them. Uniform opacity is applied by Win32.
+        [0.0, 0.0, 0.0, 0.0]
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
+    fn auto_save_interval(&self) -> Duration {
+        Duration::from_secs(3600)
+    }
+}
+
+struct ControlUi {
+    tab: Tab,
+    channel: String,
+    draft: Draft,
+    status: Option<(String, Instant)>,
+    ignored_input: String,
+    highlight_input: String,
+    alert_keywords_input: String,
+    alert_image_input: String,
+    alert_label_input: String,
+    alert_duration_input: String,
+    selected_alert: Option<usize>,
+    synced_alert: Option<usize>,
+}
+
+impl ControlUi {
+    fn new(draft: Draft) -> Self {
+        let highlight_input = draft.filters.highlight_keywords.join(", ");
+        Self {
+            tab: Tab::Connection,
+            channel: draft.app.last_channel.clone(),
+            draft,
+            status: None,
+            ignored_input: String::new(),
+            highlight_input,
+            alert_keywords_input: String::new(),
+            alert_image_input: String::new(),
+            alert_label_input: "🔥".to_owned(),
+            alert_duration_input: "4000".to_owned(),
+            selected_alert: None,
+            synced_alert: None,
+        }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some((text.into(), Instant::now()));
+    }
+
+    fn update(&mut self, ctx: &Context, handle: &AppHandle, language: Lang) {
+        egui::CentralPanel::default().show(ctx, |ui| self.render(ui, handle, language));
+    }
+
+    fn render(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
+        self.draft.filters.clamp();
+        self.draft.alerts.clamp();
+        {
+            let mut state = handle.state();
+            state.overlay = self.draft.overlay.clone();
+            state.app = self.draft.app.clone();
+            state.filters = self.draft.filters.clone();
+            state.alerts = self.draft.alerts.clone();
+        }
+        self.sync_alert_fields();
+
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.tab, Tab::Connection, tr(language, "tab_connection"));
+            ui.selectable_value(&mut self.tab, Tab::Logs, tr(language, "tab_logs"));
+            ui.selectable_value(&mut self.tab, Tab::Settings, tr(language, "tab_settings"));
+            ui.selectable_value(&mut self.tab, Tab::Statistics, tr(language, "tab_stats"));
+            ui.selectable_value(&mut self.tab, Tab::Alerts, tr(language, "tab_alerts"));
+            ui.selectable_value(&mut self.tab, Tab::Filters, tr(language, "tab_filters"));
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
+            Tab::Connection => self.connection_tab(ui, handle, language),
+            Tab::Logs => self.logs_tab(ui, handle, language),
+            Tab::Settings => self.settings_tab(ui, handle, language),
+            Tab::Statistics => self.stats_tab(ui, handle, language),
+            Tab::Alerts => self.alerts_tab(ui, handle, language),
+            Tab::Filters => self.filters_tab(ui, handle, language),
+        });
+        ui.separator();
+        if let Some((text, when)) = &self.status {
+            if when.elapsed() < Duration::from_secs(5) {
+                ui.label(RichText::new(text.clone()).color(Color32::from_rgb(120, 255, 180)));
+            }
+        }
+    }
+
+    fn connection_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "conn_title"));
+        ui.label(tr(language, "conn_hint"));
+        ui.add_space(8.0);
+
+        let (status_text, status_color) = {
+            let state = handle.state();
+            if state.connection.connected {
+                (
+                    tr(language, "status_connected").to_owned(),
+                    Color32::from_rgb(80, 255, 150),
+                )
+            } else if state.connection.connecting {
+                (
+                    tr(language, "status_connecting").to_owned(),
+                    Color32::from_rgb(255, 210, 100),
+                )
+            } else {
+                (
+                    tr(language, "status_disconnected").to_owned(),
+                    Color32::from_rgb(200, 200, 200),
+                )
+            }
+        };
+        ui.horizontal(|ui| {
+            ui.label(tr(language, "status"));
+            ui.label(RichText::new(status_text).color(status_color).strong());
+        });
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            ui.label(tr(language, "channel_label"));
+            ui.add(egui::TextEdit::singleline(&mut self.channel).desired_width(260.0));
+        });
+        ui.horizontal(|ui| {
+            if ui.button(tr(language, "connect")).clicked() {
+                match crate::sanitize::validate_channel(&self.channel) {
+                    Ok(channel) => {
+                        self.channel = channel.clone();
+                        self.draft.app.last_channel = channel.clone();
+                        write_log(
+                            &handle.logs,
+                            Level::Info,
+                            format!("connect requested: #{}", channel),
+                        );
+                        handle.send_command(ControlCommand::Connect(channel.clone()));
+                        self.set_status(fmt(language, "connect_ok", &[&channel]));
+                    }
+                    Err(error) => self.set_status(tr(language, error)),
+                }
+            }
+            if ui.button(tr(language, "disconnect")).clicked() {
+                handle.send_command(ControlCommand::Disconnect);
+                self.set_status(tr(language, "log_disconnect_request"));
+            }
+        });
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            if ui.button(tr(language, "clear_log")).clicked() {
+                if let Ok(mut logs) = handle.logs.lock() {
+                    logs.clear();
+                }
+            }
+            if ui.button(tr(language, "clear_overlay")).clicked() {
+                handle.send_event(UiEvent::Clear);
+            }
+        });
+        ui.add_space(20.0);
+        if ui.button(tr(language, "exit")).clicked() {
+            write_log(&handle.logs, Level::Info, "quit requested from control panel");
+            handle.request_shutdown();
+        }
+    }
+
+    fn logs_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "tab_logs"));
+        ui.separator();
+        let logs: Vec<_> = match handle.logs.lock() {
+            Ok(logs) => logs.iter().rev().take(300).cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().rev().take(300).cloned().collect(),
+        };
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            for line in logs.iter().rev() {
+                let color = match line.level {
+                    crate::log::Level::Warn => Color32::from_rgb(255, 200, 90),
+                    crate::log::Level::Error => Color32::from_rgb(255, 100, 100),
+                    crate::log::Level::Chat => Color32::from_gray(180),
+                    crate::log::Level::Info => Color32::from_gray(220),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&line.time).color(Color32::from_gray(110)));
+                    ui.label(RichText::new(&line.text).color(color));
+                });
+            }
+        });
+    }
+
+    fn settings_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "settings_title"));
+        ui.label(tr(language, "settings_hint"));
+        ui.separator();
+
+        ui.collapsing(tr(language, "position"), |ui| {
+            integer_field(ui, &tr(language, "x").to_owned(), &mut self.draft.overlay.x);
+            integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
+            integer_field(ui, &tr(language, "width").to_owned(), &mut self.draft.overlay.width);
+            integer_field(ui, &tr(language, "height").to_owned(), &mut self.draft.overlay.height);
+        });
+        ui.collapsing(tr(language, "appearance"), |ui| {
+            ui.add(
+                egui::Slider::new(&mut self.draft.overlay.opacity, 0.05..=1.0)
+                    .text(tr(language, "opacity")),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72)
+                    .text(tr(language, "font_size")),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500)
+                    .text(tr(language, "max_messages")),
+            );
+            ui.add(
+                egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48)
+                    .text(tr(language, "emote_size")),
+            );
+            color_field(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color);
+            color_field(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color);
+            color_field(
+                ui,
+                tr(language, "translation_color"),
+                &mut self.draft.overlay.translation_color,
+            );
+            ui.checkbox(
+                &mut self.draft.overlay.bg_enabled,
+                tr(language, "show_bg"),
+            );
+            ui.checkbox(
+                &mut self.draft.overlay.show_timestamps,
+                tr(language, "show_timestamps"),
+            );
+        });
+        ui.collapsing(tr(language, "language_section"), |ui| {
+            ui.selectable_value(&mut self.draft.app.language, "en".to_owned(), tr(language, "lang_en"));
+            ui.selectable_value(&mut self.draft.app.language, "ru".to_owned(), tr(language, "lang_ru"));
+            ui.checkbox(&mut self.draft.app.show_events, tr(language, "show_events"));
+            ui.checkbox(&mut self.draft.app.censor_enabled, tr(language, "censor"));
+            ui.checkbox(&mut self.draft.app.auto_translate, tr(language, "auto_translate"));
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            if ui.button(tr(language, "save")).clicked() {
+                self.draft.overlay.clamp();
+                self.draft.app.clamp();
+                crate::config::save(OVERLAY_CONFIG_FILE, &self.draft.overlay);
+                crate::config::save(APP_STATE_FILE, &self.draft.app);
+                write_log(&handle.logs, Level::Info, "settings saved");
+                self.set_status(tr(language, "saved_status"));
+            }
+            if ui.button(tr(language, "reset")).clicked() {
+                self.draft.overlay = OverlayConfig::default();
+                write_log(&handle.logs, Level::Info, "overlay settings reset");
+                self.set_status(tr(language, "log_settings_reset"));
+            }
+        });
+    }
+
+    fn stats_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "stats_title"));
+        ui.separator();
+        let snapshot = match handle.state.lock() {
+            Ok(state) => state.stats.snapshot(&state.app.last_channel),
+            Err(poisoned) => {
+                let state = poisoned.into_inner();
+                state.stats.snapshot(&state.app.last_channel)
+            }
+        };
+        stat_row(ui, tr(language, "stat_channel"), &snapshot.channel);
+        stat_row(
+            ui,
+            tr(language, "stat_duration"),
+            &stats::format_duration(snapshot.duration_seconds),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_messages"),
+            &snapshot.total_messages.to_string(),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_filtered"),
+            &snapshot.filtered_messages.to_string(),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_users"),
+            &snapshot.unique_users_count.to_string(),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_events"),
+            &snapshot.events_count.to_string(),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_reconnects"),
+            &snapshot.reconnects.to_string(),
+        );
+        stat_row(
+            ui,
+            tr(language, "stat_errors"),
+            &snapshot.errors.to_string(),
+        );
+        let pings = match handle.state.lock() {
+            Ok(state) => state.stats.pings,
+            Err(poisoned) => poisoned.into_inner().stats.pings,
+        };
+        stat_row(ui, tr(language, "stat_pings"), &pings.to_string());
+        if ui.button(tr(language, "save")).clicked() {
+            stats::save_snapshot(&snapshot);
+            self.set_status(tr(language, "stats_saved"));
+        }
+    }
+
+    fn alerts_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "alerts_title"));
+        ui.label(tr(language, "alerts_hint"));
+        ui.separator();
+        ui.checkbox(&mut self.draft.alerts.enabled, tr(language, "alerts_enable"));
+        ui.add(
+            egui::Slider::new(&mut self.draft.alerts.cooldown, 0..=300)
+                .text(tr(language, "cooldown")),
+        );
+
+        ui.horizontal_top(|ui| {
+            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                for (index, alert) in self.draft.alerts.alerts.iter().enumerate() {
+                    let label = if alert.label.is_empty() {
+                        format!("{} #{}", tr(language, "alert"), index + 1)
+                    } else {
+                        format!("{} {}", alert.label, alert.keywords.join(", "))
+                    };
+                    if ui.selectable_value(&mut self.selected_alert, Some(index), label).clicked() {
+                        self.synced_alert = None;
+                    }
+                }
+            });
+            ui.vertical(|ui| {
+                ui.label(tr(language, "keywords"));
+                ui.text_edit_singleline(&mut self.alert_keywords_input);
+                ui.label(tr(language, "image_file"));
+                ui.text_edit_singleline(&mut self.alert_image_input);
+                if ui.button(tr(language, "browse")).clicked() {
+                    self.set_status(tr(language, "browse_hint"));
+                }
+                ui.label(tr(language, "label"));
+                ui.text_edit_singleline(&mut self.alert_label_input);
+                ui.label(tr(language, "duration"));
+                ui.text_edit_singleline(&mut self.alert_duration_input);
+            });
+        });
+
+        ui.horizontal(|ui| {
+            if ui.button(tr(language, "add_alert")).clicked() {
+                let alert = AlertConfig {
+                    keywords: split_keywords(&self.alert_keywords_input),
+                    image_url: self.alert_image_input.trim().to_owned(),
+                    label: if self.alert_label_input.trim().is_empty() {
+                        "🔥".to_owned()
+                    } else {
+                        self.alert_label_input.trim().to_owned()
+                    },
+                    duration: self
+                        .alert_duration_input
+                        .parse::<u64>()
+                        .unwrap_or(4000)
+                        .clamp(500, 60_000),
+                };
+                let index = match self.selected_alert {
+                    Some(index) if index < self.draft.alerts.alerts.len() => {
+                        self.draft.alerts.alerts[index] = alert;
+                        index
+                    }
+                    _ => {
+                        self.draft.alerts.alerts.push(alert);
+                        self.draft.alerts.alerts.len() - 1
+                    }
+                };
+                self.selected_alert = Some(index);
+                self.synced_alert = Some(index);
+                self.draft.alerts.clamp();
+                crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                self.set_status(tr(language, "alert_added"));
+            }
+            if ui.button(tr(language, "delete_alert")).clicked() {
+                if let Some(index) = self.selected_alert {
+                    if index < self.draft.alerts.alerts.len() {
+                        self.draft.alerts.alerts.remove(index);
+                        self.selected_alert = None;
+                        self.synced_alert = None;
+                        self.draft.alerts.clamp();
+                        crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                        self.set_status(tr(language, "alert_deleted"));
+                    }
+                }
+            }
+            if ui.button(tr(language, "test_alert")).clicked() {
+                let index = self.selected_alert.unwrap_or(0);
+                handle.send_event(UiEvent::Alert { index, bytes: None });
+                self.set_status(tr(language, "test_alert_hint"));
+            }
+        });
+        let _ = handle;
+    }
+
+    fn filters_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.heading(tr(language, "filters_title"));
+        ui.label(tr(language, "filters_hint"));
+        ui.separator();
+        ui.checkbox(
+            &mut self.draft.filters.auto_filter_bots,
+            tr(language, "bot_filter"),
+        );
+        ui.collapsing(tr(language, "ignored_section"), |ui| {
+            ui.label(tr(language, "ignored_hint"));
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut self.ignored_input);
+                if ui.button(tr(language, "add")).clicked() {
+                    let user = crate::sanitize::sanitize_username(&self.ignored_input);
+                    if user != "unknown" && !self.draft.filters.ignored_users.contains(&user) {
+                        self.draft.filters.ignored_users.push(user);
+                    }
+                    self.ignored_input.clear();
+                }
+            });
+            let mut remove: Option<usize> = None;
+            for (index, user) in self.draft.filters.ignored_users.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(user);
+                    if ui.button(tr(language, "remove")).clicked() {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                self.draft.filters.ignored_users.remove(index);
+            }
+        });
+        ui.collapsing(tr(language, "highlight_section"), |ui| {
+            ui.checkbox(
+                &mut self.draft.filters.highlight_enabled,
+                tr(language, "highlight_enable"),
+            );
+            color_field(
+                ui,
+                tr(language, "highlight_color"),
+                &mut self.draft.filters.highlight_color,
+            );
+            ui.label(tr(language, "highlight_keywords"));
+            ui.text_edit_singleline(&mut self.highlight_input);
+        });
+        if ui.button(tr(language, "save_filters")).clicked() {
+            self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
+            self.draft.filters.clamp();
+            crate::config::save(FILTERS_CONFIG_FILE, &self.draft.filters);
+            write_log(&handle.logs, Level::Info, "filters saved");
+            self.set_status(tr(language, "filter_saved"));
+        }
+    }
+
+    fn sync_alert_fields(&mut self) {
+        if self.synced_alert == self.selected_alert {
+            return;
+        }
+        self.synced_alert = self.selected_alert;
+        if let Some(index) = self.selected_alert {
+            if let Some(alert) = self.draft.alerts.alerts.get(index) {
+                self.alert_keywords_input = alert.keywords.join(", ");
+                self.alert_image_input = alert.image_url.clone();
+                self.alert_label_input = alert.label.clone();
+                self.alert_duration_input = alert.duration.to_string();
+            }
+        }
+    }
+}
+
+fn split_keywords(value: &str) -> Vec<String> {
+    value
+        .split(|c| c == ',' || c == ';')
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .take(100)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn stat_row(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).strong());
+        ui.label(value);
+    });
+}
+
+fn integer_field(ui: &mut Ui, label: &str, value: &mut i32) {
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::DragValue::new(value).speed(1.0));
+    });
+}
+
+fn color_field(ui: &mut Ui, label: &str, value: &mut String) {
+    let mut rgb = hex_to_srgb(value);
+    ui.horizontal(|ui| {
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            *value = srgb_to_hex(rgb);
+        }
+        ui.label(label);
+        ui.label(RichText::new(value.clone()).monospace());
+    });
+}
+
+fn hex_to_srgb(value: &str) -> [u8; 3] {
+    let color = hex_color(value, Color32::from_gray(255));
+    [color.r(), color.g(), color.b()]
+}
+
+fn srgb_to_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+#[cfg(windows)]
+fn configure_overlay_hwnd(hwnd: isize, opacity: f32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    unsafe {
+        let handle = hwnd as HWND;
+        let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        let style = previous
+            | WS_EX_LAYERED
+            | WS_EX_TRANSPARENT
+            | WS_EX_NOACTIVATE
+            | WS_EX_TOOLWINDOW;
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
+        SetWindowPos(
+            handle,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        set_window_alpha(hwnd, opacity);
+    }
+}
+
+#[cfg(windows)]
+fn set_window_alpha(hwnd: isize, opacity: f32) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
+    let alpha = (opacity.clamp(0.05, 1.0) * 255.0) as u8;
+    unsafe {
+        SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_alpha(_hwnd: isize, _opacity: f32) {}
+

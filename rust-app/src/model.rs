@@ -1,0 +1,265 @@
+//! Shared types and handles connecting the IRC, UI, tray and HTTP tasks.
+
+use crate::config::{AlertsConfig, AppState, FiltersConfig, OverlayConfig};
+use crate::log::LogBuffer;
+use crate::stats::Stats;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SystemStyle {
+    Info,
+    Event,
+    Connect,
+    Warn,
+    Error,
+    Delete,
+    Ban,
+    Timeout,
+    Clear,
+    Alert,
+    Whisper,
+    Raid,
+    Sub,
+    GiftSub,
+    Bits,
+    Reward,
+    Highlight,
+    Announce,
+    FirstMsg,
+}
+
+impl SystemStyle {
+    /// (icon, colour, optional background tint)
+    pub fn visuals(self) -> (&'static str, &'static str, Option<&'static str>) {
+        match self {
+            Self::Info => ("»", "#AAAAAA", None),
+            Self::Event => ("★", "#88AAFF", None),
+            Self::Connect => ("✓", "#00FF88", None),
+            Self::Warn => ("⚠", "#FFCC44", None),
+            Self::Error => ("✗", "#FF4444", None),
+            Self::Delete => ("🗑", "#FF7777", None),
+            Self::Ban => ("🚫", "#FF5555", None),
+            Self::Timeout => ("⏱", "#FF8800", None),
+            Self::Clear => ("🧹", "#FFAA00", None),
+            Self::Alert => ("🔔", "#FFD700", None),
+            Self::Whisper => ("💬", "#FF88CC", None),
+            Self::Raid => ("⚔", "#FF8800", Some("#1e0d00")),
+            Self::Sub => ("⭐", "#00FFAA", Some("#001e0d")),
+            Self::GiftSub => ("🎁", "#FFCC44", Some("#1e1800")),
+            Self::Bits => ("💎", "#9146FF", Some("#10001e")),
+            Self::Reward => ("🎁", "#FFD700", Some("#1e1800")),
+            Self::Highlight => ("✨", "#FFFF44", Some("#1e1e00")),
+            Self::Announce => ("📢", "#44DDFF", Some("#00151e")),
+            Self::FirstMsg => ("👋", "#FF88CC", Some("#1e0015")),
+        }
+    }
+
+    pub fn is_framed(self) -> bool {
+        matches!(
+            self,
+            Self::Raid | Self::Sub | Self::GiftSub | Self::Bits | Self::Reward
+                | Self::Highlight | Self::Announce | Self::FirstMsg
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMessage {
+    pub id: Option<String>,
+    pub display_name: String,
+    pub text: String,
+    pub name_color: String,
+    pub badge: Option<String>,
+    pub emotes: Vec<(usize, usize, String)>,
+    pub is_highlighted: bool,
+    pub timestamp: String,
+    pub command_response: Option<String>,
+    pub censored: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UiEvent {
+    Status {
+        connected: bool,
+        connecting: bool,
+        channel: Option<String>,
+    },
+    Chat(ChatMessage),
+    System {
+        text: String,
+        style: SystemStyle,
+    },
+    Translation {
+        original: String,
+        translated: String,
+        name_color: String,
+    },
+    Clear,
+    Delete {
+        id: String,
+    },
+    Alert {
+        index: usize,
+        bytes: Option<Vec<u8>>,
+    },
+    Emote {
+        id: String,
+        bytes: Vec<u8>,
+    },
+    /// A fatal network condition that needs the UI to react (rare).
+    Fatal(String),
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlCommand {
+    Connect(String),
+    Disconnect,
+    Stop,
+    Translate {
+        text: String,
+        name_color: String,
+    },
+    FetchEmote {
+        id: String,
+    },
+    FetchAlert {
+        index: usize,
+        url: String,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionState {
+    pub connected: bool,
+    pub connecting: bool,
+    pub channel: Option<String>,
+    pub last_activity_epoch: u64,
+}
+
+pub struct SharedState {
+    pub overlay: OverlayConfig,
+    pub app: AppState,
+    pub filters: FiltersConfig,
+    pub alerts: AlertsConfig,
+    pub stats: Stats,
+    pub connection: ConnectionState,
+    /// Keyword -> last time (epoch seconds) the alert fired.
+    pub alert_last_fired: std::collections::HashMap<String, u64>,
+    /// Seen message ids (bounded).
+    pub seen_ids: std::collections::VecDeque<String>,
+}
+
+impl SharedState {
+    pub fn new(
+        overlay: OverlayConfig,
+        app: AppState,
+        filters: FiltersConfig,
+        alerts: AlertsConfig,
+    ) -> Self {
+        Self {
+            overlay,
+            app,
+            filters,
+            alerts,
+            stats: Stats::new(),
+            connection: ConnectionState::default(),
+            alert_last_fired: std::collections::HashMap::new(),
+            seen_ids: std::collections::VecDeque::with_capacity(1000),
+        }
+    }
+
+    pub fn mark_seen(&mut self, id: &str) -> bool {
+        if self.seen_ids.iter().any(|seen| seen == id) {
+            return false;
+        }
+        if self.seen_ids.len() >= 1000 {
+            self.seen_ids.pop_front();
+        }
+        self.seen_ids.push_back(id.to_owned());
+        true
+    }
+}
+
+#[derive(Clone)]
+pub struct AppHandle {
+    pub shutdown: Arc<AtomicBool>,
+    pub control_visible: Arc<AtomicBool>,
+    pub events: tokio::sync::mpsc::Sender<UiEvent>,
+    pub commands: tokio::sync::mpsc::Sender<ControlCommand>,
+    pub state: Arc<Mutex<SharedState>>,
+    pub logs: Arc<Mutex<LogBuffer>>,
+    pub ui_ctx: Arc<Mutex<Option<egui::Context>>>,
+    pub overlay_ctx: Arc<Mutex<Option<egui::Context>>>,
+}
+
+impl AppHandle {
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.control_visible.store(false, Ordering::Relaxed);
+        let _ = self.commands.try_send(ControlCommand::Stop);
+        self.repaint_all();
+    }
+
+    pub fn show_control(&self) {
+        self.control_visible.store(true, Ordering::Relaxed);
+        self.repaint_all();
+    }
+
+    pub fn hide_control(&self) {
+        self.control_visible.store(false, Ordering::Relaxed);
+        self.repaint_all();
+    }
+
+    pub fn send_event(&self, event: UiEvent) {
+        if self.is_shutting_down() {
+            return;
+        }
+        if let UiEvent::Status {
+            connected,
+            connecting,
+            channel,
+        } = &event
+        {
+            if let Ok(mut state) = self.state.lock() {
+                state.connection.connected = *connected;
+                state.connection.connecting = *connecting;
+                state.connection.channel = channel.clone();
+            }
+        }
+        if let Err(error) = self.events.try_send(event) {
+            tracing::warn!(error = %error, "UI event queue full, dropping event");
+        }
+        self.repaint_all();
+    }
+
+    pub fn send_command(&self, command: ControlCommand) {
+        if self.is_shutting_down() {
+            return;
+        }
+        if let Err(error) = self.commands.try_send(command) {
+            tracing::warn!(error = %error, "control queue full, dropping command");
+        }
+    }
+
+    pub fn repaint_all(&self) {
+        if let Ok(guard) = self.ui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+        if let Ok(guard) = self.overlay_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub fn state(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}

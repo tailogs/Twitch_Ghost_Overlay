@@ -1,0 +1,4 @@
+/target/
+*.log
+app.log.old
+*.tmp

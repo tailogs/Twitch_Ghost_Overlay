@@ -1,0 +1,287 @@
+//! Configuration loading and saving.
+//!
+//! All files live next to the executable. Writes are atomic-ish: we write a
+//! temporary file and rename it, so a crash can never leave a half-written
+//! JSON document behind.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+pub const OVERLAY_CONFIG_FILE: &str = "overlay_config.json";
+pub const APP_STATE_FILE: &str = "app_state.json";
+pub const FILTERS_CONFIG_FILE: &str = "filters_config.json";
+pub const ALERTS_CONFIG_FILE: &str = "alerts_config.json";
+pub const LOG_FILE: &str = "app.log";
+pub const LOG_OLD_FILE: &str = "app.log.old";
+pub const STATS_DIR: &str = "chat_logs";
+pub const EMOTE_DIR: &str = "emote_cache";
+
+/// Directory next to the running executable. Falls back to the current
+/// directory if the executable path cannot be determined.
+pub fn app_dir() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(path) => path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(".")),
+        Err(_) => PathBuf::from("."),
+    }
+}
+
+pub fn path_in_app_dir(name: &str) -> PathBuf {
+    app_dir().join(name)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayConfig {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub opacity: f32,
+    pub font_size: i32,
+    pub font_family: String,
+    pub text_color: String,
+    pub max_messages: usize,
+    pub bg_color: String,
+    pub bg_enabled: bool,
+    pub translation_color: String,
+    pub emote_size: i32,
+    pub show_timestamps: bool,
+}
+
+impl Default for OverlayConfig {
+    fn default() -> Self {
+        Self {
+            x: 50,
+            y: 50,
+            width: 550,
+            height: 450,
+            opacity: 0.78,
+            font_size: 13,
+            font_family: "Consolas".to_owned(),
+            text_color: "#FFFFFF".to_owned(),
+            max_messages: 80,
+            bg_color: "#0a0a0a".to_owned(),
+            bg_enabled: true,
+            translation_color: "#44DDFF".to_owned(),
+            emote_size: 22,
+            show_timestamps: false,
+        }
+    }
+}
+
+impl OverlayConfig {
+    /// Clamp every numeric field into a safe range. Corrupted or hand-edited
+    /// config files must never be able to produce a zero-sized or gigantic
+    /// window.
+    pub fn clamp(&mut self) {
+        self.x = self.x.clamp(-30000, 30000);
+        self.y = self.y.clamp(-30000, 30000);
+        self.width = self.width.clamp(100, 8000);
+        self.height = self.height.clamp(100, 8000);
+        if !self.opacity.is_finite() {
+            self.opacity = 0.78;
+        }
+        self.opacity = self.opacity.clamp(0.05, 1.0);
+        self.font_size = self.font_size.clamp(6, 72);
+        self.max_messages = self.max_messages.clamp(10, 500);
+        self.emote_size = self.emote_size.clamp(14, 48);
+        if !is_hex_color(&self.text_color) {
+            self.text_color = "#FFFFFF".to_owned();
+        }
+        if !is_hex_color(&self.bg_color) {
+            self.bg_color = "#0a0a0a".to_owned();
+        }
+        if !is_hex_color(&self.translation_color) {
+            self.translation_color = "#44DDFF".to_owned();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    pub last_channel: String,
+    pub language: String,
+    pub show_events: bool,
+    pub auto_translate: bool,
+    pub censor_enabled: bool,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            last_channel: String::new(),
+            language: "ru".to_owned(),
+            show_events: true,
+            auto_translate: true,
+            censor_enabled: true,
+        }
+    }
+}
+
+impl AppState {
+    pub fn clamp(&mut self) {
+        if self.language != "ru" && self.language != "en" {
+            self.language = "ru".to_owned();
+        }
+        self.last_channel.truncate(25);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FiltersConfig {
+    pub ignored_users: Vec<String>,
+    pub auto_filter_bots: bool,
+    pub highlight_keywords: Vec<String>,
+    pub highlight_color: String,
+    pub highlight_enabled: bool,
+}
+
+impl Default for FiltersConfig {
+    fn default() -> Self {
+        Self {
+            ignored_users: Vec::new(),
+            auto_filter_bots: true,
+            highlight_keywords: Vec::new(),
+            highlight_color: "#FFFF00".to_owned(),
+            highlight_enabled: true,
+        }
+    }
+}
+
+impl FiltersConfig {
+    /// Bound hand-edited configs so the UI can never build millions of widgets.
+    pub fn clamp(&mut self) {
+        for user in &mut self.ignored_users {
+            user.truncate(25);
+        }
+        self.ignored_users.truncate(500);
+        for word in &mut self.highlight_keywords {
+            word.truncate(100);
+        }
+        self.highlight_keywords.truncate(100);
+        if !is_hex_color(&self.highlight_color) {
+            self.highlight_color = "#FFFF00".to_owned();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertConfig {
+    pub keywords: Vec<String>,
+    pub image_url: String,
+    pub label: String,
+    pub duration: u64,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        Self {
+            keywords: Vec::new(),
+            image_url: String::new(),
+            label: "🔥".to_owned(),
+            duration: 4000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AlertsConfig {
+    pub alerts: Vec<AlertConfig>,
+    pub cooldown: u64,
+    pub enabled: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self {
+            alerts: Vec::new(),
+            cooldown: 10,
+            enabled: true,
+        }
+    }
+}
+
+impl AlertsConfig {
+    /// Bound hand-edited configs so alerts cannot freeze the UI.
+    pub fn clamp(&mut self) {
+        self.cooldown = self.cooldown.clamp(0, 300);
+        self.alerts.truncate(64);
+        for alert in &mut self.alerts {
+            for word in &mut alert.keywords {
+                word.truncate(100);
+            }
+            alert.keywords.truncate(50);
+            alert.image_url.truncate(4096);
+            alert.label.truncate(64);
+            if alert.label.is_empty() {
+                alert.label = "🔥".to_owned();
+            }
+            alert.duration = alert.duration.clamp(500, 60_000);
+        }
+    }
+}
+
+/// Load a config, merging missing fields with defaults. Never panics.
+pub fn load<T: Default + DeserializeOwned>(name: &str) -> T {
+    let path = path_in_app_dir(name);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(_) => return T::default(),
+    };
+    match serde_json::from_str::<T>(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(file = name, error = %error, "cannot parse config, using defaults");
+            T::default()
+        }
+    }
+}
+
+/// Save a config atomically. Errors are logged, never propagated into UI paths.
+pub fn save<T: Serialize>(name: &str, value: &T) {
+    let target = path_in_app_dir(name);
+    let tmp = target.with_extension(format!("{}.tmp", name));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        let json = serde_json::to_string_pretty(value)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        file.write_all(json.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        match fs::rename(&tmp, &target) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Windows may refuse to rename over an existing file that is
+                // still open by another process. Fall back to direct write.
+                fs::write(&target, json.as_bytes())
+            }
+        }
+    })();
+    if let Err(error) = result {
+        tracing::warn!(file = name, error = %error, "cannot save config");
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+pub fn is_hex_color(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn ensure_dirs() {
+    let _ = fs::create_dir_all(path_in_app_dir(STATS_DIR));
+    let _ = fs::create_dir_all(path_in_app_dir(EMOTE_DIR));
+}

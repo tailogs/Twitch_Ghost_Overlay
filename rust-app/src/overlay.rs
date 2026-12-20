@@ -1,0 +1,350 @@
+//! Transparent overlay rendering and texture management.
+
+use crate::config::{AlertsConfig, OverlayConfig};
+use crate::i18n::{fmt, tr, Lang};
+use crate::model::{ChatMessage, SystemStyle, UiEvent};
+use egui::load::SizedTexture;
+use egui::{Color32, Context, FontId, Image, RichText, TextureHandle, TextureOptions, Ui};
+use std::collections::HashMap;
+use std::time::Instant;
+
+enum OverlayEntry {
+    Chat(ChatMessage),
+    System {
+        text: String,
+        style: SystemStyle,
+    },
+    Translation {
+        original: String,
+        translated: String,
+        name_color: String,
+    },
+}
+
+pub struct OverlayView {
+    entries: Vec<OverlayEntry>,
+    emotes: HashMap<String, TextureHandle>,
+    alert_images: HashMap<usize, TextureHandle>,
+    active_alert: Option<(usize, Instant)>,
+}
+
+impl OverlayView {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            emotes: HashMap::new(),
+            alert_images: HashMap::new(),
+            active_alert: None,
+        }
+    }
+
+    pub fn apply_event(
+        &mut self,
+        ctx: &Context,
+        event: UiEvent,
+        max_messages: usize,
+        language: Lang,
+    ) {
+        match event {
+            UiEvent::Chat(message) => {
+                self.entries.push(OverlayEntry::Chat(message));
+                self.trim(max_messages);
+            }
+            UiEvent::System { text, style } => {
+                self.entries.push(OverlayEntry::System { text, style });
+                self.trim(max_messages);
+            }
+            UiEvent::Translation {
+                original,
+                translated,
+                name_color,
+            } => {
+                self.entries.push(OverlayEntry::Translation {
+                    original,
+                    translated,
+                    name_color,
+                });
+                self.trim(max_messages);
+            }
+            UiEvent::Clear => {
+                self.entries.clear();
+                self.active_alert = None;
+            }
+            UiEvent::Delete { id } => {
+                self.entries.retain(|entry| match entry {
+                    OverlayEntry::Chat(message) => message.id.as_deref() != Some(id.as_str()),
+                    _ => true,
+                });
+            }
+            UiEvent::Alert { index, bytes } => {
+                self.active_alert = Some((index, Instant::now()));
+                if let Some(bytes) = bytes {
+                    if let Some(texture) = load_texture(ctx, format!("alert_{}", index), &bytes) {
+                        self.alert_images.insert(index, texture);
+                    }
+                }
+            }
+            UiEvent::Emote { id, bytes } => {
+                if !self.emotes.contains_key(&id) {
+                    if let Some(texture) = load_texture(ctx, format!("emote_{}", id), &bytes) {
+                        self.emotes.insert(id, texture);
+                    }
+                }
+            }
+            UiEvent::Status { connected, connecting, channel } => {
+                let channel_name = channel.unwrap_or_else(|| "?".to_owned());
+                let (text, style) = match (connected, connecting) {
+                    (true, _) => (
+                        fmt(language, "ov_status_connected", &[&channel_name]),
+                        SystemStyle::Connect,
+                    ),
+                    (false, true) => (tr(language, "ov_status_connecting").to_owned(), SystemStyle::Warn),
+                    (false, false) => (tr(language, "ov_status_disconnected").to_owned(), SystemStyle::Info),
+                };
+                self.entries.push(OverlayEntry::System { text, style });
+                self.trim(max_messages);
+            }
+            UiEvent::Fatal(text) => {
+                self.entries.push(OverlayEntry::System {
+                    text,
+                    style: SystemStyle::Error,
+                });
+                self.trim(max_messages);
+            }
+        }
+    }
+
+    fn trim(&mut self, max_messages: usize) {
+        let limit = max_messages.clamp(10, 500);
+        while self.entries.len() > limit {
+            self.entries.remove(0);
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, config: &OverlayConfig, alerts: &AlertsConfig) {
+        let rect = ui.max_rect();
+        if config.bg_enabled {
+            let bg = hex_color(&config.bg_color, Color32::from_gray(10));
+            let bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 220);
+            ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+        }
+
+        let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
+        let text_color = hex_color(&config.text_color, Color32::WHITE);
+        let line_height = config.font_size.clamp(6, 72) as f32 + 6.0;
+        let visible = ((rect.height() - 12.0).max(0.0) / line_height) as usize;
+        let start = self.entries.len().saturating_sub(visible.max(1));
+
+        ui.add_space(5.0);
+        ui.set_clip_rect(rect.shrink(4.0));
+        ui.vertical(|ui| {
+            for entry in &self.entries[start..] {
+                match entry {
+                    OverlayEntry::Chat(message) => {
+                        self.draw_chat(ui, message, config, font.clone(), text_color);
+                    }
+                    OverlayEntry::System { text, style } => {
+                        let (icon, color, tint) = style.visuals();
+                        let color = hex_color(color, Color32::WHITE);
+                        if style.is_framed() {
+                            let tint = tint.unwrap_or("#101010");
+                            let tint = hex_color(tint, Color32::from_gray(16));
+                            ui.painter().rect_filled(
+                                ui.available_rect_before_wrap(),
+                                3.0,
+                                tint,
+                            );
+                        }
+                        ui.label(
+                            RichText::new(format!("{} {}", icon, text))
+                                .font(font.clone())
+                                .color(color),
+                        );
+                    }
+                    OverlayEntry::Translation {
+                        original,
+                        translated,
+                        name_color,
+                    } => {
+                        let name_color = hex_color(name_color, Color32::from_rgb(180, 140, 255));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new(original.clone())
+                                    .font(font.clone())
+                                    .color(name_color),
+                            );
+                            ui.label(RichText::new(" → ").font(font.clone()).color(text_color));
+                            ui.label(
+                                RichText::new(translated.clone())
+                                    .font(font.clone())
+                                    .color(hex_color(
+                                        &config.translation_color,
+                                        Color32::from_rgb(68, 221, 255),
+                                    )),
+                            );
+                        });
+                    }
+                }
+            }
+        });
+
+        self.draw_alert(ui, config, alerts);
+    }
+
+    fn draw_chat(
+        &self,
+        ui: &mut Ui,
+        message: &ChatMessage,
+        config: &OverlayConfig,
+        font: FontId,
+        text_color: Color32,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            if config.show_timestamps && !message.timestamp.is_empty() {
+                ui.label(
+                    RichText::new(format!("[{}] ", message.timestamp))
+                        .font(font.clone())
+                        .color(Color32::from_gray(130)),
+                );
+            }
+            if let Some(badge) = message.badge.as_deref() {
+                ui.label(RichText::new(format!("{} ", badge)).font(font.clone()));
+            }
+            let name_color = hex_color(&message.name_color, Color32::from_rgb(180, 140, 255));
+            ui.label(
+                RichText::new(format!("{}: ", message.display_name))
+                    .font(font.clone())
+                    .color(name_color),
+            );
+
+            let body_color = if message.is_highlighted {
+                hex_color(&config.translation_color, Color32::YELLOW)
+            } else {
+                text_color
+            };
+            self.draw_message_text(ui, message, config, font.clone(), body_color);
+
+            if let Some(response) = &message.command_response {
+                ui.label(
+                    RichText::new(format!("  {}", response))
+                        .font(font.clone())
+                        .color(Color32::from_rgb(255, 210, 120)),
+                );
+            }
+        });
+        // Censored ranges are already rendered as block characters by the
+        // sanitizer; the metadata is kept for future per-fragment styling.
+        let _ = &message.censored;
+    }
+
+    fn draw_message_text(
+        &self,
+        ui: &mut Ui,
+        message: &ChatMessage,
+        config: &OverlayConfig,
+        font: FontId,
+        color: Color32,
+    ) {
+        if message.emotes.is_empty() {
+            ui.label(RichText::new(message.text.clone()).font(font).color(color));
+            return;
+        }
+        let chars: Vec<char> = message.text.chars().collect();
+        let mut cursor = 0usize;
+        let size = config.emote_size.clamp(14, 48) as f32;
+        for (start, end, id) in &message.emotes {
+            if *start < cursor || *end > chars.len() || *end <= *start {
+                continue;
+            }
+            if *start > cursor {
+                let fragment: String = chars[cursor..*start].iter().collect();
+                if !fragment.is_empty() {
+                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
+                }
+            }
+            if let Some(texture) = self.emotes.get(id) {
+                ui.add(
+                    Image::new(SizedTexture::from_handle(texture)).fit_to_exact_size(
+                        egui::Vec2::splat(size),
+                    ),
+                );
+            } else {
+                let fragment: String = chars[*start..*end].iter().collect();
+                ui.label(RichText::new(fragment).font(font.clone()).color(color));
+            }
+            cursor = *end;
+        }
+        if cursor < chars.len() {
+            let fragment: String = chars[cursor..].iter().collect();
+            ui.label(RichText::new(fragment).font(font).color(color));
+        }
+    }
+
+    fn draw_alert(&mut self, ui: &mut Ui, _config: &OverlayConfig, alerts: &AlertsConfig) {
+        let Some((index, started)) = self.active_alert else {
+            return;
+        };
+        let duration_ms = alerts
+            .alerts
+            .get(index)
+            .map(|alert| alert.duration)
+            .unwrap_or(4000)
+            .clamp(500, 60_000);
+        if started.elapsed().as_millis() >= duration_ms as u128 {
+            self.active_alert = None;
+            return;
+        }
+        let label = alerts
+            .alerts
+            .get(index)
+            .map(|alert| alert.label.clone())
+            .unwrap_or_else(|| "🔥".to_owned());
+        let anchor = ui.max_rect().center();
+        let size = egui::vec2(220.0, 190.0);
+        let alert_rect = egui::Rect::from_center_size(anchor - egui::vec2(0.0, 60.0), size);
+        let painter = ui.painter();
+        painter.rect_filled(alert_rect, 8.0, Color32::from_rgba_unmultiplied(8, 8, 12, 180));
+        painter.rect_stroke(
+            alert_rect,
+            8.0,
+            egui::Stroke::new(2.0_f32, Color32::from_rgb(255, 215, 0)),
+            egui::StrokeKind::Inside,
+        );
+        let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(alert_rect));
+        child_ui.vertical_centered(|ui| {
+            ui.add_space(8.0);
+            if let Some(texture) = self.alert_images.get(&index) {
+                ui.add(
+                    Image::new(SizedTexture::from_handle(texture)).fit_to_exact_size(
+                        egui::vec2(140.0, 120.0),
+                    ),
+                );
+            } else {
+                ui.label(RichText::new("🔥").size(72.0));
+            }
+            ui.label(RichText::new(label).size(20.0).color(Color32::from_rgb(255, 215, 0)));
+        });
+        ctx_request_repaint(ui);
+    }
+}
+
+fn ctx_request_repaint(ui: &Ui) {
+    ui.ctx().request_repaint();
+}
+
+fn load_texture(ctx: &Context, name: String, bytes: &[u8]) -> Option<TextureHandle> {
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        image.as_raw(),
+    );
+    Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
+}
+
+pub fn hex_color(value: &str, fallback: Color32) -> Color32 {
+    Color32::from_hex(value).unwrap_or_else(|_| fallback)
+}
