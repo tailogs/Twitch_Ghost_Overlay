@@ -50,12 +50,12 @@ jobs:
       - name: Build Rust release
         shell: pwsh
         run: |
-          # CI uses the GitHub-hosted MinGW-w64 toolchain; override the local
-          # developer-only linker path checked into rust-app/.cargo/config.toml.
-          $env:PATH = 'C:\msys64\ucrt64\bin;' + $env:PATH
+          # CI uses the GitHub-hosted MinGW-w64 toolchain. setup-msys2 adds
+          # ucrt64/bin to PATH, so resolve linker/archiver by name instead of
+          # overriding them with the local developer-only absolute paths.
           cargo build --release --target x86_64-pc-windows-gnu --manifest-path rust-app/Cargo.toml `
-            --config 'target.x86_64-pc-windows-gnu.linker="C:/msys64/ucrt64/bin/gcc.exe"' `
-            --config 'target.x86_64-pc-windows-gnu.ar="C:/msys64/ucrt64/bin/ar.exe"'
+            --config 'target.x86_64-pc-windows-gnu.linker="gcc"' `
+            --config 'target.x86_64-pc-windows-gnu.ar="ar"'
 
       - name: Package Rust binary
         shell: pwsh
@@ -67,7 +67,6 @@ jobs:
       - name: Build Python binary
         shell: pwsh
         run: |
-          $env:PATH = 'C:\msys64\ucrt64\bin;' + $env:PATH
           pyinstaller --noconfirm --clean --onefile --noconsole --icon=icon.ico --name TwitchGhostOverlay-Python twitch_ghost_overlay.py
 
       - name: Package Python binary
