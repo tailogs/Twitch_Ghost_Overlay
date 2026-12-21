@@ -38,6 +38,11 @@ impl OverlayView {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.active_alert = None;
+    }
+
     pub fn apply_event(
         &mut self,
         ctx: &Context,
@@ -92,7 +97,7 @@ impl OverlayView {
                 }
             }
             UiEvent::Status { connected, connecting, channel } => {
-                let channel_name = channel.unwrap_or_else(|| "?".to_owned());
+                let channel_name = channel.unwrap_or_else(|| "=".to_owned());
                 let (text, style) = match (connected, connecting) {
                     (true, _) => (
                         fmt(language, "ov_status_connected", &[&channel_name]),
@@ -132,12 +137,15 @@ impl OverlayView {
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
         let text_color = hex_color(&config.text_color, Color32::WHITE);
         let line_height = config.font_size.clamp(6, 72) as f32 + 6.0;
-        let visible = ((rect.height() - 12.0).max(0.0) / line_height) as usize;
+        let visible = ((rect.height() - 16.0).max(0.0) / line_height) as usize;
         let start = self.entries.len().saturating_sub(visible.max(1));
 
-        ui.add_space(5.0);
-        ui.set_clip_rect(rect.shrink(4.0));
-        ui.vertical(|ui| {
+        // Inner padding prevents text from touching/clipping at window edges.
+        let content_rect = rect.shrink2(egui::vec2(12.0, 8.0));
+        let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+        content_ui.set_clip_rect(content_rect);
+        content_ui.vertical(|ui| {
+            ui.set_width(content_rect.width());
             for entry in &self.entries[start..] {
                 match entry {
                     OverlayEntry::Chat(message) => {
@@ -149,11 +157,9 @@ impl OverlayView {
                         if style.is_framed() {
                             let tint = tint.unwrap_or("#101010");
                             let tint = hex_color(tint, Color32::from_gray(16));
-                            ui.painter().rect_filled(
-                                ui.available_rect_before_wrap(),
-                                3.0,
-                                tint,
-                            );
+                            let row = ui.available_rect_before_wrap();
+                            let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), line_height + 2.0));
+                            ui.painter().rect_filled(row, 3.0, tint);
                         }
                         ui.label(
                             RichText::new(format!("{} {}", icon, text))
@@ -166,14 +172,18 @@ impl OverlayView {
                         translated,
                         name_color,
                     } => {
-                        let name_color = hex_color(name_color, Color32::from_rgb(180, 140, 255));
+                        let name_color = readable_name_color(hex_color(
+                            name_color,
+                            Color32::from_rgb(180, 140, 255),
+                        ));
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label(
                                 RichText::new(original.clone())
                                     .font(font.clone())
                                     .color(name_color),
                             );
-                            ui.label(RichText::new(" → ").font(font.clone()).color(text_color));
+                            ui.label(RichText::new("->").font(font.clone()).color(text_color));
                             ui.label(
                                 RichText::new(translated.clone())
                                     .font(font.clone())
@@ -200,21 +210,26 @@ impl OverlayView {
         text_color: Color32,
     ) {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if config.show_timestamps && !message.timestamp.is_empty() {
                 ui.label(
-                    RichText::new(format!("[{}] ", message.timestamp))
+                    RichText::new(format!("[{}]", message.timestamp))
                         .font(font.clone())
                         .color(Color32::from_gray(130)),
                 );
             }
             if let Some(badge) = message.badge.as_deref() {
-                ui.label(RichText::new(format!("{} ", badge)).font(font.clone()));
+                ui.label(RichText::new(badge.to_owned()).font(font.clone()));
             }
-            let name_color = hex_color(&message.name_color, Color32::from_rgb(180, 140, 255));
+            let name_color = readable_name_color(hex_color(
+                &message.name_color,
+                Color32::from_rgb(180, 140, 255),
+            ));
             ui.label(
-                RichText::new(format!("{}: ", message.display_name))
+                RichText::new(format!("{}:", message.display_name))
                     .font(font.clone())
-                    .color(name_color),
+                    .color(name_color)
+                    .background_color(name_backplate(name_color)),
             );
 
             let body_color = if message.is_highlighted {
@@ -226,7 +241,7 @@ impl OverlayView {
 
             if let Some(response) = &message.command_response {
                 ui.label(
-                    RichText::new(format!("  {}", response))
+                    RichText::new(response.clone())
                         .font(font.clone())
                         .color(Color32::from_rgb(255, 210, 120)),
                 );
@@ -298,7 +313,7 @@ impl OverlayView {
             .alerts
             .get(index)
             .map(|alert| alert.label.clone())
-            .unwrap_or_else(|| "🔥".to_owned());
+            .unwrap_or_else(|| "!".to_owned());
         let anchor = ui.max_rect().center();
         let size = egui::vec2(220.0, 190.0);
         let alert_rect = egui::Rect::from_center_size(anchor - egui::vec2(0.0, 60.0), size);
@@ -320,7 +335,7 @@ impl OverlayView {
                     ),
                 );
             } else {
-                ui.label(RichText::new("🔥").size(72.0));
+                ui.label(RichText::new("!").size(72.0));
             }
             ui.label(RichText::new(label).size(20.0).color(Color32::from_rgb(255, 215, 0)));
         });
@@ -347,4 +362,32 @@ fn load_texture(ctx: &Context, name: String, bytes: &[u8]) -> Option<TextureHand
 
 pub fn hex_color(value: &str, fallback: Color32) -> Color32 {
     Color32::from_hex(value).unwrap_or_else(|_| fallback)
+}
+
+/// Boost dark Twitch nick colors so they remain readable on dark overlays.
+fn readable_name_color(color: Color32) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    // Relative luminance approximation (0..255 range).
+    let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+    if luminance >= 95.0 {
+        return color;
+    }
+    let lift = ((95.0 - luminance) / 95.0).clamp(0.0, 1.0);
+    let blend = |channel: u8| -> u8 {
+        let value = channel as f32 + (210.0 - channel as f32) * (0.45 + lift * 0.35);
+        value.clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(blend(r), blend(g), blend(b))
+}
+
+/// Soft backplate behind usernames: improves contrast for very dark colors
+/// without making bright colors look noisy.
+fn name_backplate(color: Color32) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+    if luminance < 130.0 {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 0)
+    }
 }

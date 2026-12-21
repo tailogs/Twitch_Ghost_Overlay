@@ -51,13 +51,15 @@ pub struct OverlayConfig {
     pub translation_color: String,
     pub emote_size: i32,
     pub show_timestamps: bool,
+    pub click_through: bool,
+    pub overlay_visible: bool,
 }
 
 impl Default for OverlayConfig {
     fn default() -> Self {
         Self {
-            x: 50,
-            y: 50,
+            x: 40,
+            y: 40,
             width: 550,
             height: 450,
             opacity: 0.78,
@@ -70,6 +72,8 @@ impl Default for OverlayConfig {
             translation_color: "#44DDFF".to_owned(),
             emote_size: 22,
             show_timestamps: false,
+            click_through: false,
+            overlay_visible: true,
         }
     }
 }
@@ -110,6 +114,8 @@ pub struct AppState {
     pub show_events: bool,
     pub auto_translate: bool,
     pub censor_enabled: bool,
+    /// Set after first successful layout/save so we don't re-apply default side-by-side placement.
+    pub control_position_set: bool,
 }
 
 impl Default for AppState {
@@ -120,6 +126,7 @@ impl Default for AppState {
             show_events: true,
             auto_translate: true,
             censor_enabled: true,
+            control_position_set: false,
         }
     }
 }
@@ -186,7 +193,7 @@ impl Default for AlertConfig {
         Self {
             keywords: Vec::new(),
             image_url: String::new(),
-            label: "🔥".to_owned(),
+            label: "Алерт".to_owned(),
             duration: 4000,
         }
     }
@@ -223,7 +230,7 @@ impl AlertsConfig {
             alert.image_url.truncate(4096);
             alert.label.truncate(64);
             if alert.label.is_empty() {
-                alert.label = "🔥".to_owned();
+                alert.label = "Алерт".to_owned();
             }
             alert.duration = alert.duration.clamp(500, 60_000);
         }

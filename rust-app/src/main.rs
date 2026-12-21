@@ -46,11 +46,16 @@ fn main() -> eframe::Result<()> {
     let (irc_tx, irc_rx) = mpsc::channel(64);
     let (http_tx, http_rx) = mpsc::channel(64);
 
+    let (tray_action_tx, tray_action_rx) = std::sync::mpsc::channel();
     let handle = AppHandle {
         shutdown: Arc::new(AtomicBool::new(false)),
         control_visible: Arc::new(AtomicBool::new(true)),
+        overlay_visible: Arc::new(AtomicBool::new(overlay_config.overlay_visible)),
+        click_through: Arc::new(AtomicBool::new(overlay_config.click_through)),
         events: event_tx,
         commands: command_tx,
+        tray_actions: tray_action_tx,
+        tray_actions_rx: Arc::new(Mutex::new(tray_action_rx)),
         state: Arc::new(Mutex::new(model::SharedState::new(
             overlay_config.clone(),
             app_state,
@@ -71,7 +76,7 @@ fn main() -> eframe::Result<()> {
 
     tray::spawn(handle.clone());
 
-    let viewport = ViewportBuilder::default()
+    let mut viewport = ViewportBuilder::default()
         .with_title("Twitch Ghost Overlay")
         .with_inner_size(egui::vec2(
             overlay_config.width as f32,
@@ -84,7 +89,11 @@ fn main() -> eframe::Result<()> {
         .with_transparent(true)
         .with_decorations(false)
         .with_taskbar(false)
+        .with_visible(overlay_config.overlay_visible)
         .with_window_level(egui::viewport::WindowLevel::AlwaysOnTop);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(icon);
+    }
 
     let options = eframe::NativeOptions {
         viewport,
@@ -104,6 +113,20 @@ fn main() -> eframe::Result<()> {
             )) as Box<dyn eframe::App>)
         }),
     )
+}
+
+fn load_app_icon() -> Option<egui::viewport::IconData> {
+    let bytes = include_bytes!("../icon.ico");
+    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some(egui::viewport::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn run_network(

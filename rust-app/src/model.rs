@@ -33,25 +33,25 @@ impl SystemStyle {
     /// (icon, colour, optional background tint)
     pub fn visuals(self) -> (&'static str, &'static str, Option<&'static str>) {
         match self {
-            Self::Info => ("»", "#AAAAAA", None),
-            Self::Event => ("★", "#88AAFF", None),
-            Self::Connect => ("✓", "#00FF88", None),
-            Self::Warn => ("⚠", "#FFCC44", None),
-            Self::Error => ("✗", "#FF4444", None),
-            Self::Delete => ("🗑", "#FF7777", None),
-            Self::Ban => ("🚫", "#FF5555", None),
-            Self::Timeout => ("⏱", "#FF8800", None),
-            Self::Clear => ("🧹", "#FFAA00", None),
-            Self::Alert => ("🔔", "#FFD700", None),
-            Self::Whisper => ("💬", "#FF88CC", None),
-            Self::Raid => ("⚔", "#FF8800", Some("#1e0d00")),
-            Self::Sub => ("⭐", "#00FFAA", Some("#001e0d")),
-            Self::GiftSub => ("🎁", "#FFCC44", Some("#1e1800")),
-            Self::Bits => ("💎", "#9146FF", Some("#10001e")),
-            Self::Reward => ("🎁", "#FFD700", Some("#1e1800")),
-            Self::Highlight => ("✨", "#FFFF44", Some("#1e1e00")),
-            Self::Announce => ("📢", "#44DDFF", Some("#00151e")),
-            Self::FirstMsg => ("👋", "#FF88CC", Some("#1e0015")),
+            Self::Info => ("", "#AAAAAA", None),
+            Self::Event => ("*", "#88AAFF", None),
+            Self::Connect => ("+", "#00FF88", None),
+            Self::Warn => ("!", "#FFCC44", None),
+            Self::Error => ("!", "#FF4444", None),
+            Self::Delete => ("-", "#FF7777", None),
+            Self::Ban => ("BAN", "#FF5555", None),
+            Self::Timeout => ("TIMEOUT", "#FF8800", None),
+            Self::Clear => ("", "#FFAA00", None),
+            Self::Alert => ("ALERT", "#FFD700", None),
+            Self::Whisper => ("WHISPER", "#FF88CC", None),
+            Self::Raid => ("RAID", "#FF8800", Some("#1e0d00")),
+            Self::Sub => ("SUB", "#00FFAA", Some("#001e0d")),
+            Self::GiftSub => ("GIFT", "#FFCC44", Some("#1e1800")),
+            Self::Bits => ("BITS", "#9146FF", Some("#10001e")),
+            Self::Reward => ("REWARD", "#FFD700", Some("#1e1800")),
+            Self::Highlight => ("*", "#FFFF44", Some("#1e1e00")),
+            Self::Announce => ("ANN", "#44DDFF", Some("#00151e")),
+            Self::FirstMsg => ("HI", "#FF88CC", Some("#1e0015")),
         }
     }
 
@@ -129,6 +129,16 @@ pub enum ControlCommand {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    OpenControl,
+    ToggleOverlay,
+    ToggleClickThrough,
+    ClearChat,
+    About,
+    Quit,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConnectionState {
     pub connected: bool,
@@ -185,8 +195,12 @@ impl SharedState {
 pub struct AppHandle {
     pub shutdown: Arc<AtomicBool>,
     pub control_visible: Arc<AtomicBool>,
+    pub overlay_visible: Arc<AtomicBool>,
+    pub click_through: Arc<AtomicBool>,
     pub events: tokio::sync::mpsc::Sender<UiEvent>,
     pub commands: tokio::sync::mpsc::Sender<ControlCommand>,
+    pub tray_actions: std::sync::mpsc::Sender<TrayAction>,
+    pub tray_actions_rx: Arc<Mutex<std::sync::mpsc::Receiver<TrayAction>>>,
     pub state: Arc<Mutex<SharedState>>,
     pub logs: Arc<Mutex<LogBuffer>>,
     pub ui_ctx: Arc<Mutex<Option<egui::Context>>>,
@@ -206,13 +220,31 @@ impl AppHandle {
     }
 
     pub fn show_control(&self) {
+        // Only set the flag; the UI frame applies viewport commands.
         self.control_visible.store(true, Ordering::Relaxed);
-        self.repaint_all();
     }
 
     pub fn hide_control(&self) {
         self.control_visible.store(false, Ordering::Relaxed);
-        self.repaint_all();
+    }
+
+    pub fn toggle_overlay_visible(&self) -> bool {
+        let previous = self.overlay_visible.load(Ordering::Relaxed);
+        let next = !previous;
+        self.overlay_visible.store(next, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            state.overlay.overlay_visible = next;
+        }
+        next
+    }
+
+    pub fn toggle_click_through(&self) -> bool {
+        let next = !self.click_through.load(Ordering::Relaxed);
+        self.click_through.store(next, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            state.overlay.click_through = next;
+        }
+        next
     }
 
     pub fn send_event(&self, event: UiEvent) {

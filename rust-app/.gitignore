@@ -1,4 +1,9 @@
 /target/
 *.log
-app.log.old
+app.log*
 *.tmp
+chat_logs/
+emote_cache/
+*_config.json
+app_state.json
+*.zip

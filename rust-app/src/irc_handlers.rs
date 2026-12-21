@@ -80,13 +80,13 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     });
 
     let badge = if line.tag("badges").starts_with("broadcaster") {
-        Some("🎬".to_owned())
+        Some("[LIVE]".to_owned())
     } else if line.tag("mod") == "1" {
-        Some("🔧".to_owned())
+        Some("[MOD]".to_owned())
     } else if line.tag("vip") == "1" {
-        Some("💎".to_owned())
+        Some("[VIP]".to_owned())
     } else if line.tag("subscriber") == "1" {
-        Some("⭐".to_owned())
+        Some("[SUB]".to_owned())
     } else {
         None
     };
@@ -105,9 +105,9 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let twitch_highlight = line.tag("msg-id") == "highlighted-message";
     if custom_reward || twitch_highlight {
         if text.is_empty() {
-            text = "🎁 [награда активирована]".to_owned();
+            text = "[GIFT] [награда активирована]".to_owned();
         } else {
-            text = format!("{} {}", if twitch_highlight { "✨" } else { "🎁" }, text);
+            text = format!("{} {}", if twitch_highlight { "*" } else { "Подарок" }, text);
         }
         drop(state);
         if custom_reward {
@@ -274,17 +274,17 @@ fn build_usernotice_text(msg_id: &str, line: &IrcLine) -> String {
     let months = line.tag("msg-param-cumulative-months");
     let streak = line.tag("msg-param-streak-months");
     match msg_id {
-        "raid" => format!("Рейд: {} зрителей от {}!", if count.is_empty() { "?" } else { count }, if source.is_empty() { "?" } else { source }),
+        "raid" => format!("Рейд: {} зрителей от {}!", if count.is_empty() { "=" } else { count }, if source.is_empty() { "=" } else { source }),
         "unraid" => format!("Рейд отменён: {}", name),
         "sub" => format!("{} оформил подписку на {} мес. ({})", name, if months.is_empty() { "1" } else { months }, line.tag("msg-param-sub-plan")),
-        "resub" => format!("{} продлил подписку ({} мес., серия {})", name, if months.is_empty() { "?" } else { months }, if streak.is_empty() { "0" } else { streak }),
-        "subgift" => format!("{} подарил подписку {}!", name, fallback(line.tag("msg-param-recipient-display-name"), "?")),
-        "submysterygift" => format!("{} подарил {} подписок сообществу!", name, fallback(line.tag("msg-param-mass-gift-count"), "?")),
-        "anonsubgift" => format!("Аноним подарил подписку {}", fallback(line.tag("msg-param-recipient-display-name"), "?")),
-        "anonsubmysterygift" => format!("Аноним подарил {} подписок сообществу!", fallback(line.tag("msg-param-mass-gift-count"), "?")),
-        "giftpaidupgrade" => format!("{} апгрейд подарка от {}", name, fallback(line.tag("msg-param-sender-login"), "?")),
+        "resub" => format!("{} продлил подписку ({} мес., серия {})", name, if months.is_empty() { "=" } else { months }, if streak.is_empty() { "0" } else { streak }),
+        "subgift" => format!("{} подарил подписку {}!", name, fallback(line.tag("msg-param-recipient-display-name"), "=")),
+        "submysterygift" => format!("{} подарил {} подписок сообществу!", name, fallback(line.tag("msg-param-mass-gift-count"), "=")),
+        "anonsubgift" => format!("Аноним подарил подписку {}", fallback(line.tag("msg-param-recipient-display-name"), "=")),
+        "anonsubmysterygift" => format!("Аноним подарил {} подписок сообществу!", fallback(line.tag("msg-param-mass-gift-count"), "=")),
+        "giftpaidupgrade" => format!("{} апгрейд подарка от {}", name, fallback(line.tag("msg-param-sender-login"), "=")),
         "primepaidupgrade" => format!("{} апгрейд Prime → платная подписка", name),
-        "bitsbadgetier" => format!("{} получил Bits-бейдж за {} битсов!", name, fallback(line.tag("msg-param-threshold"), "?")),
+        "bitsbadgetier" => format!("{} получил Bits-бейдж за {} битсов!", name, fallback(line.tag("msg-param-threshold"), "=")),
         "announcement" => if line.trailing.is_empty() { "Анонс".to_owned() } else { line.trailing.clone() },
         "viewermilestone" => format!("{} достиг вехи: {} = {}", name, line.tag("msg-param-category"), line.tag("msg-param-value")),
         "ritual" => format!("{} выполнил ритуал: {}", name, line.tag("msg-param-ritual-name")),
@@ -347,7 +347,7 @@ pub fn clearmsg(handle: &AppHandle, line: &IrcLine) {
     if !state.app.show_events {
         return;
     }
-    let login = fallback(line.tag("login"), "?");
+    let login = fallback(line.tag("login"), "=");
     let target = line.tag("target-msg-id");
     let deleted = sanitize_message(&line.trailing, false);
     state.stats.events = state.stats.events.saturating_add(1);

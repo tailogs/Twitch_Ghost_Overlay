@@ -5,6 +5,7 @@ edition = "2021"
 authors = ["Tailogs"]
 description = "Transparent, click-through Twitch chat overlay for Windows"
 license = "MIT"
+build = "build.rs"
 
 [dependencies]
 # GUI: egui/eframe (industry standard, no build.rs, MIT/Apache)
@@ -28,8 +29,8 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 # HTTP (TLS via rustls, no OpenSSL/system TLS dependency)
 reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }
 
-# Image decoding for emotes and alert images
-image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg"] }
+# Image decoding for emotes, alert images and the app icon
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "ico"] }
 
 # Well-audited regex engine for parsing/sanitizing chat text
 regex = "1"
@@ -39,6 +40,7 @@ raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+
 
 [profile.release]
 opt-level = 3

@@ -98,7 +98,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     channel: Some(channel.clone()),
                 });
                 handle.send_event(UiEvent::System {
-                    text: "⚠ Переподключение...".to_owned(),
+                    text: "[!] Переподключение...".to_owned(),
                     style: SystemStyle::Warn,
                 });
                 if let Ok(mut state) = handle.state.lock() {
@@ -275,7 +275,7 @@ async fn connect_once(
                                             channel: Some(channel.to_owned()),
                                         });
                                         handle.send_event(UiEvent::System {
-                                            text: format!("✓ Подключено к #{}", channel),
+                                            text: format!("[OK] Подключено к #{}", channel),
                                             style: SystemStyle::Connect,
                                         });
                                     }

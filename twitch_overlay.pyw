@@ -5057,6 +5057,11 @@ class TrayManager:
             self.overlay.close()
         except Exception:
             pass
+        # Fallback: ensure process exits even if a Tk thread hangs.
+        try:
+            self.overlay.root.after(800, lambda: os._exit(0))
+        except Exception:
+            os._exit(0)
 
     def _build_menu(self):
         try:

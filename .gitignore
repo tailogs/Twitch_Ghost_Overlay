@@ -3,118 +3,35 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# C extensions
-*.so
-
 # Distribution / packaging
 .Python
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-share/python-wheels/
 *.egg-info/
-.installed.cfg
+.eggs/
 *.egg
-MANIFEST
 
 # PyInstaller
-#  Usually these files are written by a python script from a template
-#  before launching pyinstaller.
 *.manifest
 *.spec
 
-# Installer logs
-pip-log.txt
-pip-delete-this-directory.txt
-
-# Unit test / coverage reports
-htmlcov/
-.toml
-.cache
-.pytest_cache/
-.noscript
-.pytest_cache/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-*.py,cover
-.htmlcov/
-.hypothesis/
-.run/
-
-# Translations
-*.mo
-*.pot
-
-# Django stuff:
+# Logs / runtime
 *.log
-local_settings.py
-db.sqlite3
-db.sqlite3-journal
+app.log*
+crash_log.txt
+overlay.log
 
-# Flask stuff:
-instance/
-.webassets-cache
+# Local app data
+chat_logs/
+emote_cache/
+*_config.json
+app_state.json
+launcher_state.json
+supervisor_state.json
+heartbeat.tmp
 
-# Scrapy stuff:
-.scrapy
-
-# Sphinx documentation
-docs/_build/
-
-# PyBuilder
-.pybuilder/
-target/
-
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# IPython
-profile_default/
-ipython_config.py
-
-# pyenv
-#   For a library or package, you might want to ignore these files since the Python version is individual.
-# .python-version
-
-# pipenv
-#   According to pypa/pipenv#1191, it is recommended to include Pipfile.lock in version control.
-#   However, in case of collaboration, if you wish to ignore it, uncomment the following line:
-#Pipfile.lock
-
-# poetry
-#   Similarly, Python poetry uses poetry.lock to control dependencies.
-#   Uncomment the following line if you wish to ignore it:
-#poetry.lock
-
-# pdm
-#   Similar to Pipfile.lock / poetry.lock, pdm manages dependencies with pdm.lock
-#pdm.lock
-#   pdm local configuration
-.pdm-python.path
-.pdm-build/
-
-# PEP 582 project packages
-__pypackages__/
-
-# Celery stuff
-celerybeat-schedule
-celerybeat-pid
-
-# SageMath parsed files
-*.sage.py
+# Archives / local bundles
+*.zip
 
 # Environments
 .env
@@ -125,46 +42,12 @@ ENV/
 env.bak/
 venv.bak/
 
-# Spyder project settings
-.spyderproject
-.spyproject
-
-# Rope project settings
-.ropeproject
-
-# mkdocs documentation
-/site
-
-# mypy
-.mypy_cache/
-.dmypy.json
-dmypy.json
-
-# Pyre type checker
-.pyre/
-
-# pytype static type analyzer
-.pytype/
-
-# Cython debug symbols
-cython_debug/
-
-# PyCharm / VS Code / IDE settings
+# IDE
 .idea/
 .vscode/
 *.swp
 *.swo
-.project
-.pydevproject
 
-# Other
-chat_logs/
-app_state.json
-heartbeat.tmp
-supervisor_state.json
-emote_cache/
-alerts_config.json
-launcher_state.json
-overlay_config.json
-crash_log.txt
-filters_config.json
+# Rust
+rust-app/target/
+target/

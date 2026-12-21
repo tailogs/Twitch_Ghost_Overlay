@@ -8,6 +8,7 @@ use crate::i18n::{fmt, tr, Lang};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
 use crate::overlay::{hex_color, OverlayView};
+use crate::tray::show_about_dialog;
 use crate::stats;
 use egui::{
     Color32, Context, Pos2, RichText, Ui, Vec2, ViewportBuilder, ViewportClass, ViewportCommand,
@@ -47,6 +48,9 @@ pub struct OverlayApp {
     control: ControlUi,
     last_geometry: Option<(i32, i32, i32, i32)>,
     last_opacity: f32,
+    last_click_through: bool,
+    last_overlay_visible: bool,
+    control_position_initialized: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
 }
@@ -69,9 +73,13 @@ impl OverlayApp {
         let opacity = overlay.opacity;
         let geometry = (overlay.x, overlay.y, overlay.width, overlay.height);
 
+        let control_position_initialized = {
+            let state = handle.state();
+            state.app.control_position_set
+        };
         let mut app_struct = Self {
             control: ControlUi::new(Draft {
-                overlay,
+                overlay: overlay.clone(),
                 app,
                 filters,
                 alerts,
@@ -81,9 +89,14 @@ impl OverlayApp {
             overlay_view: OverlayView::new(),
             last_geometry: Some(geometry),
             last_opacity: opacity,
+            last_click_through: overlay.click_through,
+            last_overlay_visible: overlay.overlay_visible,
+            control_position_initialized,
             #[cfg(windows)]
             hwnd: None,
         };
+
+        configure_fonts(&cc.egui_ctx);
 
         if let Ok(mut guard) = handle.ui_ctx.lock() {
             *guard = Some(cc.egui_ctx.clone());
@@ -98,7 +111,7 @@ impl OverlayApp {
             if let Ok(window_handle) = cc.window_handle() {
                 if let RawWindowHandle::Win32(win32) = window_handle.as_raw() {
                     let hwnd = win32.hwnd.get() as isize;
-                    configure_overlay_hwnd(hwnd, opacity);
+                    configure_overlay_hwnd(hwnd, opacity, overlay.click_through);
                     app_struct.hwnd = Some(hwnd);
                 } else {
                     write_log(&handle.logs, Level::Warn, "unexpected window handle type");
@@ -111,18 +124,86 @@ impl OverlayApp {
         app_struct
     }
 
-    fn control_builder(&self, language: Lang) -> ViewportBuilder {
-        ViewportBuilder::default()
+    fn control_builder(&mut self, language: Lang) -> ViewportBuilder {
+        let (x, y) = initial_control_position(&self.handle.state().overlay);
+        let mut builder = ViewportBuilder::default()
             .with_title(tr(language, "app_title"))
             .with_inner_size(Vec2::new(820.0, 640.0))
             .with_min_inner_size(Vec2::new(560.0, 420.0))
             .with_visible(self.handle.control_visible.load(Ordering::Relaxed))
-            .with_resizable(true)
+            .with_resizable(true);
+        // Place control panel next to overlay on first launch (no saved position).
+        if !self.control_position_initialized {
+            builder = builder.with_position(Pos2::new(x as f32, y as f32));
+            self.control_position_initialized = true;
+            if let Ok(mut state) = self.handle.state.lock() {
+                state.app.control_position_set = true;
+            }
+        }
+        builder
+    }
+
+    fn process_tray_actions(&mut self, ctx: &Context) {
+        // Drain tray actions on UI thread to avoid tray/UI deadlocks.
+        let mut actions = Vec::new();
+        if let Ok(rx) = self.handle.tray_actions_rx.lock() {
+            while let Ok(action) = rx.try_recv() {
+                actions.push(action);
+            }
+        }
+        for action in actions {
+            match action {
+                crate::model::TrayAction::OpenControl => {
+                    self.handle.show_control();
+                    // Bring window to front if it is already open.
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
+                }
+                crate::model::TrayAction::ToggleOverlay => {
+                    let visible = self.handle.toggle_overlay_visible();
+                    if let Ok(mut state) = self.handle.state.lock() {
+                        state.overlay.overlay_visible = visible;
+                    }
+                    // Apply immediately for reliability.
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
+                    #[cfg(windows)]
+                    if let Some(hwnd) = self.hwnd {
+                        set_window_visible(hwnd, visible);
+                    }
+                }
+                crate::model::TrayAction::ToggleClickThrough => {
+                    let click_through = self.handle.toggle_click_through();
+                    if let Ok(mut state) = self.handle.state.lock() {
+                        state.overlay.click_through = click_through;
+                    }
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(click_through));
+                    #[cfg(windows)]
+                    if let Some(hwnd) = self.hwnd {
+                        set_click_through(hwnd, click_through);
+                    }
+                }
+                crate::model::TrayAction::ClearChat => {
+                    self.overlay_view.clear();
+                    // also emit a small system event is unnecessary; clear overlay view directly.
+                }
+                crate::model::TrayAction::About => {
+                    show_about_dialog();
+                }
+                crate::model::TrayAction::Quit => {
+                    crate::log::log(&self.handle.logs, crate::log::Level::Info, "quit requested from tray");
+                    self.handle.request_shutdown();
+                }
+            }
+        }
     }
 
     fn apply_geometry(&mut self, ctx: &Context) {
         let config = self.handle.state().overlay.clone();
         let geometry = (config.x, config.y, config.width, config.height);
+        let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
+        let click_through = self.handle.click_through.load(Ordering::Relaxed);
+
         if self.last_geometry != Some(geometry) {
             ctx.send_viewport_cmd_to(
                 ViewportId::ROOT,
@@ -134,12 +215,34 @@ impl OverlayApp {
             );
             self.last_geometry = Some(geometry);
         }
-        if (self.last_opacity - config.opacity).abs() > 0.001 {
+        if self.last_overlay_visible != overlay_visible {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(overlay_visible));
+            #[cfg(windows)]
+            if let Some(hwnd) = self.hwnd {
+                set_window_visible(hwnd, overlay_visible);
+            }
+            self.last_overlay_visible = overlay_visible;
+        }
+        // Keep mouse passthrough in sync at egui viewport level.
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(click_through));
+
+        if (self.last_opacity - config.opacity).abs() > 0.001 || self.last_click_through != click_through || self.last_overlay_visible != overlay_visible {
             #[cfg(windows)]
             if let Some(hwnd) = self.hwnd {
                 set_window_alpha(hwnd, config.opacity);
+                set_click_through(hwnd, click_through);
             }
             self.last_opacity = config.opacity;
+            self.last_click_through = click_through;
+        }
+
+        // Re-apply Win32 styles every frame while click-through is active.
+        // winit/eframe may reset extended window styles during updates.
+        #[cfg(windows)]
+        if click_through && overlay_visible {
+            if let Some(hwnd) = self.hwnd {
+                set_click_through(hwnd, true);
+            }
         }
     }
 }
@@ -151,6 +254,8 @@ impl eframe::App for OverlayApp {
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(500));
+
+        self.process_tray_actions(ctx);
 
         let language = Lang::from_str(&self.handle.state().app.language);
         let max_messages = self.handle.state().overlay.max_messages;
@@ -180,6 +285,8 @@ impl eframe::App for OverlayApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| {
+                // Overlay is display-only: never capture/select text with mouse.
+                ui.style_mut().interaction.selectable_labels = false;
                 let (config, alerts) = {
                     let state = self.handle.state();
                     (state.overlay.clone(), state.alerts.clone())
@@ -187,29 +294,34 @@ impl eframe::App for OverlayApp {
                 self.overlay_view.ui(ui, &config, &alerts);
             });
 
-        let builder = self.control_builder(language);
-        let control = &mut self.control;
-        let handle = self.handle.clone();
-        ctx.show_viewport_immediate(control_viewport(), builder, move |ctx, class| {
-            if class == ViewportClass::Embedded {
-                egui::Window::new(tr(language, "app_title"))
-                    .resizable(true)
-                    .show(ctx, |ui| control.render(ui, &handle, language));
-            } else {
-                if ctx.input(|input| input.viewport().close_requested()) {
-                    handle.hide_control();
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                    return;
+        // Keep the click-through state in sync even when the user toggles it
+        // from the tray while the control panel is hidden.
+
+        if self.handle.control_visible.load(Ordering::Relaxed) {
+            let builder = self.control_builder(language);
+            let control = &mut self.control;
+            let handle = self.handle.clone();
+            ctx.show_viewport_immediate(control_viewport(), builder, move |ctx, class| {
+                if class == ViewportClass::Embedded {
+                    egui::Window::new(tr(language, "app_title"))
+                        .resizable(true)
+                        .show(ctx, |ui| control.render(ui, &handle, language));
+                } else {
+                    if ctx.input(|input| input.viewport().close_requested()) {
+                        handle.hide_control();
+                        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        return;
+                    }
+                    control.update(ctx, &handle, language);
                 }
-                control.update(ctx, &handle, language);
-            }
-        });
+            });
+        }
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        // Fully transparent framebuffer; message backgrounds are drawn only
-        // when the user enables them. Uniform opacity is applied by Win32.
-        [0.0, 0.0, 0.0, 0.0]
+        // Fully transparent framebuffer: overlay background is controlled only by
+        // per-message drawing. This allows a fully invisible overlay.
+        egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
     }
 
     fn persist_egui_memory(&self) -> bool {
@@ -248,7 +360,7 @@ impl ControlUi {
             highlight_input,
             alert_keywords_input: String::new(),
             alert_image_input: String::new(),
-            alert_label_input: "🔥".to_owned(),
+            alert_label_input: "Алерт".to_owned(),
             alert_duration_input: "4000".to_owned(),
             selected_alert: None,
             synced_alert: None,
@@ -267,6 +379,9 @@ impl ControlUi {
         self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
         self.draft.filters.clamp();
         self.draft.alerts.clamp();
+        // Tray toggles are the source of truth for these runtime flags.
+        self.draft.overlay.overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
+        self.draft.overlay.click_through = handle.click_through.load(Ordering::Relaxed);
         {
             let mut state = handle.state();
             state.overlay = self.draft.overlay.clone();
@@ -408,6 +523,21 @@ impl ControlUi {
             integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
             integer_field(ui, &tr(language, "width").to_owned(), &mut self.draft.overlay.width);
             integer_field(ui, &tr(language, "height").to_owned(), &mut self.draft.overlay.height);
+            ui.add_space(6.0);
+            let mut overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
+            if ui.checkbox(&mut overlay_visible, tr(language, "show_overlay")).changed() {
+                handle.overlay_visible.store(overlay_visible, Ordering::Relaxed);
+                self.draft.overlay.overlay_visible = overlay_visible;
+            }
+            let mut click_through = handle.click_through.load(Ordering::Relaxed);
+            if ui
+                .checkbox(&mut click_through, tr(language, "click_through"))
+                .changed()
+            {
+                handle.click_through.store(click_through, Ordering::Relaxed);
+                self.draft.overlay.click_through = click_through;
+            }
+            ui.label(RichText::new(tr(language, "click_through_hint")).small().color(Color32::from_gray(160)));
         });
         ui.collapsing(tr(language, "appearance"), |ui| {
             ui.add(
@@ -568,7 +698,7 @@ impl ControlUi {
                     keywords: split_keywords(&self.alert_keywords_input),
                     image_url: self.alert_image_input.trim().to_owned(),
                     label: if self.alert_label_input.trim().is_empty() {
-                        "🔥".to_owned()
+                        "Алерт".to_owned()
                     } else {
                         self.alert_label_input.trim().to_owned()
                     },
@@ -730,22 +860,97 @@ fn srgb_to_hex(rgb: [u8; 3]) -> String {
     format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
 }
 
+fn configure_fonts(ctx: &Context) {
+    use egui::{FontData, FontDefinitions, FontFamily};
+
+    let mut fonts = FontDefinitions::default();
+    // Load Windows fonts so Cyrillic and common symbols render without tofu.
+    let candidates: &[(&str, &[u8], &str)] = &[
+        ("segoeui", include_windows_font("C:\\Windows\\Fonts\\segoeui.ttf"), "Segoe UI"),
+        ("seguisym", include_windows_font("C:\\Windows\\Fonts\\seguisym.ttf"), "Segoe UI Symbol"),
+        ("consola", include_windows_font("C:\\Windows\\Fonts\\consola.ttf"), "Consolas"),
+        ("arial", include_windows_font("C:\\Windows\\Fonts\\arial.ttf"), "Arial"),
+    ];
+
+    let mut installed = Vec::new();
+    for (key, bytes, _name) in candidates {
+        if bytes.is_empty() {
+            continue;
+        }
+        fonts
+            .font_data
+            .insert((*key).to_owned(), FontData::from_owned(bytes.to_vec()).into());
+        installed.push((*key).to_owned());
+    }
+
+    if !installed.is_empty() {
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .splice(0..0, installed.iter().cloned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .splice(0..0, installed.iter().cloned());
+        // Keep egui default fallbacks after our Windows fonts.
+        ctx.set_fonts(fonts);
+    }
+}
+
+fn include_windows_font(path: &str) -> &'static [u8] {
+    // Read at startup from system fonts; missing files are tolerated.
+    // This avoids bundling copyrighted font binaries into the executable.
+    static EMPTY: &[u8] = &[];
+    match std::fs::read(path) {
+        Ok(bytes) => Box::leak(bytes.into_boxed_slice()),
+        Err(_) => EMPTY,
+    }
+}
+
+fn initial_control_position(overlay: &OverlayConfig) -> (i32, i32) {
+    // On first launch place control panel to the right of overlay so both are visible.
+    // Use a conservative offset that works on common laptop/desktop resolutions.
+    let x = overlay.x.saturating_add(overlay.width).saturating_add(30);
+    let y = overlay.y.saturating_add(20);
+    // Keep on-screen for small displays.
+    let x = if x > 1200 { 520 } else { x.max(40) };
+    let y = y.clamp(20, 800);
+    (x, y)
+}
+
 #[cfg(windows)]
-fn configure_overlay_hwnd(hwnd: isize, opacity: f32) {
+fn set_window_visible(hwnd: isize, visible: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
+    unsafe {
+        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
+        ShowWindow(hwnd as HWND, cmd);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_window_visible(_hwnd: isize, _visible: bool) {}
+
+
+#[cfg(windows)]
+fn configure_overlay_hwnd(hwnd: isize, opacity: f32, click_through: bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+        WS_EX_TOOLWINDOW,
     };
     unsafe {
         let handle = hwnd as HWND;
         let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
-        let style = previous
-            | WS_EX_LAYERED
-            | WS_EX_TRANSPARENT
-            | WS_EX_NOACTIVATE
-            | WS_EX_TOOLWINDOW;
+        let mut style = previous | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        if click_through {
+            style |= windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+        } else {
+            style &= !windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+        }
         SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
         SetWindowPos(
             handle,
@@ -759,6 +964,29 @@ fn configure_overlay_hwnd(hwnd: isize, opacity: f32) {
         set_window_alpha(hwnd, opacity);
     }
 }
+
+#[cfg(windows)]
+fn set_click_through(hwnd: isize, enabled: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+    };
+    unsafe {
+        let handle = hwnd as HWND;
+        let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        let next = if enabled {
+            previous | WS_EX_TRANSPARENT
+        } else {
+            previous & !WS_EX_TRANSPARENT
+        };
+        if next != previous {
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, next as isize);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_click_through(_hwnd: isize, _enabled: bool) {}
 
 #[cfg(windows)]
 fn set_window_alpha(hwnd: isize, opacity: f32) {

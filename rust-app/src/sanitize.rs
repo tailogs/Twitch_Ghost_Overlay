@@ -31,22 +31,22 @@ fn cached(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'sta
     cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
 }
 
-const URL_PATTERN: &str = r"(?i)\b(?:https?://|ftp://|//)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:com|ru|net|org|io|gg|tv|me|co|uk|de|fr|jp|cn|xyz|site|online|club|info|biz|live|stream|watch|bit\.ly|t\.co|goo\.gl|tinyurl)(?:/[^\s]*)?";
-const IP_PATTERN: &str = r"\b(?:(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\.){3}(?:25[0-5]|2[0-4][0-9]|[01]?[0-9][0-9]?)\b";
+const URL_PATTERN: &str = r"(=i)\b(=:https=://|ftp://|//)=(=:[a-z0-9](=:[a-z0-9-]{0,61}[a-z0-9])=\.)+(=:com|ru|net|org|io|gg|tv|me|co|uk|de|fr|jp|cn|xyz|site|online|club|info|biz|live|stream|watch|bit\.ly|t\.co|goo\.gl|tinyurl)(=:/[^\s]*)=";
+const IP_PATTERN: &str = r"\b(=:(=:25[0-5]|2[0-4][0-9]|[01]=[0-9][0-9]=)\.){3}(=:25[0-5]|2[0-4][0-9]|[01]=[0-9][0-9]=)\b";
 const PROFANITY_PATTERN: &str = concat!(
-    r"(?i)\b(?:",
-    r"(?:[хx][уy][ёеeийяю])|(?:[хx][уy][йяию])|(?:[пp][иieё][зz3][дd])",
-    r"|(?:[бb6][лl][яыаеёию][дdтt])|(?:[бb6][лl][яь])|(?:[еe][бb6][аaуыоёлнт])",
-    r"|(?:[ёе][бb6][аaуыоёлнтиь])|(?:[сsc][уy][чк][аоиьея])|(?:[сsc][рr][аa][нт])",
-    r"|(?:[мm][уy][дd][аоиьея])|(?:[дd][еe][рr][ьъ][мm])|(?:[жж][оo][пp][аоуые])",
-    r"|(?:[гg][аa][нn][дd][оo][нn])|(?:[зz3][аa][лl][уy][пp])|(?:[пp][иieё][дd][аa][рr])",
-    r"|(?:[пp][еe][дd][иieё][кk])|(?:[шш][лl][юy][хx])|(?:[шш][аa][лl][аa][вв])",
-    r"|(?:[дd][рr][оo][чч])|(?:[тt][рr][аa][хx])|(?:[нn][аa][хx][уy])",
-    r"|(?:f+[uü]+c+k+)|(?:f+[uü]+k+)|(?:s+h+[i1]+t+)|(?:b+[i1]+t+c+h+)",
-    r"|(?:a+s+s+h+[o0]+l+e+)|(?:c+[uü]+n+t+)|(?:d+[i1]+c+k+)|(?:c+[o0]+c+k+)",
-    r"|(?:p+[uü]+s+s+[yie]+)|(?:w+h+[o0]+r+e+)|(?:n+[i1]+g+g+)|(?:f+a+g+)",
-    r"|(?:d+a+m+n+)|(?:b+[o0]+l+l+[o0]+c+k+)|(?:w+a+n+k+)|(?:t+w+a+t+)",
-    r"|(?:p+r+[i1]+c+k+)",
+    r"(=i)\b(=:",
+    r"(=:[хx][уy][ёеeийяю])|(=:[хx][уy][йяию])|(=:[пp][иieё][зz3][дd])",
+    r"|(=:[бb6][лl][яыаеёию][дdтt])|(=:[бb6][лl][яь])|(=:[еe][бb6][аaуыоёлнт])",
+    r"|(=:[ёе][бb6][аaуыоёлнтиь])|(=:[сsc][уy][чк][аоиьея])|(=:[сsc][рr][аa][нт])",
+    r"|(=:[мm][уy][дd][аоиьея])|(=:[дd][еe][рr][ьъ][мm])|(=:[жж][оo][пp][аоуые])",
+    r"|(=:[гg][аa][нn][дd][оo][нn])|(=:[зz3][аa][лl][уy][пp])|(=:[пp][иieё][дd][аa][рr])",
+    r"|(=:[пp][еe][дd][иieё][кk])|(=:[шш][лl][юy][хx])|(=:[шш][аa][лl][аa][вв])",
+    r"|(=:[дd][рr][оo][чч])|(=:[тt][рr][аa][хx])|(=:[нn][аa][хx][уy])",
+    r"|(=:f+[uü]+c+k+)|(=:f+[uü]+k+)|(=:s+h+[i1]+t+)|(=:b+[i1]+t+c+h+)",
+    r"|(=:a+s+s+h+[o0]+l+e+)|(=:c+[uü]+n+t+)|(=:d+[i1]+c+k+)|(=:c+[o0]+c+k+)",
+    r"|(=:p+[uü]+s+s+[yie]+)|(=:w+h+[o0]+r+e+)|(=:n+[i1]+g+g+)|(=:f+a+g+)",
+    r"|(=:d+a+m+n+)|(=:b+[o0]+l+l+[o0]+c+k+)|(=:w+a+n+k+)|(=:t+w+a+t+)",
+    r"|(=:p+r+[i1]+c+k+)",
     r")[a-zA-Zа-яА-ЯёЁ]*\b",
 );
 
@@ -106,7 +106,7 @@ pub fn mask_links(text: &str) -> String {
                     .trim_start_matches("http://")
                     .trim_start_matches("ftp://")
                     .trim_start_matches("//")
-                    .split(&['/', '?', '#', ' '][..])
+                    .split(&['/', '=', '#', ' '][..])
                     .next()
                     .unwrap_or("")
                     .trim_start_matches("www.");
@@ -115,9 +115,9 @@ pub fn mask_links(text: &str) -> String {
                     domain = domain.chars().take(27).collect::<String>() + "...";
                 }
                 if domain.is_empty() {
-                    "[🔗 ссылка]".to_owned()
+                    "[link ссылка]".to_owned()
                 } else {
-                    format!("[🔗 {}]", domain)
+                    format!("[link {}]", domain)
                 }
             })
             .into_owned();
@@ -358,22 +358,22 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
     if lower.contains("!8ball") {
         let pool = if russian { &eight_ball_ru[..] } else { &eight_ball_en[..] };
         let idx = (pseudo_random_seed() >> 17) as usize % pool.len();
-        return (message.to_owned(), Some(format!("🎱 {}", pool[idx])));
+        return (message.to_owned(), Some(format!("[8BALL] {}", pool[idx])));
     }
     if let Some(idx) = lower.find("!roll") {
         let rest = &lower[idx + 5..];
         let digits: String = rest.trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
         let max_val = digits.parse::<u64>().unwrap_or(100).min(1_000_000).max(1);
         let value = (pseudo_random_seed() % max_val) + 1;
-        return (message.to_owned(), Some(format!("🎲 {}/{}", value, max_val)));
+        return (message.to_owned(), Some(format!("[ROLL] {}/{}", value, max_val)));
     }
     if lower.contains("!coin") || lower.contains("!flip") {
         let heads = (pseudo_random_seed() & 1) == 0;
         let answer = match (russian, heads) {
-            (true, true) => "Орёл 🦅",
-            (true, false) => "Решка 👑",
-            (false, true) => "Heads 🦅",
-            (false, false) => "Tails 👑",
+            (true, true) => "Орёл Heads",
+            (true, false) => "Решка Tails",
+            (false, true) => "Heads Heads",
+            (false, false) => "Tails Tails",
         };
         return (message.to_owned(), Some(answer.to_owned()));
     }
@@ -383,7 +383,7 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
             match prefix {
                 "!choose " => {
                     let options: Vec<&str> = if tail.to_ascii_lowercase().contains(" or ") {
-                        regex_split(tail, r"\s+(?:or|или)\s+")
+                        regex_split(tail, r"\s+(=:or|или)\s+")
                     } else if tail.contains(',') {
                         tail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
                     } else {
@@ -391,28 +391,28 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
                     };
                     if !options.is_empty() {
                         let idx = (pseudo_random_seed() >> 9) as usize % options.len();
-                        return (message.to_owned(), Some(format!("👉 {}", options[idx])));
+                        return (message.to_owned(), Some(format!("-> {}", options[idx])));
                     }
                 }
                 "!rate " => {
                     let score = stable_hash(tail) % 101;
                     let filled = (score / 10) as usize;
                     let bar = "█".repeat(filled) + &"░".repeat(10 - filled);
-                    return (message.to_owned(), Some(format!("📊 {}: {}/100 [{}]", tail, score, bar)));
+                    return (message.to_owned(), Some(format!("{}: {}/100 [{}]", tail, score, bar)));
                 }
                 "!hug " => {
                     let target = tail.trim_start_matches('@').split_whitespace().next().unwrap_or("");
                     let text = if russian {
-                        format!("🤗 обнимает {}!", target)
+                        format!("[HUG] обнимает {}!", target)
                     } else {
-                        format!("🤗 hugs {}!", target)
+                        format!("hugs {}!", target)
                     };
                     return (message.to_owned(), Some(text));
                 }
                 "!love " => {
                     let target = tail.trim_start_matches('@').split_whitespace().next().unwrap_or("");
                     let score = stable_hash(target) % 101;
-                    return (message.to_owned(), Some(format!("💕 {}: {}% love", target, score)));
+                    return (message.to_owned(), Some(format!("[LOVE] {}: {}% love", target, score)));
                 }
                 _ => {}
             }
