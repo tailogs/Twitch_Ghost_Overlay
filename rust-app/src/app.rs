@@ -159,39 +159,44 @@ impl OverlayApp {
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
+                    ctx.request_repaint();
                 }
                 crate::model::TrayAction::ToggleOverlay => {
                     let visible = self.handle.toggle_overlay_visible();
-                    if let Ok(mut state) = self.handle.state.lock() {
-                        state.overlay.overlay_visible = visible;
+                    // Apply immediately for reliability. Do NOT use ViewportCommand::Visible(false)
+                    // on Windows root viewport: it can stop the eframe/winit event loop and freeze tray handling.
+                    // We keep the viewport alive and "hide" via geometry/alpha/passthrough in apply_geometry().
+                    if visible {
+                        // Restore viewport presence; actual geometry/alpha are applied by apply_geometry().
+                        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
                     }
-                    // Apply immediately for reliability.
-                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(visible));
-                    #[cfg(windows)]
-                    if let Some(hwnd) = self.hwnd {
-                        set_window_visible(hwnd, visible);
-                    }
+                    ctx.request_repaint();
                 }
                 crate::model::TrayAction::ToggleClickThrough => {
                     let click_through = self.handle.toggle_click_through();
-                    if let Ok(mut state) = self.handle.state.lock() {
-                        state.overlay.click_through = click_through;
-                    }
-                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(click_through));
+                    ctx.send_viewport_cmd_to(
+                        ViewportId::ROOT,
+                        ViewportCommand::MousePassthrough(click_through),
+                    );
                     #[cfg(windows)]
                     if let Some(hwnd) = self.hwnd {
                         set_click_through(hwnd, click_through);
                     }
+                    ctx.request_repaint();
                 }
                 crate::model::TrayAction::ClearChat => {
                     self.overlay_view.clear();
-                    // also emit a small system event is unnecessary; clear overlay view directly.
+                    ctx.request_repaint();
                 }
                 crate::model::TrayAction::About => {
                     show_about_dialog();
                 }
                 crate::model::TrayAction::Quit => {
-                    crate::log::log(&self.handle.logs, crate::log::Level::Info, "quit requested from tray");
+                    crate::log::log(
+                        &self.handle.logs,
+                        crate::log::Level::Info,
+                        "quit requested from tray",
+                    );
                     self.handle.request_shutdown();
                 }
             }
@@ -204,46 +209,69 @@ impl OverlayApp {
         let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
         let click_through = self.handle.click_through.load(Ordering::Relaxed);
 
-        if self.last_geometry != Some(geometry) {
+        // IMPORTANT: keep root viewport visible to avoid winit/eframe event-loop sleep on Windows.
+        // "Hidden" overlay is rendered as a tiny transparent offscreen passthrough window.
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+
+        let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
+            (
+                config.x,
+                config.y,
+                config.width.max(100),
+                config.height.max(100),
+                config.opacity,
+                click_through,
+            )
+        } else {
+            // Offscreen + transparent + passthrough keeps the app responsive and non-intrusive.
+            (-32_000, -32_000, 1, 1, 0.0, true)
+        };
+
+        let applied_geometry = (apply_x, apply_y, apply_w, apply_h);
+        if self.last_geometry != Some(applied_geometry) {
             ctx.send_viewport_cmd_to(
                 ViewportId::ROOT,
-                ViewportCommand::OuterPosition(Pos2::new(config.x as f32, config.y as f32)),
+                ViewportCommand::OuterPosition(Pos2::new(apply_x as f32, apply_y as f32)),
             );
             ctx.send_viewport_cmd_to(
                 ViewportId::ROOT,
-                ViewportCommand::InnerSize(Vec2::new(config.width as f32, config.height as f32)),
+                ViewportCommand::InnerSize(Vec2::new(apply_w as f32, apply_h as f32)),
             );
-            self.last_geometry = Some(geometry);
+            // Store real geometry as "last requested" marker only when visible; when hidden we still track applied.
+            self.last_geometry = Some(applied_geometry);
         }
-        if self.last_overlay_visible != overlay_visible {
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(overlay_visible));
+
+        // Keep mouse passthrough in sync at egui viewport level.
+        ctx.send_viewport_cmd_to(
+            ViewportId::ROOT,
+            ViewportCommand::MousePassthrough(apply_passthrough),
+        );
+
+        if (self.last_opacity - apply_alpha).abs() > 0.001
+            || self.last_click_through != apply_passthrough
+            || self.last_overlay_visible != overlay_visible
+        {
             #[cfg(windows)]
             if let Some(hwnd) = self.hwnd {
-                set_window_visible(hwnd, overlay_visible);
+                set_window_alpha(hwnd, apply_alpha);
+                set_click_through(hwnd, apply_passthrough);
             }
+            self.last_opacity = apply_alpha;
+            self.last_click_through = apply_passthrough;
             self.last_overlay_visible = overlay_visible;
         }
-        // Keep mouse passthrough in sync at egui viewport level.
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::MousePassthrough(click_through));
 
-        if (self.last_opacity - config.opacity).abs() > 0.001 || self.last_click_through != click_through || self.last_overlay_visible != overlay_visible {
-            #[cfg(windows)]
-            if let Some(hwnd) = self.hwnd {
-                set_window_alpha(hwnd, config.opacity);
-                set_click_through(hwnd, click_through);
-            }
-            self.last_opacity = config.opacity;
-            self.last_click_through = click_through;
-        }
-
-        // Re-apply Win32 styles every frame while click-through is active.
+        // Re-apply Win32 styles every frame while passthrough is active.
         // winit/eframe may reset extended window styles during updates.
         #[cfg(windows)]
-        if click_through && overlay_visible {
+        if apply_passthrough {
             if let Some(hwnd) = self.hwnd {
                 set_click_through(hwnd, true);
             }
         }
+
+        // Keep logical config in sync when visible geometry is changed by config.
+        let _ = geometry;
     }
 }
 
@@ -282,17 +310,25 @@ impl eframe::App for OverlayApp {
         }
         self.apply_geometry(ctx);
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
-                // Overlay is display-only: never capture/select text with mouse.
-                ui.style_mut().interaction.selectable_labels = false;
-                let (config, alerts) = {
-                    let state = self.handle.state();
-                    (state.overlay.clone(), state.alerts.clone())
-                };
-                self.overlay_view.ui(ui, &config, &alerts);
-            });
+        let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
+        if overlay_visible {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |ui| {
+                    // Overlay is display-only: never capture/select text with mouse.
+                    ui.style_mut().interaction.selectable_labels = false;
+                    let (config, alerts) = {
+                        let state = self.handle.state();
+                        (state.overlay.clone(), state.alerts.clone())
+                    };
+                    self.overlay_view.ui(ui, &config, &alerts);
+                });
+        } else {
+            // Keep a tiny transparent frame alive so the event loop stays active.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ctx, |_ui| {});
+        }
 
         // Keep the click-through state in sync even when the user toggles it
         // from the tray while the control panel is hidden.
@@ -919,19 +955,6 @@ fn initial_control_position(overlay: &OverlayConfig) -> (i32, i32) {
     let y = y.clamp(20, 800);
     (x, y)
 }
-
-#[cfg(windows)]
-fn set_window_visible(hwnd: isize, visible: bool) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
-    unsafe {
-        let cmd = if visible { SW_SHOWNOACTIVATE } else { SW_HIDE };
-        ShowWindow(hwnd as HWND, cmd);
-    }
-}
-
-#[cfg(not(windows))]
-fn set_window_visible(_hwnd: isize, _visible: bool) {}
 
 
 #[cfg(windows)]

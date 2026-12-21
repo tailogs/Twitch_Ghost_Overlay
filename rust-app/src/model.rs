@@ -234,6 +234,8 @@ impl AppHandle {
         self.overlay_visible.store(next, Ordering::Relaxed);
         if let Ok(mut state) = self.state.lock() {
             state.overlay.overlay_visible = next;
+            // Keep click-through state unchanged when showing/hiding overlay.
+            state.overlay.click_through = self.click_through.load(Ordering::Relaxed);
         }
         next
     }
