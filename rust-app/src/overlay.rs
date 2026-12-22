@@ -247,18 +247,12 @@ impl OverlayView {
                 &message.name_color,
                 Color32::from_rgb(180, 140, 255),
             ));
-            // No white/opaque background fill behind usernames: keep dark overlay clean
-            // and rely on readable color + subtle shadow instead.
-            let name_galley = egui::WidgetText::from(
+            // No white/opaque background fill and no blur/shadow behind usernames.
+            ui.label(
                 RichText::new(format!("{}:", message.display_name))
                     .font(font.clone())
                     .color(name_color),
-            )
-            .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
-            let name_resp = ui.allocate_response(name_galley.size(), egui::Sense::hover());
-            let shadow = name_shadow_color(name_color);
-            ui.painter().galley(name_resp.rect.min + egui::vec2(1.0, 1.0), name_galley.clone(), shadow);
-            ui.painter().galley(name_resp.rect.min, name_galley, name_color);
+            );
 
             let body_color = if message.is_highlighted {
                 hex_color(&config.translation_color, Color32::YELLOW)
@@ -383,23 +377,66 @@ fn ctx_request_repaint(ui: &Ui) {
     ui.ctx().request_repaint();
 }
 
+
+fn has_webp_anim_chunks(bytes: &[u8]) -> bool {
+    // RIFF header: "RIFF" + size + "WEBP", then chunks: 4cc + u32le size + payload (+ pad)
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut i = 12usize;
+    while i + 8 <= bytes.len() {
+        let fourcc = &bytes[i..i + 4];
+        let size = u32::from_le_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
+        if fourcc == b"ANIM" || fourcc == b"ANMF" {
+            return true;
+        }
+        let mut next = i + 8 + size;
+        if next % 2 == 1 { next += 1; }
+        if next <= i || next > bytes.len() { break; }
+        i = next;
+    }
+    false
+}
 fn load_texture(ctx: &Context, name: String, bytes: &[u8]) -> Option<TextureHandle> {
     load_emote_anim(ctx, &name, bytes)
         .and_then(|anim| anim.frames.first().map(|f| f.texture.clone()))
 }
 
 fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim> {
-    // Try animated decode first (GIF/WebP). Fallback to static image.
-    let format = image::guess_format(bytes).ok();
+    // Detect animated formats by magic bytes (not URL extension).
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_animated_webp = is_webp && has_webp_anim_chunks(bytes);
     let mut frames: Vec<EmoteFrame> = Vec::new();
 
-    match format {
-        Some(image::ImageFormat::Gif) => {
-            if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+    if is_gif {
+        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+            for (i, frame) in decoder.into_frames().take(90).enumerate() {
+                let Ok(frame) = frame else { break; };
+                let (numer, denom) = frame.delay().numer_denom_ms();
+                let raw_ms = if denom == 0 { 0 } else { ((numer as u64 * 1000) / denom as u64) / 10 };
+                let delay_ms = if raw_ms == 0 { 100 } else { raw_ms.max(20) };
+                let rgba = frame.into_buffer();
+                let (width, height) = rgba.dimensions();
+                if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [width as usize, height as usize],
+                    rgba.as_raw(),
+                );
+                let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
+                frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+            }
+        }
+    } else if is_animated_webp {
+        // Best-effort WebP animation decode (image crate 0.25). Fallback to static frame.
+        if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+            if decoder.has_animation() {
+                let mut any = false;
                 for (i, frame) in decoder.into_frames().take(90).enumerate() {
                     let Ok(frame) = frame else { break; };
                     let (numer, denom) = frame.delay().numer_denom_ms();
-                    let delay_ms = if denom == 0 { 100 } else { ((numer as u64 * 1000 / denom as u64) / 10).max(20) };
+                    let raw_ms = if denom == 0 { 0 } else { ((numer as u64 * 1000) / denom as u64) / 10 };
+                    let delay_ms = if raw_ms == 0 { 100 } else { raw_ms.max(20) };
                     let rgba = frame.into_buffer();
                     let (width, height) = rgba.dimensions();
                     if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
@@ -409,36 +446,13 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
                     );
                     let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
                     frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+                    any = true;
+                }
+                if !any {
+                    frames.clear();
                 }
             }
         }
-        Some(image::ImageFormat::WebP) => {
-            // Best-effort WebP animation decode (image crate 0.25). Fallback to static frame.
-            if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
-                if decoder.has_animation() {
-                    let mut any = false;
-                    for (i, frame) in decoder.into_frames().take(90).enumerate() {
-                        let Ok(frame) = frame else { break; };
-                        let (numer, denom) = frame.delay().numer_denom_ms();
-                        let delay_ms = if denom == 0 { 100 } else { ((numer as u64 * 1000 / denom as u64) / 10).max(20) };
-                        let rgba = frame.into_buffer();
-                        let (width, height) = rgba.dimensions();
-                        if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [width as usize, height as usize],
-                            rgba.as_raw(),
-                        );
-                        let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
-                        frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
-                        any = true;
-                    }
-                    if !any {
-                        frames.clear();
-                    }
-                }
-            }
-        }
-        _ => {}
     }
 
     if frames.is_empty() {
@@ -511,7 +525,3 @@ fn readable_name_color(color: Color32) -> Color32 {
     Color32::from_rgb(blend(r), blend(g), blend(b))
 }
 
-/// Subtle dark shadow for username text (no filled background block).
-fn name_shadow_color(_color: Color32) -> Color32 {
-    Color32::from_rgba_unmultiplied(0, 0, 0, 160)
-}

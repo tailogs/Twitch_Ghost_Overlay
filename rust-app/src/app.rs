@@ -485,7 +485,10 @@ impl ControlUi {
 
         ui.horizontal(|ui| {
             ui.label(tr(language, "channel_label"));
-            ui.add(egui::TextEdit::singleline(&mut self.channel).desired_width(260.0));
+            let channel_edit = ui.add(egui::TextEdit::singleline(&mut self.channel).desired_width(260.0));
+            if channel_edit.changed() {
+                self.channel = sanitize_channel_input(&self.channel);
+            }
         });
         ui.horizontal(|ui| {
             if ui.button(tr(language, "connect")).clicked() {
@@ -720,16 +723,20 @@ impl ControlUi {
             });
             ui.vertical(|ui| {
                 ui.label(tr(language, "keywords"));
-                ui.text_edit_singleline(&mut self.alert_keywords_input);
+                let kw = ui.text_edit_singleline(&mut self.alert_keywords_input);
+                if kw.changed() { self.alert_keywords_input = sanitize_ui_text(&self.alert_keywords_input, 300); }
                 ui.label(tr(language, "image_file"));
-                ui.text_edit_singleline(&mut self.alert_image_input);
+                let img = ui.text_edit_singleline(&mut self.alert_image_input);
+                if img.changed() { self.alert_image_input = sanitize_ui_text(&self.alert_image_input, 512); }
                 if ui.button(tr(language, "browse")).clicked() {
                     self.set_status(tr(language, "browse_hint"));
                 }
                 ui.label(tr(language, "label"));
-                ui.text_edit_singleline(&mut self.alert_label_input);
+                let lbl = ui.text_edit_singleline(&mut self.alert_label_input);
+                if lbl.changed() { self.alert_label_input = sanitize_ui_text(&self.alert_label_input, 80); }
                 ui.label(tr(language, "duration"));
-                ui.text_edit_singleline(&mut self.alert_duration_input);
+                let dur = ui.text_edit_singleline(&mut self.alert_duration_input);
+                if dur.changed() { self.alert_duration_input = sanitize_duration_input(&self.alert_duration_input); }
             });
         });
 
@@ -797,9 +804,10 @@ impl ControlUi {
         ui.collapsing(tr(language, "ignored_section"), |ui| {
             ui.label(tr(language, "ignored_hint"));
             ui.horizontal(|ui| {
-                ui.text_edit_singleline(&mut self.ignored_input);
+                let ign = ui.text_edit_singleline(&mut self.ignored_input);
+                if ign.changed() { self.ignored_input = sanitize_username_input(&self.ignored_input); }
                 if ui.button(tr(language, "add")).clicked() {
-                    let user = crate::sanitize::sanitize_username(&self.ignored_input);
+                    let user = crate::sanitize::sanitize_username(&sanitize_username_input(&self.ignored_input));
                     if user != "unknown" && !self.draft.filters.ignored_users.contains(&user) {
                         self.draft.filters.ignored_users.push(user);
                     }
@@ -830,7 +838,8 @@ impl ControlUi {
                 &mut self.draft.filters.highlight_color,
             );
             ui.label(tr(language, "highlight_keywords"));
-            ui.text_edit_singleline(&mut self.highlight_input);
+            let hi = ui.text_edit_singleline(&mut self.highlight_input);
+            if hi.changed() { self.highlight_input = sanitize_ui_text(&self.highlight_input, 300); }
         });
         if ui.button(tr(language, "save_filters")).clicked() {
             self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
@@ -857,6 +866,59 @@ impl ControlUi {
     }
 }
 
+
+fn sanitize_ui_text(value: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_control() && ch != ' ' {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= max_len {
+            break;
+        }
+    }
+    out
+}
+
+fn sanitize_channel_input(value: &str) -> String {
+    let mut raw = value.trim().to_ascii_lowercase();
+    if let Some(rest) = raw.strip_prefix('@') { raw = rest.to_owned(); }
+    if let Some(pos) = raw.find("twitch.tv/") {
+        raw = raw[(pos + "twitch.tv/".len())..].to_owned();
+    }
+    raw = raw.trim_matches('/').to_owned();
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+            if out.len() >= 25 { break; }
+        }
+    }
+    out
+}
+
+fn sanitize_username_input(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+            if out.len() >= 25 { break; }
+        }
+    }
+    out
+}
+
+fn sanitize_duration_input(value: &str) -> String {
+    let mut out = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            out.push(ch);
+            if out.len() >= 5 { break; }
+        }
+    }
+    out
+}
 fn split_keywords(value: &str) -> Vec<String> {
     value
         .split(|c| c == ',' || c == ';')

@@ -73,7 +73,7 @@ impl Default for OverlayConfig {
             translation_color: "#44DDFF".to_owned(),
             emote_size: 22,
             show_timestamps: false,
-            click_through: false,
+            click_through: true,
             overlay_visible: true,
             animate_emotes: true,
         }

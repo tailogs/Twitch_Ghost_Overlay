@@ -67,13 +67,15 @@ jobs:
       - name: Build Python binary
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onefile --noconsole --icon=icon.ico --name TwitchGhostOverlay-Python twitch_ghost_overlay.py
+          pyinstaller --noconfirm --clean --onedir --noconsole --icon=icon.ico --name TwitchGhostOverlay-Python --add-data "icon.ico;." twitch_ghost_overlay.py
 
       - name: Package Python binary
         shell: pwsh
         run: |
-          Copy-Item 'dist/TwitchGhostOverlay-Python.exe' 'staging/TwitchGhostOverlay-Python.exe' -Force
-          Compress-Archive -Path 'staging/TwitchGhostOverlay-Python.exe' -DestinationPath 'TwitchGhostOverlay-Python-Legacy-win64.zip' -Force
+          # Bundle icon.ico next to the exe for reliable runtime lookup in onedir builds.
+          Copy-Item 'icon.ico' 'dist/TwitchGhostOverlay-Python/icon.ico' -Force
+          if (-not (Test-Path 'dist/TwitchGhostOverlay-Python/TwitchGhostOverlay-Python.exe')) { throw 'PyInstaller output exe not found' }
+          Compress-Archive -Path 'dist/TwitchGhostOverlay-Python' -DestinationPath 'TwitchGhostOverlay-Python-Legacy-win64.zip' -Force
 
       - name: Verify archives
         shell: pwsh

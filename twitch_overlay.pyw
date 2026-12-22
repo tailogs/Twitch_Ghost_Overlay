@@ -1,53 +1,140 @@
-import socket
 import time
 import re
 import random
 import os
 import hashlib
-import json
 import argparse
 import threading
 import queue
 import sys
 import traceback
 from datetime import datetime
-from collections import defaultdict, OrderedDict
+from collections import defaultdict, OrderedDict, deque
 import tkinter as tk
 from tkinter import ttk, font as tkfont, filedialog, messagebox
 import ctypes
 from ctypes import wintypes
-import urllib.request
-import io
 import string
 import struct
-from collections import deque
 
 # ==================== ИМПОРТЫ ДЛЯ WINDOWS И GUI ====================
-try:
-    import win32gui
-    import win32con
-    WIN32_OK = True
-except ImportError:
-    WIN32_OK = False
+WIN32_OK = False
+win32gui = None
+win32con = None
+TRAY_OK = False
+pystray = None
+PIL_OK = False
+Image = None
+ImageDraw = None
+ImageFont = None
+ImageTk = None
 
-try:
-    import pystray
-    TRAY_OK = True
-except ImportError:
-    TRAY_OK = False
 
-try:
-    from PIL import Image, ImageDraw, ImageFont, ImageTk
-    PIL_OK = True
-except ImportError:
-    PIL_OK = False
+def _lazy_import_win32():
+    global WIN32_OK, win32gui, win32con
+    if WIN32_OK and win32gui is not None:
+        return True
+    try:
+        import win32gui as _win32gui
+        import win32con as _win32con
+        win32gui = _win32gui
+        win32con = _win32con
+        WIN32_OK = True
+    except Exception:
+        WIN32_OK = False
+    return WIN32_OK
+
+
+def _lazy_import_pillow():
+    global PIL_OK, Image, ImageDraw, ImageFont, ImageTk
+    if PIL_OK and Image is not None and ImageTk is not None:
+        return True
+    try:
+        from PIL import Image as _Image, ImageDraw as _ImageDraw, ImageFont as _ImageFont, ImageTk as _ImageTk
+        Image = _Image
+        ImageDraw = _ImageDraw
+        ImageFont = _ImageFont
+        ImageTk = _ImageTk
+        PIL_OK = True
+    except Exception:
+        PIL_OK = False
+    return PIL_OK
+
+
+def _lazy_import_pystray():
+    global TRAY_OK, pystray
+    if TRAY_OK and pystray is not None:
+        return True
+    try:
+        import pystray as _pystray
+        pystray = _pystray
+        TRAY_OK = True
+    except Exception:
+        TRAY_OK = False
+    return TRAY_OK
 
 # ==================== ИНФОРМАЦИЯ О ПРОГРАММЕ ====================
 APP_NAME = "Twitch Ghost Overlay"
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 APP_AUTHOR = "Tailogs"
 APP_YEAR = "2026"
 APP_DESCRIPTION = "Overlay for Twitch chat with filters and highlights"
+
+
+def resource_path(name: str) -> str:
+    """Resolve resource path for source runs and PyInstaller (_MEIPASS/onedir)."""
+    try:
+        base = getattr(sys, '_MEIPASS', None)
+        if base:
+            cand = os.path.join(base, name)
+            if os.path.exists(cand):
+                return cand
+    except Exception:
+        pass
+    try:
+        exe_dir = os.path.dirname(os.path.abspath(sys.argv[0]))
+        cand = os.path.join(exe_dir, name)
+        if os.path.exists(cand):
+            return cand
+    except Exception:
+        pass
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)), name)
+
+
+def app_icon_path() -> str:
+    return resource_path("icon.ico")
+
+
+def apply_window_icon(root_or_window):
+    """Apply icon.ico to a Tk/Toplevel window (safe, no-op on failure)."""
+    try:
+        path = app_icon_path()
+        if not path or not os.path.exists(path):
+            return
+        # Windows taskbar/title bar icon (fast, no heavy imports).
+        try:
+            root_or_window.iconbitmap(path)
+        except Exception:
+            pass
+
+        # Optional higher-quality iconphoto via Pillow; defer so startup stays instant.
+        def _set_photo():
+            try:
+                if not _lazy_import_pillow():
+                    return
+                img = Image.open(path)
+                photo = ImageTk.PhotoImage(img)
+                root_or_window.iconphoto(True, photo)
+                setattr(root_or_window, '_app_icon_photo', photo)  # keep reference
+            except Exception:
+                pass
+
+        try:
+            root_or_window.after(50, _set_photo)
+        except Exception:
+            pass
+    except Exception:
+        pass
 
 # ==================== КОНСТАНТЫ ====================
 HEARTBEAT_FILE = "heartbeat.tmp"
@@ -586,6 +673,7 @@ def set_language(lang):
 
 def load_overlay_config():
     try:
+        import json
         if os.path.exists(OVERLAY_CONFIG_FILE):
             with open(OVERLAY_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 cfg = json.load(f)
@@ -614,6 +702,7 @@ def load_overlay_config():
 
 def save_overlay_config(cfg):
     try:
+        import json
         with open(OVERLAY_CONFIG_FILE, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception:
@@ -623,6 +712,7 @@ def save_overlay_config(cfg):
 def load_filters_config():
     global _filters_config
     try:
+        import json
         if os.path.exists(FILTERS_CONFIG_FILE):
             with open(FILTERS_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -690,6 +780,7 @@ def message_has_highlight(message: str) -> bool:
 
 def load_app_state():
     try:
+        import json
         if os.path.exists(APP_STATE_FILE):
             with open(APP_STATE_FILE, 'r', encoding='utf-8') as f:
                 state = json.load(f)
@@ -706,6 +797,7 @@ def load_app_state():
 
 def save_app_state(state):
     try:
+        import json
         with open(APP_STATE_FILE, 'w', encoding='utf-8') as f:
             json.dump(state, f, indent=2, ensure_ascii=False)
     except Exception:
@@ -769,6 +861,7 @@ _translate_lock = threading.RLock()
 def load_alerts_config():
     global _alerts_config
     try:
+        import json
         if os.path.exists(ALERTS_CONFIG_FILE):
             with open(ALERTS_CONFIG_FILE, 'r', encoding='utf-8') as f:
                 data = json.load(f)
@@ -836,6 +929,7 @@ def fetch_alert_image(url: str):
                 log_to_gui(f"Error reading local alert file: {e}", "ERROR")
         elif url.startswith('http://') or url.startswith('https://'):
             try:
+                import urllib.request
                 req = urllib.request.Request(url, headers={'User-Agent': 'TwitchOverlay/1.0'})
                 with urllib.request.urlopen(req, timeout=6) as resp:
                     data = resp.read(15 * 1024 * 1024)
@@ -892,6 +986,8 @@ def _google_translate_free(text, dest='ru'):
         if not safe_text:
             return None
         import urllib.parse
+        import urllib.request
+        import json
         encoded = urllib.parse.quote(safe_text)
         url = (
             f"https://translate.googleapis.com/translate_a/single"
@@ -1914,6 +2010,7 @@ class GhostOverlay:
     def __init__(self, overlay_cfg):
         self.cfg = overlay_cfg
         self.root = tk.Tk()
+        apply_window_icon(self.root)
         self.running = True
         self.visible = True
         self.settings_mode = False
@@ -2029,7 +2126,9 @@ class GhostOverlay:
             return 0
 
     def _make_click_through(self):
-        if not WIN32_OK:
+        if not _lazy_import_win32():
+            return
+        if not self.running or self.settings_mode:
             return
         try:
             hwnd = self._get_hwnd()
@@ -2049,7 +2148,7 @@ class GhostOverlay:
     def _keep_topmost_loop(self):
         if not self.running:
             return
-        if WIN32_OK:
+        if _lazy_import_win32():
             try:
                 hwnd = self._get_hwnd()
                 if hwnd:
@@ -2488,7 +2587,7 @@ class GhostOverlay:
 
     def trigger_alert(self, alert_cfg: dict):
         try:
-            if not PIL_OK:
+            if not _lazy_import_pillow():
                 return
             duration = alert_cfg.get('duration', 4000)
             label = alert_cfg.get('label', '🔥')
@@ -2499,6 +2598,7 @@ class GhostOverlay:
                 pil_bundle = None
                 if data:
                     try:
+                        import io
                         img_io = io.BytesIO(data)
                         pil_img = Image.open(img_io)
                         is_anim = getattr(pil_img, 'is_animated', False)
@@ -3628,6 +3728,7 @@ class ControlPanel:
                     pass
                 self.window = None
             self.window = tk.Toplevel(self.overlay.root)
+            apply_window_icon(self.window)
             self.window.title(f"{t('app_title')} v{APP_VERSION}")
             self.window.configure(bg='#1e1e1e')
             self.window.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -5025,6 +5126,22 @@ class TrayManager:
 
     def _create_icon_image(self):
         try:
+            if not _lazy_import_pillow():
+                return None
+            icon_path = app_icon_path()
+            if icon_path and os.path.exists(icon_path):
+                img = Image.open(icon_path)
+                try:
+                    img = img.convert('RGBA')
+                except Exception:
+                    pass
+                return img
+        except Exception:
+            pass
+        # Fallback icon (only if icon.ico is unavailable)
+        try:
+            if not _lazy_import_pillow():
+                return None
             size = 64
             img = Image.new('RGBA', (size, size), (0, 0, 0, 0))
             draw = ImageDraw.Draw(img)
@@ -5040,7 +5157,7 @@ class TrayManager:
                       font=fnt_small, anchor='mm')
             return img
         except Exception:
-            return Image.new('RGBA', (64, 64), (145, 70, 255, 255))
+            return None
 
     def _open_panel(self, icon=None, item=None):
         try:
@@ -5115,27 +5232,37 @@ class TrayManager:
 
     def is_available(self):
         try:
-            return bool(TRAY_OK and PIL_OK and self.icon is not None and
+            return bool(TRAY_OK and self.icon is not None and
                         getattr(self.icon, 'visible', False))
         except Exception:
             return False
 
     def start(self):
-        if not TRAY_OK or not PIL_OK:
-            log_to_gui("Tray unavailable (pystray/Pillow missing)", "WARN")
-            return
-        try:
-            self.icon = pystray.Icon(
-                "TwitchOverlay", self._create_icon_image(),
-                "Twitch Ghost Overlay", self._build_menu())
-            threading.Thread(target=self._run_icon, daemon=True,
-                             name="TrayIcon").start()
+        def _start_bg():
             try:
-                self.overlay.root.after(2000, self._ensure_visible)
-            except Exception:
-                pass
-        except Exception as e:
-            log_to_gui(f"Tray start error: {e}", "WARN")
+                if not (_lazy_import_pillow() and _lazy_import_pystray()):
+                    log_to_gui("Tray unavailable (pystray/Pillow missing)", "WARN")
+                    return
+                icon_img = self._create_icon_image()
+                if icon_img is None:
+                    log_to_gui("Tray unavailable (icon load failed)", "WARN")
+                    return
+                self.icon = pystray.Icon(
+                    "TwitchOverlay", icon_img,
+                    "Twitch Ghost Overlay", self._build_menu())
+                threading.Thread(target=self._run_icon, daemon=True,
+                                 name="TrayIcon").start()
+                try:
+                    self.overlay.root.after(2000, self._ensure_visible)
+                except Exception:
+                    pass
+            except Exception as e:
+                log_to_gui(f"Tray start error: {e}", "WARN")
+        # Lazy start tray so the main window appears immediately.
+        try:
+            self.overlay.root.after(250, lambda: threading.Thread(target=_start_bg, daemon=True, name="TrayInit").start())
+        except Exception:
+            threading.Thread(target=_start_bg, daemon=True, name="TrayInit").start()
 
     def _run_icon(self):
         try:
@@ -5217,6 +5344,7 @@ def save_stats_snapshot():
         filename = os.path.join(LOGS_DIR, f"{channel}_{today}_stats.json")
         duration = time.time() - stats["session_start"]
         with open(filename, "w", encoding="utf-8") as f:
+            import json
             json.dump({
                 "channel": channel,
                 "session_start": stats["session_start_iso"],
@@ -5469,7 +5597,7 @@ def get_emote_photo(emote_id, root):
                     _emote_lru[emote_id] = time.time()
                     _emote_lru.move_to_end(emote_id)
                 return img
-        if not PIL_OK:
+        if not _lazy_import_pillow():
             with _emote_lock:
                 _emote_images[emote_id] = None
             return None
@@ -5530,6 +5658,7 @@ def download_emote(emote_id):
         static_url = f"https://{TRUSTED_CDN}/emoticons/v2/{emote_id}/default/dark/1.0"
         for url, save_path in [(animated_url, gif_path), (static_url, png_path)]:
             try:
+                import urllib.request
                 req = urllib.request.Request(url, headers={'User-Agent': 'TwitchOverlay/1.0'})
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     content_type = resp.headers.get('Content-Type', '')
@@ -5602,6 +5731,7 @@ def update_stats(username, message, tags):
 
 def setup_irc_connection(channel):
     log_to_gui(t("log_connecting", host=TWITCH_HOST, port=TWITCH_PORT), "INFO")
+    import socket
     sock = socket.socket()
     sock.settimeout(30)
     try:
@@ -5751,7 +5881,11 @@ def chat_loop(overlay: GhostOverlay):
                 sock.settimeout(1)
                 try:
                     data = sock.recv(4096).decode("utf-8", errors="replace")
-                except socket.timeout:
+                except Exception as _sock_e:
+                    import socket as _socket_mod
+                    if not isinstance(_sock_e, _socket_mod.timeout):
+                        raise
+
                     continue
                 except OSError as e:
                     raise ConnectionError(str(e))
@@ -6102,29 +6236,56 @@ def run_overlay():
     if args.test:
         twitch_config["test_mode"] = True
     _rotate_crash_log()
-    load_alerts_config()
-    load_filters_config()
-    initial_state = load_app_state()
-    saved_lang = initial_state.get('language', 'en')
-    set_language(saved_lang)
-    twitch_config['show_events'] = initial_state.get('show_events', True)
-    twitch_config['auto_translate'] = initial_state.get('auto_translate', True)
-    twitch_config['censor_enabled'] = initial_state.get('censor_enabled', True)
-    _build_profanity_pattern()
-    if not os.path.exists(APP_STATE_FILE):
-        save_app_state(DEFAULT_APP_STATE)
-    overlay_cfg = load_overlay_config()
-    overlay = GhostOverlay(overlay_cfg)
+
+    # Create and show the main window immediately (before heavy config/network init).
+    overlay = GhostOverlay(DEFAULT_OVERLAY_CONFIG.copy())
     _setup_global_exception_handler(overlay)
-    log_to_gui(t("log_started"), "OK")
-    log_to_gui(t("log_overlay_created"), "OK")
-    control_panel = ControlPanel(overlay)
-    tray = TrayManager(overlay, control_panel)
-    control_panel.tray_ref = tray
-    tray.start()
-    log_to_gui(t("log_tray_created"), "OK")
-    overlay.root.after(200, control_panel.open)
-    _start_background_services(overlay, args)
+    try:
+        overlay.root.update_idletasks()
+        overlay.root.update()
+    except Exception:
+        pass
+
+    def _finish_startup():
+        try:
+            load_alerts_config()
+            load_filters_config()
+            initial_state = load_app_state()
+            saved_lang = initial_state.get('language', 'en')
+            set_language(saved_lang)
+            twitch_config['show_events'] = initial_state.get('show_events', True)
+            twitch_config['auto_translate'] = initial_state.get('auto_translate', True)
+            twitch_config['censor_enabled'] = initial_state.get('censor_enabled', True)
+            _build_profanity_pattern()
+            if not os.path.exists(APP_STATE_FILE):
+                save_app_state(DEFAULT_APP_STATE)
+            overlay_cfg = load_overlay_config()
+            try:
+                overlay.update_config(overlay_cfg)
+            except Exception:
+                overlay.cfg = overlay_cfg
+
+            log_to_gui(t("log_started"), "OK")
+            log_to_gui(t("log_overlay_created"), "OK")
+
+            control_panel = ControlPanel(overlay)
+            tray = TrayManager(overlay, control_panel)
+            control_panel.tray_ref = tray
+            # Keep references for clean shutdown.
+            overlay._control_panel_ref = control_panel
+            overlay._tray_ref = tray
+
+            # Start tray lazily and open panel after UI is visible.
+            tray.start()
+            overlay.root.after(200, control_panel.open)
+            _start_background_services(overlay, args)
+        except Exception as e:
+            try:
+                log_to_gui(f"Startup error: {e}", "ERROR")
+            except Exception:
+                pass
+
+    overlay.root.after(10, _finish_startup)
     try:
         overlay.run()
     except KeyboardInterrupt:
@@ -6136,9 +6297,13 @@ def run_overlay():
         except Exception:
             pass
         if not twitch_config.get("test_mode", False):
-            save_stats_snapshot()
+            try:
+                save_stats_snapshot()
+            except Exception:
+                pass
         try:
-            if (control_panel.window and
+            control_panel = getattr(overlay, '_control_panel_ref', None)
+            if (control_panel and control_panel.window and
                 control_panel.window.winfo_exists() and
                 control_panel.channel_entry):
                 channel = control_panel.channel_entry.get().strip()
@@ -6149,10 +6314,12 @@ def run_overlay():
         except Exception:
             pass
         try:
-            tray.stop()
+            tray = getattr(overlay, '_tray_ref', None)
+            if tray:
+                tray.stop()
         except Exception:
             pass
-        log_to_gui("Overlay закрыт", "INFO")
+        log_to_gui("Overlay closed", "INFO")
 
 
 if __name__ == "__main__":
