@@ -195,7 +195,7 @@ impl Default for AlertConfig {
         Self {
             keywords: Vec::new(),
             image_url: String::new(),
-            label: "?????".to_owned(),
+            label: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
             duration: 4000,
         }
     }

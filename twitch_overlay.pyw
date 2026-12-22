@@ -106,33 +106,11 @@ def app_icon_path() -> str:
 
 
 def apply_window_icon(root_or_window):
-    """Apply icon.ico to a Tk/Toplevel window (safe, no-op on failure)."""
+    """Apply icon.ico to a Tk/Toplevel window (fast, no heavy imports)."""
     try:
         path = app_icon_path()
-        if not path or not os.path.exists(path):
-            return
-        # Windows taskbar/title bar icon (fast, no heavy imports).
-        try:
+        if path and os.path.exists(path):
             root_or_window.iconbitmap(path)
-        except Exception:
-            pass
-
-        # Optional higher-quality iconphoto via Pillow; defer so startup stays instant.
-        def _set_photo():
-            try:
-                if not _lazy_import_pillow():
-                    return
-                img = Image.open(path)
-                photo = ImageTk.PhotoImage(img)
-                root_or_window.iconphoto(True, photo)
-                setattr(root_or_window, '_app_icon_photo', photo)  # keep reference
-            except Exception:
-                pass
-
-        try:
-            root_or_window.after(50, _set_photo)
-        except Exception:
-            pass
     except Exception:
         pass
 
@@ -731,6 +709,7 @@ def save_filters_config(cfg):
     global _filters_config
     _filters_config = cfg
     try:
+        import json
         with open(FILTERS_CONFIG_FILE, 'w', encoding='utf-8') as f:
             json.dump(cfg, f, indent=2, ensure_ascii=False)
     except Exception:
@@ -2010,6 +1989,7 @@ class GhostOverlay:
     def __init__(self, overlay_cfg):
         self.cfg = overlay_cfg
         self.root = tk.Tk()
+        self.root.withdraw()  # never reveal a partially built window
         apply_window_icon(self.root)
         self.running = True
         self.visible = True
@@ -3634,15 +3614,16 @@ class ControlPanel:
     WIN_W = 1050  # Увеличено
     WIN_H = 750   # Увеличено
 
-    def __init__(self, overlay, tray_ref=None):
+    def __init__(self, overlay, tray_ref=None, app_state=None):
         self.overlay = overlay
         self.tray_ref = tray_ref
+        self._built = False
         self.window = None
         self.log_text = None
         self.sliders = {}
         self.is_open = False
         self.max_log_lines = 500
-        self.app_state = load_app_state()
+        self.app_state = app_state if app_state is not None else load_app_state()
         self._slider_debounce = {}
         self.channel_entry = None
         self.connect_btn = None
@@ -3712,22 +3693,13 @@ class ControlPanel:
         except Exception:
             pass
 
-    def open(self):
+    def build(self):
+        """Build 100% of widgets while the Toplevel stays withdrawn."""
         try:
-            if self.window is not None:
-                try:
-                    if self.window.winfo_exists():
-                        if not self.is_open:
-                            self.is_open = True
-                            self._start_polls()
-                        self.window.deiconify()
-                        self.window.lift()
-                        self.window.focus_force()
-                        return
-                except Exception:
-                    pass
-                self.window = None
+            if self._built and self.window is not None:
+                return
             self.window = tk.Toplevel(self.overlay.root)
+            self.window.withdraw()
             apply_window_icon(self.window)
             self.window.title(f"{t('app_title')} v{APP_VERSION}")
             self.window.configure(bg='#1e1e1e')
@@ -3738,10 +3710,28 @@ class ControlPanel:
                 f"{self.WIN_W}x{self.WIN_H}+{(sw-self.WIN_W)//2}+{(sh-self.WIN_H)//2}")
             self.window.minsize(850, 600)
             self._build_all()
-            self.is_open = True
-            self._start_polls()
+            self.window.update_idletasks()
+            self._built = True
             self.window.bind('<Destroy>', lambda e: self._save_on_close())
             self.window.bind('<Map>', self._on_map)
+        except Exception as e:
+            log_to_gui(f"ControlPanel.build error: {e}", "ERROR")
+
+    def open(self):
+        try:
+            if not self._built or self.window is None or not self.window.winfo_exists():
+                self._built = False
+                self.window = None
+                self.build()
+            if self.window is None:
+                return
+            self.window.update_idletasks()
+            self.window.deiconify()
+            self.window.lift()
+            self.window.focus_force()
+            if not self.is_open:
+                self.is_open = True
+                self._start_polls()
         except Exception as e:
             log_to_gui(f"ControlPanel.open error: {e}", "ERROR")
 
@@ -5252,17 +5242,10 @@ class TrayManager:
                     "Twitch Ghost Overlay", self._build_menu())
                 threading.Thread(target=self._run_icon, daemon=True,
                                  name="TrayIcon").start()
-                try:
-                    self.overlay.root.after(2000, self._ensure_visible)
-                except Exception:
-                    pass
+                self._ensure_visible()
             except Exception as e:
                 log_to_gui(f"Tray start error: {e}", "WARN")
-        # Lazy start tray so the main window appears immediately.
-        try:
-            self.overlay.root.after(250, lambda: threading.Thread(target=_start_bg, daemon=True, name="TrayInit").start())
-        except Exception:
-            threading.Thread(target=_start_bg, daemon=True, name="TrayInit").start()
+        threading.Thread(target=_start_bg, daemon=True, name="TrayInit").start()
 
     def _run_icon(self):
         try:
@@ -5751,6 +5734,10 @@ def setup_irc_connection(channel):
 
 
 def close_sock(sock):
+    try:
+        import socket
+    except Exception:
+        return
     if sock:
         try:
             sock.shutdown(socket.SHUT_RDWR)
@@ -6205,11 +6192,7 @@ def _start_background_services(overlay, args):
         threading.Thread(target=_cleanup_emote_disk_cache,
                          name="EmoteDiskCleanup", daemon=True).start()
 
-    # Defer heavy background/network startup until after UI is shown.
-    try:
-        overlay.root.after(150, lambda: threading.Thread(target=_bg, name="StartupServices", daemon=True).start())
-    except Exception:
-        threading.Thread(target=_bg, name="StartupServices", daemon=True).start()
+    threading.Thread(target=_bg, name="StartupServices", daemon=True).start()
     if getattr(args, "supervisor_pid", None):
         threading.Thread(target=_watch_supervisor,
                          args=(args.supervisor_pid,),
@@ -6217,10 +6200,16 @@ def _start_background_services(overlay, args):
     if getattr(args, "channel", None):
         ok, result = validate_channel_name(args.channel)
         if ok:
-            state = load_app_state()
-            state['last_channel'] = result
-            save_app_state(state)
-            overlay.root.after(800, lambda: _safe_put(f"CONNECT:{result}"))
+            def _connect_arg_channel():
+                try:
+                    state = load_app_state()
+                    state['last_channel'] = result
+                    save_app_state(state)
+                    _safe_put(f"CONNECT:{result}")
+                except Exception:
+                    pass
+            threading.Thread(target=_connect_arg_channel,
+                             name="ArgChannelConnect", daemon=True).start()
 
 
 def _safe_put(cmd):
@@ -6237,55 +6226,54 @@ def run_overlay():
         twitch_config["test_mode"] = True
     _rotate_crash_log()
 
-    # Create and show the main window immediately (before heavy config/network init).
-    overlay = GhostOverlay(DEFAULT_OVERLAY_CONFIG.copy())
-    _setup_global_exception_handler(overlay)
-    try:
-        overlay.root.update_idletasks()
-        overlay.root.update()
-    except Exception:
-        pass
+    # Only small JSON config reads on the main thread (while root is hidden),
+    # so the exact geometry, theme, language and saved state are known before
+    # any widget is built. All heavy imports/work run on daemon threads.
+    initial_state = load_app_state()
+    load_alerts_config()
+    load_filters_config()
+    _build_profanity_pattern()
+    set_language(initial_state.get('language', 'en'))
+    twitch_config['show_events'] = initial_state.get('show_events', True)
+    twitch_config['auto_translate'] = initial_state.get('auto_translate', True)
+    twitch_config['censor_enabled'] = initial_state.get('censor_enabled', True)
+    overlay_cfg = load_overlay_config()
 
+    # root is withdrawn immediately; 100% of geometry, styles and widgets are
+    # built while hidden so the user never sees a small/empty/partial window.
+    overlay = GhostOverlay(overlay_cfg)
+    _setup_global_exception_handler(overlay)
+    tray = TrayManager(overlay, None)
+    control_panel = ControlPanel(overlay, tray_ref=tray, app_state=initial_state)
+    tray.control_panel = control_panel
+    overlay._control_panel_ref = control_panel
+    overlay._tray_ref = tray
+    control_panel.build()
+
+    # Reveal the complete, fully styled window all at once in its final size.
+    overlay.root.update_idletasks()
+    if control_panel.window is not None:
+        control_panel.window.update_idletasks()
+    overlay.root.deiconify()
+    control_panel.open()
+
+    # Heavy startup work now runs on real daemon threads (never on Tk mainloop).
     def _finish_startup():
         try:
-            load_alerts_config()
-            load_filters_config()
-            initial_state = load_app_state()
-            saved_lang = initial_state.get('language', 'en')
-            set_language(saved_lang)
-            twitch_config['show_events'] = initial_state.get('show_events', True)
-            twitch_config['auto_translate'] = initial_state.get('auto_translate', True)
-            twitch_config['censor_enabled'] = initial_state.get('censor_enabled', True)
-            _build_profanity_pattern()
             if not os.path.exists(APP_STATE_FILE):
                 save_app_state(DEFAULT_APP_STATE)
-            overlay_cfg = load_overlay_config()
-            try:
-                overlay.update_config(overlay_cfg)
-            except Exception:
-                overlay.cfg = overlay_cfg
-
-            log_to_gui(t("log_started"), "OK")
-            log_to_gui(t("log_overlay_created"), "OK")
-
-            control_panel = ControlPanel(overlay)
-            tray = TrayManager(overlay, control_panel)
-            control_panel.tray_ref = tray
-            # Keep references for clean shutdown.
-            overlay._control_panel_ref = control_panel
-            overlay._tray_ref = tray
-
-            # Start tray lazily and open panel after UI is visible.
-            tray.start()
-            overlay.root.after(200, control_panel.open)
-            _start_background_services(overlay, args)
+            overlay.post_to_ui(lambda: log_to_gui(t("log_started"), "OK"))
+            overlay.post_to_ui(lambda: log_to_gui(t("log_overlay_created"), "OK"))
         except Exception as e:
             try:
                 log_to_gui(f"Startup error: {e}", "ERROR")
             except Exception:
                 pass
 
-    overlay.root.after(10, _finish_startup)
+    threading.Thread(target=_finish_startup, name="ConfigFinalize", daemon=True).start()
+    tray.start()
+    _start_background_services(overlay, args)
+
     try:
         overlay.run()
     except KeyboardInterrupt:
