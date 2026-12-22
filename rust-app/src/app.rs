@@ -131,7 +131,8 @@ impl OverlayApp {
             .with_inner_size(Vec2::new(820.0, 640.0))
             .with_min_inner_size(Vec2::new(560.0, 420.0))
             .with_visible(self.handle.control_visible.load(Ordering::Relaxed))
-            .with_resizable(true);
+            .with_resizable(true)
+            .with_taskbar(true);
         // Place control panel next to overlay on first launch (no saved position).
         if !self.control_position_initialized {
             builder = builder.with_position(Pos2::new(x as f32, y as f32));
@@ -592,6 +593,10 @@ impl ControlUi {
                 egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48)
                     .text(tr(language, "emote_size")),
             );
+            ui.checkbox(
+                &mut self.draft.overlay.animate_emotes,
+                tr(language, "animate_emotes"),
+            );
             color_field(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color);
             color_field(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color);
             color_field(
@@ -901,48 +906,63 @@ fn configure_fonts(ctx: &Context) {
 
     let mut fonts = FontDefinitions::default();
     // Load Windows fonts so Cyrillic and common symbols render without tofu.
-    let candidates: &[(&str, &[u8], &str)] = &[
-        ("segoeui", include_windows_font("C:\\Windows\\Fonts\\segoeui.ttf"), "Segoe UI"),
-        ("seguisym", include_windows_font("C:\\Windows\\Fonts\\seguisym.ttf"), "Segoe UI Symbol"),
-        ("consola", include_windows_font("C:\\Windows\\Fonts\\consola.ttf"), "Consolas"),
-        ("arial", include_windows_font("C:\\Windows\\Fonts\\arial.ttf"), "Arial"),
+    let candidates: &[(&str, &str)] = &[
+        ("segoeui", "C:\\Windows\\Fonts\\segoeui.ttf"),
+        ("arial", "C:\\Windows\\Fonts\\arial.ttf"),
+        ("consola", "C:\\Windows\\Fonts\\consola.ttf"),
+        // Symbol/emoji fallbacks (full Unicode emoji coverage where available).
+        ("seguiemj", "C:\\Windows\\Fonts\\seguiemj.ttf"),
+        ("seguisym", "C:\\Windows\\Fonts\\seguisym.ttf"),
     ];
 
     let mut installed = Vec::new();
-    for (key, bytes, _name) in candidates {
+    for (key, path) in candidates {
+        let bytes = read_windows_font(path);
         if bytes.is_empty() {
             continue;
         }
         fonts
             .font_data
-            .insert((*key).to_owned(), FontData::from_owned(bytes.to_vec()).into());
+            .insert((*key).to_owned(), FontData::from_owned(bytes).into());
         installed.push((*key).to_owned());
     }
 
     if !installed.is_empty() {
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .splice(0..0, installed.iter().cloned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .splice(0..0, installed.iter().cloned());
-        // Keep egui default fallbacks after our Windows fonts.
+        // Text fonts first, emoji/symbol fonts as fallbacks.
+        let text_fonts: Vec<String> = installed
+            .iter()
+            .filter(|k| !matches!(k.as_str(), "seguiemj" | "seguisym"))
+            .cloned()
+            .collect();
+        let emoji_fonts: Vec<String> = installed
+            .iter()
+            .filter(|k| matches!(k.as_str(), "seguiemj" | "seguisym"))
+            .cloned()
+            .collect();
+
+        let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
+        proportional.splice(0..0, text_fonts.iter().cloned());
+        for key in &emoji_fonts {
+            if !proportional.iter().any(|v| v == key) {
+                proportional.push(key.clone());
+            }
+        }
+
+        let monospace = fonts.families.entry(FontFamily::Monospace).or_default();
+        monospace.splice(0..0, text_fonts.iter().cloned());
+        for key in &emoji_fonts {
+            if !monospace.iter().any(|v| v == key) {
+                monospace.push(key.clone());
+            }
+        }
         ctx.set_fonts(fonts);
     }
 }
 
-fn include_windows_font(path: &str) -> &'static [u8] {
+fn read_windows_font(path: &str) -> Vec<u8> {
     // Read at startup from system fonts; missing files are tolerated.
     // This avoids bundling copyrighted font binaries into the executable.
-    static EMPTY: &[u8] = &[];
-    match std::fs::read(path) {
-        Ok(bytes) => Box::leak(bytes.into_boxed_slice()),
-        Err(_) => EMPTY,
-    }
+    std::fs::read(path).unwrap_or_default()
 }
 
 fn initial_control_position(overlay: &OverlayConfig) -> (i32, i32) {

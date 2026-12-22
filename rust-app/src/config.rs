@@ -53,6 +53,7 @@ pub struct OverlayConfig {
     pub show_timestamps: bool,
     pub click_through: bool,
     pub overlay_visible: bool,
+    pub animate_emotes: bool,
 }
 
 impl Default for OverlayConfig {
@@ -74,6 +75,7 @@ impl Default for OverlayConfig {
             show_timestamps: false,
             click_through: false,
             overlay_visible: true,
+            animate_emotes: true,
         }
     }
 }
@@ -193,7 +195,7 @@ impl Default for AlertConfig {
         Self {
             keywords: Vec::new(),
             image_url: String::new(),
-            label: "Алерт".to_owned(),
+            label: "?????".to_owned(),
             duration: 4000,
         }
     }

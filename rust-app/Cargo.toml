@@ -1,6 +1,6 @@
 [package]
 name = "twitch-ghost-overlay"
-version = "1.6.1"
+version = "2.1.0"
 edition = "2021"
 authors = ["Tailogs"]
 description = "Transparent, click-through Twitch chat overlay for Windows"
@@ -30,7 +30,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["f
 reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }
 
 # Image decoding for emotes, alert images and the app icon
-image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "ico"] }
+image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "ico", "webp"] }
 
 # Well-audited regex engine for parsing/sanitizing chat text
 regex = "1"

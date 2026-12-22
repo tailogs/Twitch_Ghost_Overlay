@@ -44,7 +44,7 @@ except ImportError:
 
 # ==================== ИНФОРМАЦИЯ О ПРОГРАММЕ ====================
 APP_NAME = "Twitch Ghost Overlay"
-APP_VERSION = "1.6.1"
+APP_VERSION = "2.1.0"
 APP_AUTHOR = "Tailogs"
 APP_YEAR = "2026"
 APP_DESCRIPTION = "Overlay for Twitch chat with filters and highlights"
@@ -144,6 +144,7 @@ DEFAULT_OVERLAY_CONFIG = {
     "translation_color": "#44DDFF",
     "emote_size": 22,
     "show_timestamps": False,
+    "animate_emotes": True,
 }
 
 DEFAULT_APP_STATE = {
@@ -415,6 +416,7 @@ TRANSLATIONS = {
         "settings_censor": "Enable profanity filter",
         "settings_font_family": "Font family:",
         "settings_show_timestamps": "Show timestamps [HH:MM]",
+        "settings_animate_emotes": "Animate emotes (GIF/WebP)",
         "filters_title": "🎯  Chat Filters",
         "filters_subtitle": "Hide unwanted users, filter bots, highlight important words.",
         "filters_bots_section": "🤖  Bot filter",
@@ -532,6 +534,7 @@ TRANSLATIONS = {
         "settings_censor": "Включить цензуру мата",
         "settings_font_family": "Шрифт:",
         "settings_show_timestamps": "Показывать метки времени [ЧЧ:ММ]",
+        "settings_animate_emotes": "Анимация смайликов (GIF/WebP)",
         "filters_title": "🎯  Фильтры чата",
         "filters_subtitle": "Скрывайте нежелательных юзеров, фильтруйте ботов, подсвечивайте важные слова.",
         "filters_bots_section": "🤖  Фильтр ботов",
@@ -599,6 +602,7 @@ def load_overlay_config():
                 cfg['font_size'] = max(6, min(72, int(cfg.get('font_size', 13))))
                 cfg['max_messages'] = max(10, min(500, int(cfg.get('max_messages', 80))))
                 cfg['emote_size'] = max(14, min(48, int(cfg.get('emote_size', 22))))
+                cfg['animate_emotes'] = bool(cfg.get('animate_emotes', True))
                 return cfg
     except Exception as e:
         try:
@@ -4136,6 +4140,25 @@ class ControlPanel:
                             activebackground='#1e1e1e', activeforeground='white',
                             font=('Segoe UI', 10)).pack(anchor='w', pady=4)
 
+            anim_emotes_var = tk.BooleanVar(value=self.overlay.cfg.get('animate_emotes', True))
+            def on_anim_emotes_toggle():
+                try:
+                    self.overlay.cfg['animate_emotes'] = anim_emotes_var.get()
+                    self.overlay.update_config(self.overlay.cfg)
+                    if not anim_emotes_var.get():
+                        self.overlay._animated_items.clear()
+                        self.overlay._animation_running = False
+                    else:
+                        self.overlay._animation_running = True
+                        self.overlay._schedule_anim_tick()
+                except Exception:
+                    pass
+            tk.Checkbutton(main, text=t("settings_animate_emotes"),
+                            variable=anim_emotes_var, command=on_anim_emotes_toggle,
+                            bg='#1e1e1e', fg='white', selectcolor='#9146FF',
+                            activebackground='#1e1e1e', activeforeground='white',
+                            font=('Segoe UI', 10)).pack(anchor='w', pady=4)
+
             events_var = tk.BooleanVar(value=self.app_state.get('show_events', True))
             def on_events_toggle():
                 try:
@@ -6033,16 +6056,26 @@ def _setup_global_exception_handler(overlay_ref=None):
 
 
 def _start_background_services(overlay, args):
-    _ensure_emote_download_workers()
-    threading.Thread(
-        target=_chat_loop_supervisor, args=(overlay,),
-        name="ChatLoopSupervisor", daemon=True).start()
-    log_to_gui(t("log_irc_ready"), "OK")
-    threading.Thread(target=_heartbeat_loop, name="Heartbeat", daemon=True).start()
-    threading.Thread(target=_main_thread_watchdog_loop,
-                     name="MainThreadWatchdog", daemon=True).start()
-    threading.Thread(target=_cleanup_emote_disk_cache,
-                     name="EmoteDiskCleanup", daemon=True).start()
+    def _bg():
+        try:
+            _ensure_emote_download_workers()
+        except Exception:
+            pass
+        threading.Thread(
+            target=_chat_loop_supervisor, args=(overlay,),
+            name="ChatLoopSupervisor", daemon=True).start()
+        log_to_gui(t("log_irc_ready"), "OK")
+        threading.Thread(target=_heartbeat_loop, name="Heartbeat", daemon=True).start()
+        threading.Thread(target=_main_thread_watchdog_loop,
+                         name="MainThreadWatchdog", daemon=True).start()
+        threading.Thread(target=_cleanup_emote_disk_cache,
+                         name="EmoteDiskCleanup", daemon=True).start()
+
+    # Defer heavy background/network startup until after UI is shown.
+    try:
+        overlay.root.after(150, lambda: threading.Thread(target=_bg, name="StartupServices", daemon=True).start())
+    except Exception:
+        threading.Thread(target=_bg, name="StartupServices", daemon=True).start()
     if getattr(args, "supervisor_pid", None):
         threading.Thread(target=_watch_supervisor,
                          args=(args.supervisor_pid,),

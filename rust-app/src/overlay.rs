@@ -5,8 +5,10 @@ use crate::i18n::{fmt, tr, Lang};
 use crate::model::{ChatMessage, SystemStyle, UiEvent};
 use egui::load::SizedTexture;
 use egui::{Color32, Context, FontId, Image, RichText, TextureHandle, TextureOptions, Ui};
+use image::AnimationDecoder;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::io::Cursor;
+use std::time::{Duration, Instant};
 
 enum OverlayEntry {
     Chat(ChatMessage),
@@ -21,9 +23,21 @@ enum OverlayEntry {
     },
 }
 
+#[derive(Clone)]
+struct EmoteFrame {
+    texture: TextureHandle,
+    delay: Duration,
+}
+
+#[derive(Clone)]
+struct EmoteAnim {
+    frames: Vec<EmoteFrame>,
+    total: Duration,
+}
+
 pub struct OverlayView {
     entries: Vec<OverlayEntry>,
-    emotes: HashMap<String, TextureHandle>,
+    emotes: HashMap<String, EmoteAnim>,
     alert_images: HashMap<usize, TextureHandle>,
     active_alert: Option<(usize, Instant)>,
 }
@@ -91,8 +105,8 @@ impl OverlayView {
             }
             UiEvent::Emote { id, bytes } => {
                 if !self.emotes.contains_key(&id) {
-                    if let Some(texture) = load_texture(ctx, format!("emote_{}", id), &bytes) {
-                        self.emotes.insert(id, texture);
+                    if let Some(anim) = load_emote_anim(ctx, &format!("emote_{}", id), &bytes) {
+                        self.emotes.insert(id, anim);
                     }
                 }
             }
@@ -136,17 +150,20 @@ impl OverlayView {
 
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
         let text_color = hex_color(&config.text_color, Color32::WHITE);
-        let line_height = config.font_size.clamp(6, 72) as f32 + 6.0;
-        let visible = ((rect.height() - 16.0).max(0.0) / line_height) as usize;
-        let start = self.entries.len().saturating_sub(visible.max(1));
 
         // Inner padding prevents text from touching/clipping at window edges.
         let content_rect = rect.shrink2(egui::vec2(12.0, 8.0));
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
         content_ui.set_clip_rect(content_rect);
-        content_ui.vertical(|ui| {
+        // Bottom-up layout keeps newest messages pinned to the bottom and prevents
+        // wrapped/translation lines from being clipped by fixed line-height math.
+        content_ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             ui.set_width(content_rect.width());
-            for entry in &self.entries[start..] {
+            for entry in self.entries.iter().rev() {
+                // Stop rendering once we are above the visible area.
+                if ui.available_height() <= 0.0 {
+                    break;
+                }
                 match entry {
                     OverlayEntry::Chat(message) => {
                         self.draw_chat(ui, message, config, font.clone(), text_color);
@@ -158,7 +175,11 @@ impl OverlayView {
                             let tint = tint.unwrap_or("#101010");
                             let tint = hex_color(tint, Color32::from_gray(16));
                             let row = ui.available_rect_before_wrap();
-                            let row = egui::Rect::from_min_size(row.min, egui::vec2(row.width(), line_height + 2.0));
+                            let row_height = ui.text_style_height(&egui::TextStyle::Body).max(font.size + 6.0);
+                            let row = egui::Rect::from_min_size(
+                                egui::pos2(row.min.x, row.max.y - row_height - 2.0),
+                                egui::vec2(row.width(), row_height + 2.0),
+                            );
                             ui.painter().rect_filled(row, 3.0, tint);
                         }
                         ui.label(
@@ -195,6 +216,7 @@ impl OverlayView {
                         });
                     }
                 }
+                ui.add_space(2.0);
             }
         });
 
@@ -225,12 +247,18 @@ impl OverlayView {
                 &message.name_color,
                 Color32::from_rgb(180, 140, 255),
             ));
-            ui.label(
+            // No white/opaque background fill behind usernames: keep dark overlay clean
+            // and rely on readable color + subtle shadow instead.
+            let name_galley = egui::WidgetText::from(
                 RichText::new(format!("{}:", message.display_name))
                     .font(font.clone())
-                    .color(name_color)
-                    .background_color(name_backplate(name_color)),
-            );
+                    .color(name_color),
+            )
+            .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Body);
+            let name_resp = ui.allocate_response(name_galley.size(), egui::Sense::hover());
+            let shadow = name_shadow_color(name_color);
+            ui.painter().galley(name_resp.rect.min + egui::vec2(1.0, 1.0), name_galley.clone(), shadow);
+            ui.painter().galley(name_resp.rect.min, name_galley, name_color);
 
             let body_color = if message.is_highlighted {
                 hex_color(&config.translation_color, Color32::YELLOW)
@@ -277,12 +305,20 @@ impl OverlayView {
                     ui.label(RichText::new(fragment).font(font.clone()).color(color));
                 }
             }
-            if let Some(texture) = self.emotes.get(id) {
-                ui.add(
-                    Image::new(SizedTexture::from_handle(texture)).fit_to_exact_size(
-                        egui::Vec2::splat(size),
-                    ),
-                );
+            if let Some(anim) = self.emotes.get(id) {
+                if let Some(texture) = current_emote_texture(anim, config.animate_emotes) {
+                    let image = Image::new(SizedTexture::from_handle(texture))
+                        .fit_to_exact_size(egui::Vec2::splat(size));
+                    ui.add(image);
+                    if config.animate_emotes {
+                        if let Some(delay) = next_emote_delay(anim) {
+                            ui.ctx().request_repaint_after(delay);
+                        }
+                    }
+                } else {
+                    let fragment: String = chars[*start..*end].iter().collect();
+                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
+                }
             } else {
                 let fragment: String = chars[*start..*end].iter().collect();
                 ui.label(RichText::new(fragment).font(font.clone()).color(color));
@@ -348,16 +384,111 @@ fn ctx_request_repaint(ui: &Ui) {
 }
 
 fn load_texture(ctx: &Context, name: String, bytes: &[u8]) -> Option<TextureHandle> {
-    let image = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let (width, height) = image.dimensions();
-    if width == 0 || height == 0 || width > 512 || height > 512 {
-        return None;
+    load_emote_anim(ctx, &name, bytes)
+        .and_then(|anim| anim.frames.first().map(|f| f.texture.clone()))
+}
+
+fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim> {
+    // Try animated decode first (GIF/WebP). Fallback to static image.
+    let format = image::guess_format(bytes).ok();
+    let mut frames: Vec<EmoteFrame> = Vec::new();
+
+    match format {
+        Some(image::ImageFormat::Gif) => {
+            if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+                for (i, frame) in decoder.into_frames().take(90).enumerate() {
+                    let Ok(frame) = frame else { break; };
+                    let (numer, denom) = frame.delay().numer_denom_ms();
+                    let delay_ms = if denom == 0 { 100 } else { ((numer as u64 * 1000 / denom as u64) / 10).max(20) };
+                    let rgba = frame.into_buffer();
+                    let (width, height) = rgba.dimensions();
+                    if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        rgba.as_raw(),
+                    );
+                    let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
+                    frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+                }
+            }
+        }
+        Some(image::ImageFormat::WebP) => {
+            // Best-effort WebP animation decode (image crate 0.25). Fallback to static frame.
+            if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+                if decoder.has_animation() {
+                    let mut any = false;
+                    for (i, frame) in decoder.into_frames().take(90).enumerate() {
+                        let Ok(frame) = frame else { break; };
+                        let (numer, denom) = frame.delay().numer_denom_ms();
+                        let delay_ms = if denom == 0 { 100 } else { ((numer as u64 * 1000 / denom as u64) / 10).max(20) };
+                        let rgba = frame.into_buffer();
+                        let (width, height) = rgba.dimensions();
+                        if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [width as usize, height as usize],
+                            rgba.as_raw(),
+                        );
+                        let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
+                        frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+                        any = true;
+                    }
+                    if !any {
+                        frames.clear();
+                    }
+                }
+            }
+        }
+        _ => {}
     }
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        image.as_raw(),
-    );
-    Some(ctx.load_texture(name, image, TextureOptions::LINEAR))
+
+    if frames.is_empty() {
+        let image = image::load_from_memory(bytes).ok()?.to_rgba8();
+        let (width, height) = image.dimensions();
+        if width == 0 || height == 0 || width > 512 || height > 512 {
+            return None;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            image.as_raw(),
+        );
+        let texture = ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR);
+        frames.push(EmoteFrame { texture, delay: Duration::from_millis(100) });
+    }
+
+    let total_ms = frames.iter().map(|f| f.delay.as_millis() as u64).sum::<u64>().max(20);
+    Some(EmoteAnim { frames, total: Duration::from_millis(total_ms) })
+}
+
+fn current_emote_texture<'a>(anim: &'a EmoteAnim, animate: bool) -> Option<&'a TextureHandle> {
+    if anim.frames.is_empty() { return None; }
+    if !animate || anim.frames.len() == 1 { return Some(&anim.frames[0].texture); }
+    let elapsed = (Instant::now().duration_since(program_start())).as_millis() as u64;
+    let total = anim.total.as_millis() as u64;
+    let mut t = elapsed % total.max(1);
+    for frame in &anim.frames {
+        let d = frame.delay.as_millis() as u64;
+        if t < d.max(1) { return Some(&frame.texture); }
+        t = t.saturating_sub(d.max(1));
+    }
+    anim.frames.last().map(|f| &f.texture)
+}
+
+fn next_emote_delay(anim: &EmoteAnim) -> Option<Duration> {
+    if anim.frames.len() <= 1 { return None; }
+    let elapsed = (Instant::now().duration_since(program_start())).as_millis() as u64;
+    let total = anim.total.as_millis() as u64;
+    let mut t = elapsed % total.max(1);
+    for frame in &anim.frames {
+        let d = frame.delay.as_millis() as u64;
+        if t < d.max(1) { return Some(Duration::from_millis((d.max(1) - t).clamp(16, 1000))); }
+        t = t.saturating_sub(d.max(1));
+    }
+    Some(Duration::from_millis(100))
+}
+
+fn program_start() -> Instant {
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *START.get_or_init(Instant::now)
 }
 
 pub fn hex_color(value: &str, fallback: Color32) -> Color32 {
@@ -380,14 +511,7 @@ fn readable_name_color(color: Color32) -> Color32 {
     Color32::from_rgb(blend(r), blend(g), blend(b))
 }
 
-/// Soft backplate behind usernames: improves contrast for very dark colors
-/// without making bright colors look noisy.
-fn name_backplate(color: Color32) -> Color32 {
-    let [r, g, b, _] = color.to_array();
-    let luminance = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
-    if luminance < 130.0 {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
-    } else {
-        Color32::from_rgba_unmultiplied(0, 0, 0, 0)
-    }
+/// Subtle dark shadow for username text (no filled background block).
+fn name_shadow_color(_color: Color32) -> Color32 {
+    Color32::from_rgba_unmultiplied(0, 0, 0, 160)
 }

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
-    // Embed the app icon into the Windows executable without adding build deps.
+    // Embed icon and version metadata into the Windows executable.
     println!("cargo:rerun-if-changed=icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -22,15 +22,46 @@ fn main() {
     };
     let icon_path = manifest_dir.join("icon.ico");
     if !icon_path.exists() {
-        println!("cargo:warning=icon.ico not found, exe icon will not be embedded");
+        println!("cargo:warning=icon.ico not found, exe resources will not be embedded");
         return;
     }
 
-    let rc_path = out_dir.join("icon.rc");
-    let res_path = out_dir.join("icon.res");
-    let rc_content = format!("1 ICON \"{}\"\n", icon_path.display().to_string().replace('\\', "\\\\"));
+    let rc_path = out_dir.join("app.rc");
+    let res_path = out_dir.join("app.res");
+    let icon = icon_path.display().to_string().replace('\\', "\\\\");
+    let rc_content = format!(
+        r#"1 ICON "{icon}"
+1 VERSIONINFO
+FILEVERSION 2,1,0,0
+PRODUCTVERSION 2,1,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+FILEFLAGSMASK 0x3f
+FILESUBTYPE 0x0
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "Tailogs"
+      VALUE "FileDescription", "Twitch Ghost Overlay"
+      VALUE "FileVersion", "2.1.0.0"
+      VALUE "InternalName", "twitch-ghost-overlay"
+      VALUE "OriginalFilename", "TwitchGhostOverlay.exe"
+      VALUE "ProductName", "Twitch Ghost Overlay"
+      VALUE "ProductVersion", "2.1.0"
+      VALUE "LegalCopyright", "Tailogs, 2026"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END
+"#
+    );
     if fs::write(&rc_path, rc_content).is_err() {
-        println!("cargo:warning=failed to write icon.rc");
+        println!("cargo:warning=failed to write app.rc");
         return;
     }
 
@@ -62,6 +93,6 @@ fn main() {
     }
 
     if !compiled {
-        println!("cargo:warning=windres not available, exe icon was not embedded");
+        println!("cargo:warning=windres not available, exe resources were not embedded");
     }
 }
