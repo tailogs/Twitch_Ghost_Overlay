@@ -369,6 +369,7 @@ impl eframe::App for OverlayApp {
         self.apply_geometry(ctx);
 
         let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
+        let mut overlay_has_animated_emotes = false;
         if overlay_visible {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
@@ -379,6 +380,7 @@ impl eframe::App for OverlayApp {
                         let state = self.handle.state();
                         (state.overlay.clone(), state.alerts.clone())
                     };
+                    overlay_has_animated_emotes = config.animate_emotes && self.overlay_view.has_animated_emotes();
                     self.overlay_view.ui(ui, &config, &alerts);
                 });
         } else {
@@ -386,6 +388,12 @@ impl eframe::App for OverlayApp {
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ctx, |_ui| {});
+        }
+
+        // Windows + click-through (unfocused) can starve repaint after first frames.
+        // Drive animation explicitly while animated emotes are visible.
+        if overlay_visible && overlay_has_animated_emotes {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
 
         // Keep the click-through state in sync even when the user toggles it

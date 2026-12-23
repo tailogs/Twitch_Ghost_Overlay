@@ -57,6 +57,22 @@ impl OverlayView {
         self.active_alert = None;
     }
 
+    pub fn has_animated_emotes(&self) -> bool {
+        // True only when an animated emote is referenced by a currently visible chat message.
+        for entry in &self.entries {
+            if let OverlayEntry::Chat(msg) = entry {
+                for (_, _, id) in &msg.emotes {
+                    if let Some(anim) = self.emotes.get(id) {
+                        if anim.frames.len() > 1 {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn apply_event(
         &mut self,
         ctx: &Context,
@@ -200,23 +216,32 @@ impl OverlayView {
                             name_color,
                             Color32::from_rgb(180, 140, 255),
                         ));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            ui.label(
-                                RichText::new(original.clone())
+                        let tr_color = hex_color(
+                            &config.translation_color,
+                            Color32::from_rgb(68, 221, 255),
+                        );
+                        let same = translated.trim() == original.trim() || translated.trim().is_empty();
+                        // Bottom-up layout: add translation first (rendered lower), then original above it.
+                        // This guarantees no overlap and includes both heights in layout.
+                        if !same {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(translated.clone())
+                                        .font(font.clone())
+                                        .color(tr_color),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(2.0);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if same { original.clone() } else { format!("{}  ->", original) })
                                     .font(font.clone())
                                     .color(name_color),
-                            );
-                            ui.label(RichText::new("->").font(font.clone()).color(text_color));
-                            ui.label(
-                                RichText::new(translated.clone())
-                                    .font(font.clone())
-                                    .color(hex_color(
-                                        &config.translation_color,
-                                        Color32::from_rgb(68, 221, 255),
-                                    )),
-                            );
-                        });
+                            )
+                            .wrap(),
+                        );
                     }
                 }
                 ui.add_space(2.0);
