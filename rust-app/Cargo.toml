@@ -27,7 +27,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 
 # HTTP (TLS via rustls, no OpenSSL/system TLS dependency)
-reqwest = { version = "0.11", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.11", default-features = false, features = ["rustls-tls", "json"] }
 
 # Image decoding for emotes, alert images and the app icon
 image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "ico", "webp"] }

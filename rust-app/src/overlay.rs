@@ -123,6 +123,9 @@ impl OverlayView {
                 self.entries.push(OverlayEntry::System { text, style });
                 self.trim(max_messages);
             }
+            UiEvent::UpdateStatus { .. } => {
+                // Handled by control panel.
+            }
             UiEvent::Fatal(text) => {
                 self.entries.push(OverlayEntry::System {
                     text,

@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! Twitch Ghost Overlay — Rust rewrite.
+//! Twitch Ghost Overlay \u{2014} Rust rewrite.
 //!
 //! The process contains four independent execution contexts:
 //! 1. Tokio network runtime (IRC + HTTP),
@@ -168,7 +168,8 @@ fn run_network(
                 }
                 ControlCommand::Translate { .. }
                 | ControlCommand::FetchEmote { .. }
-                | ControlCommand::FetchAlert { .. } => http_tx.send(command).await,
+                | ControlCommand::FetchAlert { .. }
+                | ControlCommand::CheckUpdates => http_tx.send(command).await,
             };
             if result.is_err() || stop {
                 break;

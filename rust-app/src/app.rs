@@ -33,6 +33,15 @@ enum Tab {
     Filters,
 }
 
+#[derive(Clone, Debug)]
+enum UpdateCheck {
+    Idle,
+    Checking,
+    Latest { version: String, url: String },
+    Available { latest: String, current: String, url: String },
+    Error { message: String, url: String },
+}
+
 #[derive(Clone)]
 struct Draft {
     overlay: OverlayConfig,
@@ -171,6 +180,23 @@ impl OverlayApp {
                         // Restore viewport presence; actual geometry/alpha are applied by apply_geometry().
                         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
                     }
+                    // Persist immediately (background) so tray-only toggles survive restarts.
+                    let (mut overlay, app, filters, alerts) = {
+                        let st = self.handle.state();
+                        (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                    };
+                    overlay.overlay_visible = visible;
+                    overlay.click_through = self.handle.click_through.load(Ordering::Relaxed);
+                    std::thread::spawn(move || {
+                        crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
+                        crate::config::save(APP_STATE_FILE, &app);
+                        crate::config::save(FILTERS_CONFIG_FILE, &filters);
+                        crate::config::save(ALERTS_CONFIG_FILE, &alerts);
+                    });
+                    // Keep control draft/autosave signature in sync.
+                    self.control.draft.overlay.overlay_visible = visible;
+                    self.control.last_saved_overlay_visible = visible;
+                    self.control.last_saved_signature = Some(config_signature(&self.control.draft));
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::ToggleClickThrough => {
@@ -183,10 +209,33 @@ impl OverlayApp {
                     if let Some(hwnd) = self.hwnd {
                         set_click_through(hwnd, click_through);
                     }
+                    // Persist immediately (background) so tray-only toggles survive restarts.
+                    let (mut overlay, app, filters, alerts) = {
+                        let st = self.handle.state();
+                        (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                    };
+                    overlay.click_through = click_through;
+                    overlay.overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
+                    std::thread::spawn(move || {
+                        crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
+                        crate::config::save(APP_STATE_FILE, &app);
+                        crate::config::save(FILTERS_CONFIG_FILE, &filters);
+                        crate::config::save(ALERTS_CONFIG_FILE, &alerts);
+                    });
+                    self.control.draft.overlay.click_through = click_through;
+                    self.control.last_saved_click_through = click_through;
+                    self.control.last_saved_signature = Some(config_signature(&self.control.draft));
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::ClearChat => {
                     self.overlay_view.clear();
+                    ctx.request_repaint();
+                }
+                crate::model::TrayAction::CheckUpdates => {
+                    self.handle.show_control();
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
+                    self.control.trigger_update_check(&self.handle);
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::About => {
@@ -307,7 +356,15 @@ impl eframe::App for OverlayApp {
             }
         };
         for event in events {
-            self.overlay_view.apply_event(ctx, event, max_messages, language);
+            match &event {
+                UiEvent::UpdateStatus { latest, url, newer, error } => {
+                    self.control.apply_update_status(latest.clone(), url.clone(), *newer, error.clone());
+                    ctx.request_repaint();
+                }
+                _ => {
+                    self.overlay_view.apply_event(ctx, event, max_messages, language);
+                }
+            }
         }
         self.apply_geometry(ctx);
 
@@ -383,25 +440,96 @@ struct ControlUi {
     alert_duration_input: String,
     selected_alert: Option<usize>,
     synced_alert: Option<usize>,
+    update_check: UpdateCheck,
+    last_auto_save: Instant,
+    last_saved_signature: Option<String>,
+    last_saved_overlay_visible: bool,
+    last_saved_click_through: bool,
 }
 
 impl ControlUi {
     fn new(draft: Draft) -> Self {
         let highlight_input = draft.filters.highlight_keywords.join(", ");
+        let sig = config_signature(&draft);
         Self {
             tab: Tab::Connection,
             channel: draft.app.last_channel.clone(),
+            last_saved_overlay_visible: draft.overlay.overlay_visible,
+            last_saved_click_through: draft.overlay.click_through,
             draft,
             status: None,
             ignored_input: String::new(),
             highlight_input,
             alert_keywords_input: String::new(),
             alert_image_input: String::new(),
-            alert_label_input: "Алерт".to_owned(),
+            alert_label_input: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
             alert_duration_input: "4000".to_owned(),
             selected_alert: None,
             synced_alert: None,
+            update_check: UpdateCheck::Idle,
+            last_auto_save: Instant::now(),
+            last_saved_signature: Some(sig),
         }
+    }
+
+    fn trigger_update_check(&mut self, handle: &AppHandle) {
+        self.update_check = UpdateCheck::Checking;
+        handle.send_command(ControlCommand::CheckUpdates);
+    }
+
+    fn apply_update_status(&mut self, latest: String, url: String, newer: bool, error: Option<String>) {
+        self.update_check = if let Some(message) = error {
+            UpdateCheck::Error { message, url }
+        } else if newer {
+            UpdateCheck::Available {
+                latest,
+                current: env!("CARGO_PKG_VERSION").to_owned(),
+                url,
+            }
+        } else {
+            UpdateCheck::Latest {
+                version: if latest.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { latest },
+                url,
+            }
+        };
+    }
+
+    fn maybe_auto_save(&mut self, handle: &AppHandle) {
+        // Debounced autosave: no UI blocking (save runs on a tiny background thread).
+        let sig = config_signature(&self.draft);
+        let overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
+        let click_through = handle.click_through.load(Ordering::Relaxed);
+        let changed = self.last_saved_signature.as_deref() != Some(sig.as_str())
+            || self.last_saved_overlay_visible != overlay_visible
+            || self.last_saved_click_through != click_through;
+        if !changed {
+            return;
+        }
+        if self.last_auto_save.elapsed() < Duration::from_millis(900) {
+            return;
+        }
+        self.last_auto_save = Instant::now();
+        self.last_saved_signature = Some(sig);
+        self.last_saved_overlay_visible = overlay_visible;
+        self.last_saved_click_through = click_through;
+
+        let mut overlay = self.draft.overlay.clone();
+        let mut app = self.draft.app.clone();
+        let mut filters = self.draft.filters.clone();
+        let mut alerts = self.draft.alerts.clone();
+        overlay.overlay_visible = overlay_visible;
+        overlay.click_through = click_through;
+        overlay.clamp();
+        app.clamp();
+        filters.clamp();
+        alerts.clamp();
+
+        std::thread::spawn(move || {
+            crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
+            crate::config::save(APP_STATE_FILE, &app);
+            crate::config::save(FILTERS_CONFIG_FILE, &filters);
+            crate::config::save(ALERTS_CONFIG_FILE, &alerts);
+        });
     }
 
     fn set_status(&mut self, text: impl Into<String>) {
@@ -416,6 +544,8 @@ impl ControlUi {
         self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
         self.draft.filters.clamp();
         self.draft.alerts.clamp();
+        self.draft.overlay.clamp();
+        self.draft.app.clamp();
         // Tray toggles are the source of truth for these runtime flags.
         self.draft.overlay.overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
         self.draft.overlay.click_through = handle.click_through.load(Ordering::Relaxed);
@@ -427,6 +557,7 @@ impl ControlUi {
             state.alerts = self.draft.alerts.clone();
         }
         self.sync_alert_fields();
+        self.maybe_auto_save(handle);
 
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.tab, Tab::Connection, tr(language, "tab_connection"));
@@ -456,6 +587,8 @@ impl ControlUi {
     fn connection_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
         ui.heading(tr(language, "conn_title"));
         ui.label(tr(language, "conn_hint"));
+        ui.add_space(8.0);
+        self.update_check_ui(ui, handle, language);
         ui.add_space(8.0);
 
         let (status_text, status_color) = {
@@ -553,9 +686,39 @@ impl ControlUi {
         });
     }
 
+    fn update_check_ui(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        ui.horizontal_wrapped(|ui| {
+            let checking = matches!(self.update_check, UpdateCheck::Checking);
+            if ui.add_enabled(!checking, egui::Button::new(tr(language, "tray_check_updates"))).clicked() {
+                self.trigger_update_check(handle);
+            }
+            match &self.update_check {
+                UpdateCheck::Idle => {}
+                UpdateCheck::Checking => {
+                    ui.label(RichText::new(tr(language, "update_checking")).color(Color32::from_rgb(255, 210, 100)));
+                }
+                UpdateCheck::Latest { version, url } => {
+                    ui.label(RichText::new(fmt(language, "update_latest", &[version])).color(Color32::from_rgb(120, 255, 180)));
+                    ui.hyperlink_to(tr(language, "update_open"), url);
+                }
+                UpdateCheck::Available { latest, current, url } => {
+                    ui.label(RichText::new(fmt(language, "update_available", &[latest, current])).color(Color32::from_rgb(120, 220, 255)).strong());
+                    ui.hyperlink_to(tr(language, "update_open"), url);
+                }
+                UpdateCheck::Error { message, url } => {
+                    let short = if message.chars().count() > 90 { format!("{}...", message.chars().take(90).collect::<String>()) } else { message.clone() };
+                    ui.label(RichText::new(fmt(language, "update_error", &[&short])).color(Color32::from_rgb(255, 140, 140)));
+                    ui.hyperlink_to(tr(language, "update_open"), url);
+                }
+            }
+        });
+    }
+
     fn settings_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
         ui.heading(tr(language, "settings_title"));
         ui.label(tr(language, "settings_hint"));
+        ui.separator();
+        self.update_check_ui(ui, handle, language);
         ui.separator();
 
         ui.collapsing(tr(language, "position"), |ui| {
@@ -630,6 +793,9 @@ impl ControlUi {
                 self.draft.app.clamp();
                 crate::config::save(OVERLAY_CONFIG_FILE, &self.draft.overlay);
                 crate::config::save(APP_STATE_FILE, &self.draft.app);
+                self.last_saved_signature = Some(config_signature(&self.draft));
+                self.last_saved_overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
+                self.last_saved_click_through = handle.click_through.load(Ordering::Relaxed);
                 write_log(&handle.logs, Level::Info, "settings saved");
                 self.set_status(tr(language, "saved_status"));
             }
@@ -746,7 +912,7 @@ impl ControlUi {
                     keywords: split_keywords(&self.alert_keywords_input),
                     image_url: self.alert_image_input.trim().to_owned(),
                     label: if self.alert_label_input.trim().is_empty() {
-                        "Алерт".to_owned()
+                        "\u{410}\u{43B}\u{435}\u{440}\u{442}".to_owned()
                     } else {
                         self.alert_label_input.trim().to_owned()
                     },
@@ -770,6 +936,7 @@ impl ControlUi {
                 self.synced_alert = Some(index);
                 self.draft.alerts.clamp();
                 crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                self.last_saved_signature = Some(config_signature(&self.draft));
                 self.set_status(tr(language, "alert_added"));
             }
             if ui.button(tr(language, "delete_alert")).clicked() {
@@ -780,6 +947,7 @@ impl ControlUi {
                         self.synced_alert = None;
                         self.draft.alerts.clamp();
                         crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                        self.last_saved_signature = Some(config_signature(&self.draft));
                         self.set_status(tr(language, "alert_deleted"));
                     }
                 }
@@ -845,6 +1013,7 @@ impl ControlUi {
             self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
             self.draft.filters.clamp();
             crate::config::save(FILTERS_CONFIG_FILE, &self.draft.filters);
+            self.last_saved_signature = Some(config_signature(&self.draft));
             write_log(&handle.logs, Level::Info, "filters saved");
             self.set_status(tr(language, "filter_saved"));
         }
@@ -919,6 +1088,30 @@ fn sanitize_duration_input(value: &str) -> String {
     }
     out
 }
+fn config_signature(draft: &Draft) -> String {
+    // Stable signature for autosave debounce; includes settings that must persist reliably.
+    fn norm(s: &str) -> String { s.trim().to_owned() }
+    let mut parts = Vec::new();
+    let o = &draft.overlay;
+    parts.push(format!(
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
+        norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
+        norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes
+    ));
+    let a = &draft.app;
+    parts.push(format!("a:{}:{}:{}:{}:{}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set));
+    let f = &draft.filters;
+    parts.push(format!("f:{}:{}:{}:{}", f.auto_filter_bots, norm(&f.highlight_color), f.highlight_enabled, f.highlight_keywords.join("|")));
+    parts.push(format!("iu:{}", f.ignored_users.join("|")));
+    let al = &draft.alerts;
+    parts.push(format!("al:{}:{}", al.cooldown, al.enabled));
+    for x in &al.alerts {
+        parts.push(format!("ai:{}:{}:{}:{}", x.keywords.join("|"), norm(&x.image_url), norm(&x.label), x.duration));
+    }
+    parts.join("\n")
+}
+
 fn split_keywords(value: &str) -> Vec<String> {
     value
         .split(|c| c == ',' || c == ';')

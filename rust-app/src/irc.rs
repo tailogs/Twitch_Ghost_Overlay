@@ -76,7 +76,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 if reconnect_attempt > MAX_RECONNECTS {
                     write_log(&handle.logs, Level::Warn, "too many reconnect attempts");
                     handle.send_event(crate::model::UiEvent::Fatal(
-                        "Слишком много попыток переподключения".to_owned(),
+                        "\u{421}\u{43B}\u{438}\u{448}\u{43A}\u{43E}\u{43C} \u{43C}\u{43D}\u{43E}\u{433}\u{43E} \u{43F}\u{43E}\u{43F}\u{44B}\u{442}\u{43E}\u{43A} \u{43F}\u{435}\u{440}\u{435}\u{43F}\u{43E}\u{434}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{438}\u{44F}".to_owned(),
                     ));
                     handle.send_event(UiEvent::Status {
                         connected: false,
@@ -98,7 +98,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     channel: Some(channel.clone()),
                 });
                 handle.send_event(UiEvent::System {
-                    text: "[!] Переподключение...".to_owned(),
+                    text: "[!] \u{41F}\u{435}\u{440}\u{435}\u{43F}\u{43E}\u{434}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{438}\u{435}...".to_owned(),
                     style: SystemStyle::Warn,
                 });
                 if let Ok(mut state) = handle.state.lock() {
@@ -234,7 +234,7 @@ async fn connect_once(
                             channel: None,
                         });
                         handle.send_event(UiEvent::System {
-                            text: "Отключено от чата".to_owned(),
+                            text: "\u{41E}\u{442}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{43E} \u{43E}\u{442} \u{447}\u{430}\u{442}\u{430}".to_owned(),
                             style: SystemStyle::Info,
                         });
                         return SessionEnd::Idle;
@@ -275,7 +275,7 @@ async fn connect_once(
                                             channel: Some(channel.to_owned()),
                                         });
                                         handle.send_event(UiEvent::System {
-                                            text: format!("[OK] Подключено к #{}", channel),
+                                            text: format!("[OK] \u{41F}\u{43E}\u{434}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{43E} \u{43A} #{}", channel),
                                             style: SystemStyle::Connect,
                                         });
                                     }

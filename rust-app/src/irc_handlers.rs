@@ -105,15 +105,15 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let twitch_highlight = line.tag("msg-id") == "highlighted-message";
     if custom_reward || twitch_highlight {
         if text.is_empty() {
-            text = "[GIFT] [награда активирована]".to_owned();
+            text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
         } else {
-            text = format!("{} {}", if twitch_highlight { "*" } else { "Подарок" }, text);
+            text = format!("{} {}", if twitch_highlight { "*" } else { "\u{41F}\u{43E}\u{434}\u{430}\u{440}\u{43E}\u{43A}" }, text);
         }
         drop(state);
         if custom_reward {
-            system(handle, format!("{} активировал награду", display_name), SystemStyle::Reward);
+            system(handle, format!("{} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43B} \u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{443}", display_name), SystemStyle::Reward);
         } else {
-            system(handle, format!("{} подсветил сообщение", display_name), SystemStyle::Highlight);
+            system(handle, format!("{} \u{43F}\u{43E}\u{434}\u{441}\u{432}\u{435}\u{442}\u{438}\u{43B} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{435}", display_name), SystemStyle::Highlight);
         }
         state = handle.state();
     }
@@ -189,7 +189,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
                 handle.send_command(ControlCommand::FetchAlert { index, url });
                 system(
                     handle,
-                    format!("Алерт: {}", alert.label),
+                    format!("\u{410}\u{43B}\u{435}\u{440}\u{442}: {}", alert.label),
                     SystemStyle::Alert,
                 );
                 state = handle.state();
@@ -220,7 +220,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     if first_msg {
         system(
             handle,
-            format!("{} написал первое сообщение!", display_name),
+            format!("{} \u{43D}\u{430}\u{43F}\u{438}\u{441}\u{430}\u{43B} \u{43F}\u{435}\u{440}\u{432}\u{43E}\u{435} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{435}!", display_name),
             SystemStyle::FirstMsg,
         );
     }
@@ -274,24 +274,24 @@ fn build_usernotice_text(msg_id: &str, line: &IrcLine) -> String {
     let months = line.tag("msg-param-cumulative-months");
     let streak = line.tag("msg-param-streak-months");
     match msg_id {
-        "raid" => format!("Рейд: {} зрителей от {}!", if count.is_empty() { "=" } else { count }, if source.is_empty() { "=" } else { source }),
-        "unraid" => format!("Рейд отменён: {}", name),
-        "sub" => format!("{} оформил подписку на {} мес. ({})", name, if months.is_empty() { "1" } else { months }, line.tag("msg-param-sub-plan")),
-        "resub" => format!("{} продлил подписку ({} мес., серия {})", name, if months.is_empty() { "=" } else { months }, if streak.is_empty() { "0" } else { streak }),
-        "subgift" => format!("{} подарил подписку {}!", name, fallback(line.tag("msg-param-recipient-display-name"), "=")),
-        "submysterygift" => format!("{} подарил {} подписок сообществу!", name, fallback(line.tag("msg-param-mass-gift-count"), "=")),
-        "anonsubgift" => format!("Аноним подарил подписку {}", fallback(line.tag("msg-param-recipient-display-name"), "=")),
-        "anonsubmysterygift" => format!("Аноним подарил {} подписок сообществу!", fallback(line.tag("msg-param-mass-gift-count"), "=")),
-        "giftpaidupgrade" => format!("{} апгрейд подарка от {}", name, fallback(line.tag("msg-param-sender-login"), "=")),
-        "primepaidupgrade" => format!("{} апгрейд Prime → платная подписка", name),
-        "bitsbadgetier" => format!("{} получил Bits-бейдж за {} битсов!", name, fallback(line.tag("msg-param-threshold"), "=")),
-        "announcement" => if line.trailing.is_empty() { "Анонс".to_owned() } else { line.trailing.clone() },
-        "viewermilestone" => format!("{} достиг вехи: {} = {}", name, line.tag("msg-param-category"), line.tag("msg-param-value")),
-        "ritual" => format!("{} выполнил ритуал: {}", name, line.tag("msg-param-ritual-name")),
-        "rewardgift" => format!("{} получил награду за просмотр", name),
-        "communitypayforward" | "standardpayforward" => format!("{} оплатил подписку вперёд", name),
-        "charitydonation" => if line.trailing.is_empty() { format!("{}: благотворительный донат", name) } else { line.trailing.clone() },
-        _ => if line.trailing.is_empty() { format!("Событие: {}", msg_id) } else { line.trailing.clone() },
+        "raid" => format!("\u{420}\u{435}\u{439}\u{434}: {} \u{437}\u{440}\u{438}\u{442}\u{435}\u{43B}\u{435}\u{439} \u{43E}\u{442} {}!", if count.is_empty() { "=" } else { count }, if source.is_empty() { "=" } else { source }),
+        "unraid" => format!("\u{420}\u{435}\u{439}\u{434} \u{43E}\u{442}\u{43C}\u{435}\u{43D}\u{451}\u{43D}: {}", name),
+        "sub" => format!("{} \u{43E}\u{444}\u{43E}\u{440}\u{43C}\u{438}\u{43B} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{443} \u{43D}\u{430} {} \u{43C}\u{435}\u{441}. ({})", name, if months.is_empty() { "1" } else { months }, line.tag("msg-param-sub-plan")),
+        "resub" => format!("{} \u{43F}\u{440}\u{43E}\u{434}\u{43B}\u{438}\u{43B} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{443} ({} \u{43C}\u{435}\u{441}., \u{441}\u{435}\u{440}\u{438}\u{44F} {})", name, if months.is_empty() { "=" } else { months }, if streak.is_empty() { "0" } else { streak }),
+        "subgift" => format!("{} \u{43F}\u{43E}\u{434}\u{430}\u{440}\u{438}\u{43B} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{443} {}!", name, fallback(line.tag("msg-param-recipient-display-name"), "=")),
+        "submysterygift" => format!("{} \u{43F}\u{43E}\u{434}\u{430}\u{440}\u{438}\u{43B} {} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43E}\u{43A} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{441}\u{442}\u{432}\u{443}!", name, fallback(line.tag("msg-param-mass-gift-count"), "=")),
+        "anonsubgift" => format!("\u{410}\u{43D}\u{43E}\u{43D}\u{438}\u{43C} \u{43F}\u{43E}\u{434}\u{430}\u{440}\u{438}\u{43B} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{443} {}", fallback(line.tag("msg-param-recipient-display-name"), "=")),
+        "anonsubmysterygift" => format!("\u{410}\u{43D}\u{43E}\u{43D}\u{438}\u{43C} \u{43F}\u{43E}\u{434}\u{430}\u{440}\u{438}\u{43B} {} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43E}\u{43A} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{441}\u{442}\u{432}\u{443}!", fallback(line.tag("msg-param-mass-gift-count"), "=")),
+        "giftpaidupgrade" => format!("{} \u{430}\u{43F}\u{433}\u{440}\u{435}\u{439}\u{434} \u{43F}\u{43E}\u{434}\u{430}\u{440}\u{43A}\u{430} \u{43E}\u{442} {}", name, fallback(line.tag("msg-param-sender-login"), "=")),
+        "primepaidupgrade" => format!("{} \u{430}\u{43F}\u{433}\u{440}\u{435}\u{439}\u{434} Prime \u{2192} \u{43F}\u{43B}\u{430}\u{442}\u{43D}\u{430}\u{44F} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{430}", name),
+        "bitsbadgetier" => format!("{} \u{43F}\u{43E}\u{43B}\u{443}\u{447}\u{438}\u{43B} Bits-\u{431}\u{435}\u{439}\u{434}\u{436} \u{437}\u{430} {} \u{431}\u{438}\u{442}\u{441}\u{43E}\u{432}!", name, fallback(line.tag("msg-param-threshold"), "=")),
+        "announcement" => if line.trailing.is_empty() { "\u{410}\u{43D}\u{43E}\u{43D}\u{441}".to_owned() } else { line.trailing.clone() },
+        "viewermilestone" => format!("{} \u{434}\u{43E}\u{441}\u{442}\u{438}\u{433} \u{432}\u{435}\u{445}\u{438}: {} = {}", name, line.tag("msg-param-category"), line.tag("msg-param-value")),
+        "ritual" => format!("{} \u{432}\u{44B}\u{43F}\u{43E}\u{43B}\u{43D}\u{438}\u{43B} \u{440}\u{438}\u{442}\u{443}\u{430}\u{43B}: {}", name, line.tag("msg-param-ritual-name")),
+        "rewardgift" => format!("{} \u{43F}\u{43E}\u{43B}\u{443}\u{447}\u{438}\u{43B} \u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{443} \u{437}\u{430} \u{43F}\u{440}\u{43E}\u{441}\u{43C}\u{43E}\u{442}\u{440}", name),
+        "communitypayforward" | "standardpayforward" => format!("{} \u{43E}\u{43F}\u{43B}\u{430}\u{442}\u{438}\u{43B} \u{43F}\u{43E}\u{434}\u{43F}\u{438}\u{441}\u{43A}\u{443} \u{432}\u{43F}\u{435}\u{440}\u{451}\u{434}", name),
+        "charitydonation" => if line.trailing.is_empty() { format!("{}: \u{431}\u{43B}\u{430}\u{433}\u{43E}\u{442}\u{432}\u{43E}\u{440}\u{438}\u{442}\u{435}\u{43B}\u{44C}\u{43D}\u{44B}\u{439} \u{434}\u{43E}\u{43D}\u{430}\u{442}", name) } else { line.trailing.clone() },
+        _ => if line.trailing.is_empty() { format!("\u{421}\u{43E}\u{431}\u{44B}\u{442}\u{438}\u{435}: {}", msg_id) } else { line.trailing.clone() },
     }
 }
 
@@ -319,11 +319,11 @@ pub fn clearchat(handle: &AppHandle, line: &IrcLine) {
     let duration = line.tag("ban-duration");
     let reason = line.tag("ban-reason");
     let text = if login.is_empty() {
-        "Чат очищен модератором".to_owned()
+        "\u{427}\u{430}\u{442} \u{43E}\u{447}\u{438}\u{449}\u{435}\u{43D} \u{43C}\u{43E}\u{434}\u{435}\u{440}\u{430}\u{442}\u{43E}\u{440}\u{43E}\u{43C}".to_owned()
     } else if duration.is_empty() {
-        format!("@{} — бан", login)
+        format!("@{} \u{2014} \u{431}\u{430}\u{43D}", login)
     } else {
-        format!("@{} — таймаут {}", login, format_duration(duration))
+        format!("@{} \u{2014} \u{442}\u{430}\u{439}\u{43C}\u{430}\u{443}\u{442} {}", login, format_duration(duration))
     };
     let style = if login.is_empty() {
         SystemStyle::Clear
@@ -333,7 +333,7 @@ pub fn clearchat(handle: &AppHandle, line: &IrcLine) {
         SystemStyle::Timeout
     };
     let full = if !reason.is_empty() && login.is_empty() == false {
-        format!("{} · {}", text, sanitize_message(reason, false))
+        format!("{} \u{B7} {}", text, sanitize_message(reason, false))
     } else {
         text
     };
@@ -356,7 +356,7 @@ pub fn clearmsg(handle: &AppHandle, line: &IrcLine) {
         handle.send_event(UiEvent::Delete { id: target.to_owned() });
     }
     let text = if deleted.is_empty() {
-        format!("Сообщение от @{} удалено", login)
+        format!("\u{421}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{435} \u{43E}\u{442} @{} \u{443}\u{434}\u{430}\u{43B}\u{435}\u{43D}\u{43E}", login)
     } else {
         format!("@{}: {}", login, deleted)
     };
@@ -377,7 +377,7 @@ pub fn roomstate(handle: &AppHandle, line: &IrcLine) {
     }
     drop(state);
     if !changes.is_empty() {
-        system(handle, format!("Режим чата: {}", changes.join(", ")), SystemStyle::Info);
+        system(handle, format!("\u{420}\u{435}\u{436}\u{438}\u{43C} \u{447}\u{430}\u{442}\u{430}: {}", changes.join(", ")), SystemStyle::Info);
     }
 }
 

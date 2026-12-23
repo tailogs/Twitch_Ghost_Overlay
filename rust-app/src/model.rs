@@ -107,6 +107,12 @@ pub enum UiEvent {
         id: String,
         bytes: Vec<u8>,
     },
+    UpdateStatus {
+        latest: String,
+        url: String,
+        newer: bool,
+        error: Option<String>,
+    },
     /// A fatal network condition that needs the UI to react (rare).
     Fatal(String),
 }
@@ -116,6 +122,7 @@ pub enum ControlCommand {
     Connect(String),
     Disconnect,
     Stop,
+    CheckUpdates,
     Translate {
         text: String,
         name_color: String,
@@ -135,6 +142,7 @@ pub enum TrayAction {
     ToggleOverlay,
     ToggleClickThrough,
     ClearChat,
+    CheckUpdates,
     About,
     Quit,
 }

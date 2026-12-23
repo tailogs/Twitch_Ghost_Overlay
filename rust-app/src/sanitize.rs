@@ -35,19 +35,19 @@ const URL_PATTERN: &str = r"(=i)\b(=:https=://|ftp://|//)=(=:[a-z0-9](=:[a-z0-9-
 const IP_PATTERN: &str = r"\b(=:(=:25[0-5]|2[0-4][0-9]|[01]=[0-9][0-9]=)\.){3}(=:25[0-5]|2[0-4][0-9]|[01]=[0-9][0-9]=)\b";
 const PROFANITY_PATTERN: &str = concat!(
     r"(=i)\b(=:",
-    r"(=:[хx][уy][ёеeийяю])|(=:[хx][уy][йяию])|(=:[пp][иieё][зz3][дd])",
-    r"|(=:[бb6][лl][яыаеёию][дdтt])|(=:[бb6][лl][яь])|(=:[еe][бb6][аaуыоёлнт])",
-    r"|(=:[ёе][бb6][аaуыоёлнтиь])|(=:[сsc][уy][чк][аоиьея])|(=:[сsc][рr][аa][нт])",
-    r"|(=:[мm][уy][дd][аоиьея])|(=:[дd][еe][рr][ьъ][мm])|(=:[жж][оo][пp][аоуые])",
-    r"|(=:[гg][аa][нn][дd][оo][нn])|(=:[зz3][аa][лl][уy][пp])|(=:[пp][иieё][дd][аa][рr])",
-    r"|(=:[пp][еe][дd][иieё][кk])|(=:[шш][лl][юy][хx])|(=:[шш][аa][лl][аa][вв])",
-    r"|(=:[дd][рr][оo][чч])|(=:[тt][рr][аa][хx])|(=:[нn][аa][хx][уy])",
-    r"|(=:f+[uü]+c+k+)|(=:f+[uü]+k+)|(=:s+h+[i1]+t+)|(=:b+[i1]+t+c+h+)",
-    r"|(=:a+s+s+h+[o0]+l+e+)|(=:c+[uü]+n+t+)|(=:d+[i1]+c+k+)|(=:c+[o0]+c+k+)",
-    r"|(=:p+[uü]+s+s+[yie]+)|(=:w+h+[o0]+r+e+)|(=:n+[i1]+g+g+)|(=:f+a+g+)",
+    r"(=:[\u{445}x][\u{443}y][\u{451}\u{435}e\u{438}\u{439}\u{44F}\u{44E}])|(=:[\u{445}x][\u{443}y][\u{439}\u{44F}\u{438}\u{44E}])|(=:[\u{43F}p][\u{438}ie\u{451}][\u{437}z3][\u{434}d])",
+    r"|(=:[\u{431}b6][\u{43B}l][\u{44F}\u{44B}\u{430}\u{435}\u{451}\u{438}\u{44E}][\u{434}d\u{442}t])|(=:[\u{431}b6][\u{43B}l][\u{44F}\u{44C}])|(=:[\u{435}e][\u{431}b6][\u{430}a\u{443}\u{44B}\u{43E}\u{451}\u{43B}\u{43D}\u{442}])",
+    r"|(=:[\u{451}\u{435}][\u{431}b6][\u{430}a\u{443}\u{44B}\u{43E}\u{451}\u{43B}\u{43D}\u{442}\u{438}\u{44C}])|(=:[\u{441}sc][\u{443}y][\u{447}\u{43A}][\u{430}\u{43E}\u{438}\u{44C}\u{435}\u{44F}])|(=:[\u{441}sc][\u{440}r][\u{430}a][\u{43D}\u{442}])",
+    r"|(=:[\u{43C}m][\u{443}y][\u{434}d][\u{430}\u{43E}\u{438}\u{44C}\u{435}\u{44F}])|(=:[\u{434}d][\u{435}e][\u{440}r][\u{44C}\u{44A}][\u{43C}m])|(=:[\u{436}\u{436}][\u{43E}o][\u{43F}p][\u{430}\u{43E}\u{443}\u{44B}\u{435}])",
+    r"|(=:[\u{433}g][\u{430}a][\u{43D}n][\u{434}d][\u{43E}o][\u{43D}n])|(=:[\u{437}z3][\u{430}a][\u{43B}l][\u{443}y][\u{43F}p])|(=:[\u{43F}p][\u{438}ie\u{451}][\u{434}d][\u{430}a][\u{440}r])",
+    r"|(=:[\u{43F}p][\u{435}e][\u{434}d][\u{438}ie\u{451}][\u{43A}k])|(=:[\u{448}\u{448}][\u{43B}l][\u{44E}y][\u{445}x])|(=:[\u{448}\u{448}][\u{430}a][\u{43B}l][\u{430}a][\u{432}\u{432}])",
+    r"|(=:[\u{434}d][\u{440}r][\u{43E}o][\u{447}\u{447}])|(=:[\u{442}t][\u{440}r][\u{430}a][\u{445}x])|(=:[\u{43D}n][\u{430}a][\u{445}x][\u{443}y])",
+    r"|(=:f+[u\u{FC}]+c+k+)|(=:f+[u\u{FC}]+k+)|(=:s+h+[i1]+t+)|(=:b+[i1]+t+c+h+)",
+    r"|(=:a+s+s+h+[o0]+l+e+)|(=:c+[u\u{FC}]+n+t+)|(=:d+[i1]+c+k+)|(=:c+[o0]+c+k+)",
+    r"|(=:p+[u\u{FC}]+s+s+[yie]+)|(=:w+h+[o0]+r+e+)|(=:n+[i1]+g+g+)|(=:f+a+g+)",
     r"|(=:d+a+m+n+)|(=:b+[o0]+l+l+[o0]+c+k+)|(=:w+a+n+k+)|(=:t+w+a+t+)",
     r"|(=:p+r+[i1]+c+k+)",
-    r")[a-zA-Zа-яА-ЯёЁ]*\b",
+    r")[a-zA-Z\u{430}-\u{44F}\u{410}-\u{42F}\u{451}\u{401}]*\b",
 );
 
 fn is_forbidden_char(c: char) -> bool {
@@ -115,7 +115,7 @@ pub fn mask_links(text: &str) -> String {
                     domain = domain.chars().take(27).collect::<String>() + "...";
                 }
                 if domain.is_empty() {
-                    "[link ссылка]".to_owned()
+                    "[link \u{441}\u{441}\u{44B}\u{43B}\u{43A}\u{430}]".to_owned()
                 } else {
                     format!("[link {}]", domain)
                 }
@@ -123,12 +123,12 @@ pub fn mask_links(text: &str) -> String {
             .into_owned();
     }
     if let Some(re) = cached(&IP_RE, IP_PATTERN) {
-        result = re.replace_all(&result, "[IP скрыт]").into_owned();
+        result = re.replace_all(&result, "[IP \u{441}\u{43A}\u{440}\u{44B}\u{442}]").into_owned();
     }
     result
 }
 
-/// Collapse runs of 8+ identical characters: "aaaaaaaaaa" -> "a×10".
+/// Collapse runs of 8+ identical characters: "aaaaaaaaaa" -> "a\u{D7}10".
 pub fn collapse_repeats(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last: Option<char> = None;
@@ -140,7 +140,7 @@ pub fn collapse_repeats(text: &str) -> String {
             if run >= MAX_REPEAT_RUN {
                 if let Some(prev) = last {
                     out.push(prev);
-                    out.push_str(&format!("×{}", run + 1));
+                    out.push_str(&format!("\u{D7}{}", run + 1));
                 }
             } else {
                 for _ in 0..run {
@@ -156,7 +156,7 @@ pub fn collapse_repeats(text: &str) -> String {
     if run >= MAX_REPEAT_RUN {
         if let Some(prev) = last {
             out.push(prev);
-            out.push_str(&format!("×{}", run));
+            out.push_str(&format!("\u{D7}{}", run));
         }
     } else {
         for _ in 0..run {
@@ -173,7 +173,7 @@ fn truncate_words(text: &str) -> String {
         .map(|word| {
             if word.chars().count() > MAX_WORD_LEN {
                 let short: String = word.chars().take(MAX_WORD_LEN).collect();
-                format!("{}…", short)
+                format!("{}\u{2026}", short)
             } else {
                 word.to_owned()
             }
@@ -202,7 +202,7 @@ pub fn sanitize_message(text: &str, preserve_positions: bool) -> String {
         short.trim().to_owned()
     };
     if result.chars().count() > MAX_MSG_LEN {
-        result = result.chars().take(MAX_MSG_LEN - 1).collect::<String>() + "…";
+        result = result.chars().take(MAX_MSG_LEN - 1).collect::<String>() + "\u{2026}";
     }
     result
 }
@@ -241,7 +241,7 @@ fn censor_word(word: &str) -> String {
     let first = chars.next().unwrap_or(' ');
     let mut out = String::new();
     out.push(first);
-    let blocks = ['░', '▒', '▓', '█', '◼', '●', '◆'];
+    let blocks = ['\u{2591}', '\u{2592}', '\u{2593}', '\u{2588}', '\u{25FC}', '\u{25CF}', '\u{25C6}'];
     let mut state = pseudo_random_seed();
     for _ in chars {
         state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -259,7 +259,7 @@ fn pseudo_random_seed() -> u64 {
 }
 
 pub fn count_words(text: &str) -> usize {
-    match cached(&WORD_RE, r"[A-Za-zА-Яа-яЁё0-9]+") {
+    match cached(&WORD_RE, r"[A-Za-z\u{410}-\u{42F}\u{430}-\u{44F}\u{401}\u{451}0-9]+") {
         Some(re) => re.find_iter(text).count(),
         None => text.split_whitespace().count(),
     }
@@ -348,12 +348,12 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
         "My sources say no", "Outlook not so good", "Very doubtful",
     ];
     let eight_ball_ru = [
-        "Бесспорно", "Без сомнений", "Определённо да", "Можешь положиться на это",
-        "Скорее всего", "Хорошие перспективы", "Да", "Знаки указывают — да",
-        "Пока неясно, попробуй снова", "Спроси позже", "Лучше не говорить сейчас",
-        "Невозможно предсказать", "Сконцентрируйся и спроси снова",
-        "Не рассчитывай на это", "Мой ответ — нет", "Мои источники говорят — нет",
-        "Перспективы не очень", "Весьма сомнительно",
+        "\u{411}\u{435}\u{441}\u{441}\u{43F}\u{43E}\u{440}\u{43D}\u{43E}", "\u{411}\u{435}\u{437} \u{441}\u{43E}\u{43C}\u{43D}\u{435}\u{43D}\u{438}\u{439}", "\u{41E}\u{43F}\u{440}\u{435}\u{434}\u{435}\u{43B}\u{451}\u{43D}\u{43D}\u{43E} \u{434}\u{430}", "\u{41C}\u{43E}\u{436}\u{435}\u{448}\u{44C} \u{43F}\u{43E}\u{43B}\u{43E}\u{436}\u{438}\u{442}\u{44C}\u{441}\u{44F} \u{43D}\u{430} \u{44D}\u{442}\u{43E}",
+        "\u{421}\u{43A}\u{43E}\u{440}\u{435}\u{435} \u{432}\u{441}\u{435}\u{433}\u{43E}", "\u{425}\u{43E}\u{440}\u{43E}\u{448}\u{438}\u{435} \u{43F}\u{435}\u{440}\u{441}\u{43F}\u{435}\u{43A}\u{442}\u{438}\u{432}\u{44B}", "\u{414}\u{430}", "\u{417}\u{43D}\u{430}\u{43A}\u{438} \u{443}\u{43A}\u{430}\u{437}\u{44B}\u{432}\u{430}\u{44E}\u{442} \u{2014} \u{434}\u{430}",
+        "\u{41F}\u{43E}\u{43A}\u{430} \u{43D}\u{435}\u{44F}\u{441}\u{43D}\u{43E}, \u{43F}\u{43E}\u{43F}\u{440}\u{43E}\u{431}\u{443}\u{439} \u{441}\u{43D}\u{43E}\u{432}\u{430}", "\u{421}\u{43F}\u{440}\u{43E}\u{441}\u{438} \u{43F}\u{43E}\u{437}\u{436}\u{435}", "\u{41B}\u{443}\u{447}\u{448}\u{435} \u{43D}\u{435} \u{433}\u{43E}\u{432}\u{43E}\u{440}\u{438}\u{442}\u{44C} \u{441}\u{435}\u{439}\u{447}\u{430}\u{441}",
+        "\u{41D}\u{435}\u{432}\u{43E}\u{437}\u{43C}\u{43E}\u{436}\u{43D}\u{43E} \u{43F}\u{440}\u{435}\u{434}\u{441}\u{43A}\u{430}\u{437}\u{430}\u{442}\u{44C}", "\u{421}\u{43A}\u{43E}\u{43D}\u{446}\u{435}\u{43D}\u{442}\u{440}\u{438}\u{440}\u{443}\u{439}\u{441}\u{44F} \u{438} \u{441}\u{43F}\u{440}\u{43E}\u{441}\u{438} \u{441}\u{43D}\u{43E}\u{432}\u{430}",
+        "\u{41D}\u{435} \u{440}\u{430}\u{441}\u{441}\u{447}\u{438}\u{442}\u{44B}\u{432}\u{430}\u{439} \u{43D}\u{430} \u{44D}\u{442}\u{43E}", "\u{41C}\u{43E}\u{439} \u{43E}\u{442}\u{432}\u{435}\u{442} \u{2014} \u{43D}\u{435}\u{442}", "\u{41C}\u{43E}\u{438} \u{438}\u{441}\u{442}\u{43E}\u{447}\u{43D}\u{438}\u{43A}\u{438} \u{433}\u{43E}\u{432}\u{43E}\u{440}\u{44F}\u{442} \u{2014} \u{43D}\u{435}\u{442}",
+        "\u{41F}\u{435}\u{440}\u{441}\u{43F}\u{435}\u{43A}\u{442}\u{438}\u{432}\u{44B} \u{43D}\u{435} \u{43E}\u{447}\u{435}\u{43D}\u{44C}", "\u{412}\u{435}\u{441}\u{44C}\u{43C}\u{430} \u{441}\u{43E}\u{43C}\u{43D}\u{438}\u{442}\u{435}\u{43B}\u{44C}\u{43D}\u{43E}",
     ];
     if lower.contains("!8ball") {
         let pool = if russian { &eight_ball_ru[..] } else { &eight_ball_en[..] };
@@ -370,8 +370,8 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
     if lower.contains("!coin") || lower.contains("!flip") {
         let heads = (pseudo_random_seed() & 1) == 0;
         let answer = match (russian, heads) {
-            (true, true) => "Орёл Heads",
-            (true, false) => "Решка Tails",
+            (true, true) => "\u{41E}\u{440}\u{451}\u{43B} Heads",
+            (true, false) => "\u{420}\u{435}\u{448}\u{43A}\u{430} Tails",
             (false, true) => "Heads Heads",
             (false, false) => "Tails Tails",
         };
@@ -383,7 +383,7 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
             match prefix {
                 "!choose " => {
                     let options: Vec<&str> = if tail.to_ascii_lowercase().contains(" or ") {
-                        regex_split(tail, r"\s+(=:or|или)\s+")
+                        regex_split(tail, r"\s+(=:or|\u{438}\u{43B}\u{438})\s+")
                     } else if tail.contains(',') {
                         tail.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
                     } else {
@@ -397,13 +397,13 @@ pub fn process_chat_commands(message: &str, russian: bool) -> (String, Option<St
                 "!rate " => {
                     let score = stable_hash(tail) % 101;
                     let filled = (score / 10) as usize;
-                    let bar = "█".repeat(filled) + &"░".repeat(10 - filled);
+                    let bar = "\u{2588}".repeat(filled) + &"\u{2591}".repeat(10 - filled);
                     return (message.to_owned(), Some(format!("{}: {}/100 [{}]", tail, score, bar)));
                 }
                 "!hug " => {
                     let target = tail.trim_start_matches('@').split_whitespace().next().unwrap_or("");
                     let text = if russian {
-                        format!("[HUG] обнимает {}!", target)
+                        format!("[HUG] \u{43E}\u{431}\u{43D}\u{438}\u{43C}\u{430}\u{435}\u{442} {}!", target)
                     } else {
                         format!("hugs {}!", target)
                     };
@@ -459,14 +459,14 @@ pub fn format_duration(seconds: &str) -> String {
         Err(_) => return seconds.to_owned(),
     };
     if value < 60 {
-        format!("{} сек", value)
+        format!("{} \u{441}\u{435}\u{43A}", value)
     } else if value < 3600 {
         let m = value / 60;
         let s = value % 60;
-        if s == 0 { format!("{} мин", m) } else { format!("{} мин {} сек", m, s) }
+        if s == 0 { format!("{} \u{43C}\u{438}\u{43D}", m) } else { format!("{} \u{43C}\u{438}\u{43D} {} \u{441}\u{435}\u{43A}", m, s) }
     } else {
         let h = value / 3600;
         let m = (value % 3600) / 60;
-        if m == 0 { format!("{} ч", h) } else { format!("{} ч {} мин", h, m) }
+        if m == 0 { format!("{} \u{447}", h) } else { format!("{} \u{447} {} \u{43C}\u{438}\u{43D}", h, m) }
     }
 }

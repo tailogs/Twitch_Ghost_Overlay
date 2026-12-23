@@ -42,6 +42,12 @@ fn run(handle: AppHandle) {
         None,
     );
     let clear = MenuItem::with_id("clear", tr(language, "tray_clear"), true, None);
+    let check_updates = MenuItem::with_id(
+        "check_updates",
+        tr(language, "tray_check_updates"),
+        true,
+        None,
+    );
     let about = MenuItem::with_id("about", tr(language, "tray_about"), true, None);
     let separator = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id("quit", tr(language, "tray_quit"), true, None);
@@ -50,6 +56,7 @@ fn run(handle: AppHandle) {
         &toggle_overlay,
         &toggle_click,
         &clear,
+        &check_updates,
         &about,
         &separator,
         &quit,
@@ -89,6 +96,7 @@ fn run(handle: AppHandle) {
                 "toggle_overlay" => Some(TrayAction::ToggleOverlay),
                 "toggle_click" => Some(TrayAction::ToggleClickThrough),
                 "clear" => Some(TrayAction::ClearChat),
+                "check_updates" => Some(TrayAction::CheckUpdates),
                 "about" => Some(TrayAction::About),
                 "quit" => Some(TrayAction::Quit),
                 _ => None,

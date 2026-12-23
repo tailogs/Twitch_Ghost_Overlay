@@ -232,7 +232,7 @@ impl AlertsConfig {
             alert.image_url.truncate(4096);
             alert.label.truncate(64);
             if alert.label.is_empty() {
-                alert.label = "Алерт".to_owned();
+                alert.label = "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned();
             }
             alert.duration = alert.duration.clamp(500, 60_000);
         }

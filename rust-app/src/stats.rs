@@ -165,10 +165,10 @@ fn external_date_stamp() -> String {
 
 pub fn format_duration(seconds: u64) -> String {
     if seconds < 60 {
-        format!("{} сек", seconds)
+        format!("{} \u{441}\u{435}\u{43A}", seconds)
     } else if seconds < 3600 {
-        format!("{} мин {} сек", seconds / 60, seconds % 60)
+        format!("{} \u{43C}\u{438}\u{43D} {} \u{441}\u{435}\u{43A}", seconds / 60, seconds % 60)
     } else {
-        format!("{} ч {} мин", seconds / 3600, (seconds % 3600) / 60)
+        format!("{} \u{447} {} \u{43C}\u{438}\u{43D}", seconds / 3600, (seconds % 3600) / 60)
     }
 }

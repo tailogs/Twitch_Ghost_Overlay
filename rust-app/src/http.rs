@@ -13,6 +13,10 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const USER_AGENT: &str = "TwitchGhostOverlay/2.1.3";
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
+const GITHUB_RELEASES_PAGE: &str =
+    "https://github.com/tailogs/Twitch_Ghost_Overlay/releases/latest";
 
 pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>) {
     let client = match reqwest::Client::builder()
@@ -90,6 +94,10 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     });
                 }
             }
+            ControlCommand::CheckUpdates => {
+                let status = check_updates(&client).await;
+                handle.send_event(status);
+            }
             ControlCommand::Connect(_) | ControlCommand::Disconnect => {}
         }
     }
@@ -142,14 +150,14 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Small offline EN↔RU dictionary for typical chat phrases. It is
+/// Small offline EN\u{2194}RU dictionary for typical chat phrases. It is
 /// deliberately dependency-free and never sends chat text to a third party.
 pub fn translate(text: &str) -> String {
-    let cyrillic = text.chars().any(|c| matches!(c, 'А'..='я' | 'Ё' | 'ё'));
+    let cyrillic = text.chars().any(|c| matches!(c, '\u{410}'..='\u{44F}' | '\u{401}' | '\u{451}'));
     let (prefix, table): (&str, &[(&str, &str)]) = if cyrillic {
-        ("[RU→EN] ", RU_EN)
+        ("[RU\u{2192}EN] ", RU_EN)
     } else {
-        ("[EN→RU] ", EN_RU)
+        ("[EN\u{2192}RU] ", EN_RU)
     };
 
     let lower = text.to_lowercase();
@@ -196,85 +204,156 @@ pub fn translate(text: &str) -> String {
 }
 
 const PHRASES: &[(&str, &str)] = &[
-    ("hello", "Привет!"),
-    ("hi chat", "Привет, чат!"),
-    ("good morning", "Доброе утро!"),
-    ("good night", "Спокойной ночи!"),
-    ("thank you", "Спасибо!"),
-    ("thanks", "Спасибо!"),
-    ("how are you", "Как дела="),
-    ("what a", "Какой же"),
-    ("let's go", "Погнали!"),
-    ("nice stream", "Классный стрим!"),
-    ("first time here", "Впервые здесь!"),
-    ("just came", "Только зашёл!"),
-    ("привет", "Hello!"),
-    ("спасибо", "Thank you!"),
-    ("как дела", "How are you="),
-    ("добрый вечер", "Good evening!"),
-    ("доброе утро", "Good morning!"),
-    ("отличный стрим", "Great stream!"),
-    ("впервые здесь", "First time here!"),
-    ("погнали", "Let's go!"),
+    ("hello", "\u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}!"),
+    ("hi chat", "\u{41F}\u{440}\u{438}\u{432}\u{435}\u{442}, \u{447}\u{430}\u{442}!"),
+    ("good morning", "\u{414}\u{43E}\u{431}\u{440}\u{43E}\u{435} \u{443}\u{442}\u{440}\u{43E}!"),
+    ("good night", "\u{421}\u{43F}\u{43E}\u{43A}\u{43E}\u{439}\u{43D}\u{43E}\u{439} \u{43D}\u{43E}\u{447}\u{438}!"),
+    ("thank you", "\u{421}\u{43F}\u{430}\u{441}\u{438}\u{431}\u{43E}!"),
+    ("thanks", "\u{421}\u{43F}\u{430}\u{441}\u{438}\u{431}\u{43E}!"),
+    ("how are you", "\u{41A}\u{430}\u{43A} \u{434}\u{435}\u{43B}\u{430}="),
+    ("what a", "\u{41A}\u{430}\u{43A}\u{43E}\u{439} \u{436}\u{435}"),
+    ("let's go", "\u{41F}\u{43E}\u{433}\u{43D}\u{430}\u{43B}\u{438}!"),
+    ("nice stream", "\u{41A}\u{43B}\u{430}\u{441}\u{441}\u{43D}\u{44B}\u{439} \u{441}\u{442}\u{440}\u{438}\u{43C}!"),
+    ("first time here", "\u{412}\u{43F}\u{435}\u{440}\u{432}\u{44B}\u{435} \u{437}\u{434}\u{435}\u{441}\u{44C}!"),
+    ("just came", "\u{422}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E} \u{437}\u{430}\u{448}\u{451}\u{43B}!"),
+    ("\u{43F}\u{440}\u{438}\u{432}\u{435}\u{442}", "Hello!"),
+    ("\u{441}\u{43F}\u{430}\u{441}\u{438}\u{431}\u{43E}", "Thank you!"),
+    ("\u{43A}\u{430}\u{43A} \u{434}\u{435}\u{43B}\u{430}", "How are you="),
+    ("\u{434}\u{43E}\u{431}\u{440}\u{44B}\u{439} \u{432}\u{435}\u{447}\u{435}\u{440}", "Good evening!"),
+    ("\u{434}\u{43E}\u{431}\u{440}\u{43E}\u{435} \u{443}\u{442}\u{440}\u{43E}", "Good morning!"),
+    ("\u{43E}\u{442}\u{43B}\u{438}\u{447}\u{43D}\u{44B}\u{439} \u{441}\u{442}\u{440}\u{438}\u{43C}", "Great stream!"),
+    ("\u{432}\u{43F}\u{435}\u{440}\u{432}\u{44B}\u{435} \u{437}\u{434}\u{435}\u{441}\u{44C}", "First time here!"),
+    ("\u{43F}\u{43E}\u{433}\u{43D}\u{430}\u{43B}\u{438}", "Let's go!"),
 ];
 
 const EN_RU: &[(&str, &str)] = &[
-    ("a", "а"), ("about", "о"), ("all", "все"), ("am", "я"), ("and", "и"),
-    ("any", "любой"), ("are", "есть"), ("back", "назад"), ("bad", "плохо"),
-    ("be", "быть"), ("because", "потому что"), ("best", "лучший"), ("better", "лучше"),
-    ("big", "большой"), ("but", "но"), ("bye", "пока"), ("can", "может"),
-    ("chat", "чат"), ("come", "приходи"), ("cool", "круто"), ("could", "мог"),
-    ("day", "день"), ("do", "делать"), ("does", "делает"), ("don't", "не"),
-    ("down", "вниз"), ("dream", "мечта"), ("each", "каждый"), ("eat", "есть"),
-    ("every", "каждый"), ("even", "даже"), ("ever", "когда-либо"), ("face", "лицо"),
-    ("family", "семья"), ("fan", "фан"), ("far", "далеко"), ("fast", "быстро"),
-    ("feel", "чувствовать"), ("few", "немного"), ("find", "найти"), ("fine", "норма"),
-    ("fire", "огонь"), ("first", "первый"), ("for", "для"), ("friend", "друг"),
-    ("from", "от"), ("fun", "весело"), ("game", "игра"), ("get", "получить"),
-    ("give", "дать"), ("go", "идти"), ("good", "хорошо"), ("great", "отлично"),
-    ("happy", "счастлив"), ("has", "имеет"), ("have", "имею"), ("he", "он"),
-    ("hello", "привет"), ("help", "помощь"), ("here", "здесь"), ("hey", "эй"),
-    ("hi", "привет"), ("high", "высоко"), ("how", "как"), ("huge", "огромный"),
-    ("i", "я"), ("if", "если"), ("in", "в"), ("is", "есть"), ("it", "это"),
-    ("just", "просто"), ("keep", "держать"), ("kind", "добрый"), ("know", "знаю"),
-    ("last", "последний"), ("late", "поздно"), ("like", "нравится"), ("little", "немного"),
-    ("lol", "лол"), ("look", "смотри"), ("love", "любовь"), ("lucky", "повезло"),
-    ("made", "сделал"), ("make", "делать"), ("many", "много"), ("maybe", "может быть"),
-    ("me", "меня"), ("more", "больше"), ("most", "большинство"), ("much", "много"),
-    ("my", "мой"), ("name", "имя"), ("never", "никогда"), ("new", "новый"),
-    ("next", "следующий"), ("nice", "классно"), ("no", "нет"), ("not", "не"),
-    ("now", "сейчас"), ("of", "из"), ("off", "выкл"), ("oh", "ох"), ("ok", "ок"),
-    ("old", "старый"), ("on", "на"), ("one", "один"), ("only", "только"),
-    ("or", "или"), ("other", "другой"), ("our", "наш"), ("out", "вне"),
-    ("over", " над"), ("own", "свой"), ("people", "люди"), ("please", "пожалуйста"),
-    ("pretty", "довольно"), ("really", "правда"), ("right", "право"), ("said", "сказал"),
-    ("same", "то же"), ("say", "сказать"), ("see", "вижу"), ("she", "она"),
-    ("should", "должен"), ("so", "так"), ("some", "некоторые"), ("sorry", "извини"),
-    ("stream", "стрим"), ("such", "такой"), ("sure", "конечно"), ("take", "взять"),
-    ("tell", "скажи"), ("than", "чем"), ("that", "тот"), ("the", ""), ("their", "их"),
-    ("them", "им"), ("then", "тогда"), ("there", "там"), ("they", "они"),
-    ("thing", "вещь"), ("think", "думаю"), ("this", "этот"), ("time", "время"),
-    ("to", "к"), ("too", "слишком"), ("up", "вверх"), ("us", "нас"), ("very", "очень"),
-    ("want", "хочу"), ("was", "был"), ("watch", "смотри"), ("we", "мы"), ("well", "ну"),
-    ("were", "были"), ("what", "что"), ("when", "когда"), ("where", "где"),
-    ("which", "какой"), ("who", "кто"), ("why", "почему"), ("will", "будет"),
-    ("with", "с"), ("wow", "вау"), ("yes", "да"), ("you", "ты"), ("your", "твой"),
+    ("a", "\u{430}"), ("about", "\u{43E}"), ("all", "\u{432}\u{441}\u{435}"), ("am", "\u{44F}"), ("and", "\u{438}"),
+    ("any", "\u{43B}\u{44E}\u{431}\u{43E}\u{439}"), ("are", "\u{435}\u{441}\u{442}\u{44C}"), ("back", "\u{43D}\u{430}\u{437}\u{430}\u{434}"), ("bad", "\u{43F}\u{43B}\u{43E}\u{445}\u{43E}"),
+    ("be", "\u{431}\u{44B}\u{442}\u{44C}"), ("because", "\u{43F}\u{43E}\u{442}\u{43E}\u{43C}\u{443} \u{447}\u{442}\u{43E}"), ("best", "\u{43B}\u{443}\u{447}\u{448}\u{438}\u{439}"), ("better", "\u{43B}\u{443}\u{447}\u{448}\u{435}"),
+    ("big", "\u{431}\u{43E}\u{43B}\u{44C}\u{448}\u{43E}\u{439}"), ("but", "\u{43D}\u{43E}"), ("bye", "\u{43F}\u{43E}\u{43A}\u{430}"), ("can", "\u{43C}\u{43E}\u{436}\u{435}\u{442}"),
+    ("chat", "\u{447}\u{430}\u{442}"), ("come", "\u{43F}\u{440}\u{438}\u{445}\u{43E}\u{434}\u{438}"), ("cool", "\u{43A}\u{440}\u{443}\u{442}\u{43E}"), ("could", "\u{43C}\u{43E}\u{433}"),
+    ("day", "\u{434}\u{435}\u{43D}\u{44C}"), ("do", "\u{434}\u{435}\u{43B}\u{430}\u{442}\u{44C}"), ("does", "\u{434}\u{435}\u{43B}\u{430}\u{435}\u{442}"), ("don't", "\u{43D}\u{435}"),
+    ("down", "\u{432}\u{43D}\u{438}\u{437}"), ("dream", "\u{43C}\u{435}\u{447}\u{442}\u{430}"), ("each", "\u{43A}\u{430}\u{436}\u{434}\u{44B}\u{439}"), ("eat", "\u{435}\u{441}\u{442}\u{44C}"),
+    ("every", "\u{43A}\u{430}\u{436}\u{434}\u{44B}\u{439}"), ("even", "\u{434}\u{430}\u{436}\u{435}"), ("ever", "\u{43A}\u{43E}\u{433}\u{434}\u{430}-\u{43B}\u{438}\u{431}\u{43E}"), ("face", "\u{43B}\u{438}\u{446}\u{43E}"),
+    ("family", "\u{441}\u{435}\u{43C}\u{44C}\u{44F}"), ("fan", "\u{444}\u{430}\u{43D}"), ("far", "\u{434}\u{430}\u{43B}\u{435}\u{43A}\u{43E}"), ("fast", "\u{431}\u{44B}\u{441}\u{442}\u{440}\u{43E}"),
+    ("feel", "\u{447}\u{443}\u{432}\u{441}\u{442}\u{432}\u{43E}\u{432}\u{430}\u{442}\u{44C}"), ("few", "\u{43D}\u{435}\u{43C}\u{43D}\u{43E}\u{433}\u{43E}"), ("find", "\u{43D}\u{430}\u{439}\u{442}\u{438}"), ("fine", "\u{43D}\u{43E}\u{440}\u{43C}\u{430}"),
+    ("fire", "\u{43E}\u{433}\u{43E}\u{43D}\u{44C}"), ("first", "\u{43F}\u{435}\u{440}\u{432}\u{44B}\u{439}"), ("for", "\u{434}\u{43B}\u{44F}"), ("friend", "\u{434}\u{440}\u{443}\u{433}"),
+    ("from", "\u{43E}\u{442}"), ("fun", "\u{432}\u{435}\u{441}\u{435}\u{43B}\u{43E}"), ("game", "\u{438}\u{433}\u{440}\u{430}"), ("get", "\u{43F}\u{43E}\u{43B}\u{443}\u{447}\u{438}\u{442}\u{44C}"),
+    ("give", "\u{434}\u{430}\u{442}\u{44C}"), ("go", "\u{438}\u{434}\u{442}\u{438}"), ("good", "\u{445}\u{43E}\u{440}\u{43E}\u{448}\u{43E}"), ("great", "\u{43E}\u{442}\u{43B}\u{438}\u{447}\u{43D}\u{43E}"),
+    ("happy", "\u{441}\u{447}\u{430}\u{441}\u{442}\u{43B}\u{438}\u{432}"), ("has", "\u{438}\u{43C}\u{435}\u{435}\u{442}"), ("have", "\u{438}\u{43C}\u{435}\u{44E}"), ("he", "\u{43E}\u{43D}"),
+    ("hello", "\u{43F}\u{440}\u{438}\u{432}\u{435}\u{442}"), ("help", "\u{43F}\u{43E}\u{43C}\u{43E}\u{449}\u{44C}"), ("here", "\u{437}\u{434}\u{435}\u{441}\u{44C}"), ("hey", "\u{44D}\u{439}"),
+    ("hi", "\u{43F}\u{440}\u{438}\u{432}\u{435}\u{442}"), ("high", "\u{432}\u{44B}\u{441}\u{43E}\u{43A}\u{43E}"), ("how", "\u{43A}\u{430}\u{43A}"), ("huge", "\u{43E}\u{433}\u{440}\u{43E}\u{43C}\u{43D}\u{44B}\u{439}"),
+    ("i", "\u{44F}"), ("if", "\u{435}\u{441}\u{43B}\u{438}"), ("in", "\u{432}"), ("is", "\u{435}\u{441}\u{442}\u{44C}"), ("it", "\u{44D}\u{442}\u{43E}"),
+    ("just", "\u{43F}\u{440}\u{43E}\u{441}\u{442}\u{43E}"), ("keep", "\u{434}\u{435}\u{440}\u{436}\u{430}\u{442}\u{44C}"), ("kind", "\u{434}\u{43E}\u{431}\u{440}\u{44B}\u{439}"), ("know", "\u{437}\u{43D}\u{430}\u{44E}"),
+    ("last", "\u{43F}\u{43E}\u{441}\u{43B}\u{435}\u{434}\u{43D}\u{438}\u{439}"), ("late", "\u{43F}\u{43E}\u{437}\u{434}\u{43D}\u{43E}"), ("like", "\u{43D}\u{440}\u{430}\u{432}\u{438}\u{442}\u{441}\u{44F}"), ("little", "\u{43D}\u{435}\u{43C}\u{43D}\u{43E}\u{433}\u{43E}"),
+    ("lol", "\u{43B}\u{43E}\u{43B}"), ("look", "\u{441}\u{43C}\u{43E}\u{442}\u{440}\u{438}"), ("love", "\u{43B}\u{44E}\u{431}\u{43E}\u{432}\u{44C}"), ("lucky", "\u{43F}\u{43E}\u{432}\u{435}\u{437}\u{43B}\u{43E}"),
+    ("made", "\u{441}\u{434}\u{435}\u{43B}\u{430}\u{43B}"), ("make", "\u{434}\u{435}\u{43B}\u{430}\u{442}\u{44C}"), ("many", "\u{43C}\u{43D}\u{43E}\u{433}\u{43E}"), ("maybe", "\u{43C}\u{43E}\u{436}\u{435}\u{442} \u{431}\u{44B}\u{442}\u{44C}"),
+    ("me", "\u{43C}\u{435}\u{43D}\u{44F}"), ("more", "\u{431}\u{43E}\u{43B}\u{44C}\u{448}\u{435}"), ("most", "\u{431}\u{43E}\u{43B}\u{44C}\u{448}\u{438}\u{43D}\u{441}\u{442}\u{432}\u{43E}"), ("much", "\u{43C}\u{43D}\u{43E}\u{433}\u{43E}"),
+    ("my", "\u{43C}\u{43E}\u{439}"), ("name", "\u{438}\u{43C}\u{44F}"), ("never", "\u{43D}\u{438}\u{43A}\u{43E}\u{433}\u{434}\u{430}"), ("new", "\u{43D}\u{43E}\u{432}\u{44B}\u{439}"),
+    ("next", "\u{441}\u{43B}\u{435}\u{434}\u{443}\u{44E}\u{449}\u{438}\u{439}"), ("nice", "\u{43A}\u{43B}\u{430}\u{441}\u{441}\u{43D}\u{43E}"), ("no", "\u{43D}\u{435}\u{442}"), ("not", "\u{43D}\u{435}"),
+    ("now", "\u{441}\u{435}\u{439}\u{447}\u{430}\u{441}"), ("of", "\u{438}\u{437}"), ("off", "\u{432}\u{44B}\u{43A}\u{43B}"), ("oh", "\u{43E}\u{445}"), ("ok", "\u{43E}\u{43A}"),
+    ("old", "\u{441}\u{442}\u{430}\u{440}\u{44B}\u{439}"), ("on", "\u{43D}\u{430}"), ("one", "\u{43E}\u{434}\u{438}\u{43D}"), ("only", "\u{442}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E}"),
+    ("or", "\u{438}\u{43B}\u{438}"), ("other", "\u{434}\u{440}\u{443}\u{433}\u{43E}\u{439}"), ("our", "\u{43D}\u{430}\u{448}"), ("out", "\u{432}\u{43D}\u{435}"),
+    ("over", " \u{43D}\u{430}\u{434}"), ("own", "\u{441}\u{432}\u{43E}\u{439}"), ("people", "\u{43B}\u{44E}\u{434}\u{438}"), ("please", "\u{43F}\u{43E}\u{436}\u{430}\u{43B}\u{443}\u{439}\u{441}\u{442}\u{430}"),
+    ("pretty", "\u{434}\u{43E}\u{432}\u{43E}\u{43B}\u{44C}\u{43D}\u{43E}"), ("really", "\u{43F}\u{440}\u{430}\u{432}\u{434}\u{430}"), ("right", "\u{43F}\u{440}\u{430}\u{432}\u{43E}"), ("said", "\u{441}\u{43A}\u{430}\u{437}\u{430}\u{43B}"),
+    ("same", "\u{442}\u{43E} \u{436}\u{435}"), ("say", "\u{441}\u{43A}\u{430}\u{437}\u{430}\u{442}\u{44C}"), ("see", "\u{432}\u{438}\u{436}\u{443}"), ("she", "\u{43E}\u{43D}\u{430}"),
+    ("should", "\u{434}\u{43E}\u{43B}\u{436}\u{435}\u{43D}"), ("so", "\u{442}\u{430}\u{43A}"), ("some", "\u{43D}\u{435}\u{43A}\u{43E}\u{442}\u{43E}\u{440}\u{44B}\u{435}"), ("sorry", "\u{438}\u{437}\u{432}\u{438}\u{43D}\u{438}"),
+    ("stream", "\u{441}\u{442}\u{440}\u{438}\u{43C}"), ("such", "\u{442}\u{430}\u{43A}\u{43E}\u{439}"), ("sure", "\u{43A}\u{43E}\u{43D}\u{435}\u{447}\u{43D}\u{43E}"), ("take", "\u{432}\u{437}\u{44F}\u{442}\u{44C}"),
+    ("tell", "\u{441}\u{43A}\u{430}\u{436}\u{438}"), ("than", "\u{447}\u{435}\u{43C}"), ("that", "\u{442}\u{43E}\u{442}"), ("the", ""), ("their", "\u{438}\u{445}"),
+    ("them", "\u{438}\u{43C}"), ("then", "\u{442}\u{43E}\u{433}\u{434}\u{430}"), ("there", "\u{442}\u{430}\u{43C}"), ("they", "\u{43E}\u{43D}\u{438}"),
+    ("thing", "\u{432}\u{435}\u{449}\u{44C}"), ("think", "\u{434}\u{443}\u{43C}\u{430}\u{44E}"), ("this", "\u{44D}\u{442}\u{43E}\u{442}"), ("time", "\u{432}\u{440}\u{435}\u{43C}\u{44F}"),
+    ("to", "\u{43A}"), ("too", "\u{441}\u{43B}\u{438}\u{448}\u{43A}\u{43E}\u{43C}"), ("up", "\u{432}\u{432}\u{435}\u{440}\u{445}"), ("us", "\u{43D}\u{430}\u{441}"), ("very", "\u{43E}\u{447}\u{435}\u{43D}\u{44C}"),
+    ("want", "\u{445}\u{43E}\u{447}\u{443}"), ("was", "\u{431}\u{44B}\u{43B}"), ("watch", "\u{441}\u{43C}\u{43E}\u{442}\u{440}\u{438}"), ("we", "\u{43C}\u{44B}"), ("well", "\u{43D}\u{443}"),
+    ("were", "\u{431}\u{44B}\u{43B}\u{438}"), ("what", "\u{447}\u{442}\u{43E}"), ("when", "\u{43A}\u{43E}\u{433}\u{434}\u{430}"), ("where", "\u{433}\u{434}\u{435}"),
+    ("which", "\u{43A}\u{430}\u{43A}\u{43E}\u{439}"), ("who", "\u{43A}\u{442}\u{43E}"), ("why", "\u{43F}\u{43E}\u{447}\u{435}\u{43C}\u{443}"), ("will", "\u{431}\u{443}\u{434}\u{435}\u{442}"),
+    ("with", "\u{441}"), ("wow", "\u{432}\u{430}\u{443}"), ("yes", "\u{434}\u{430}"), ("you", "\u{442}\u{44B}"), ("your", "\u{442}\u{432}\u{43E}\u{439}"),
 ];
 
 const RU_EN: &[(&str, &str)] = &[
-    ("а", "a"), ("и", "and"), ("но", "but"), ("да", "yes"), ("нет", "no"),
-    ("я", "I"), ("ты", "you"), ("он", "he"), ("она", "she"), ("мы", "we"),
-    ("они", "they"), ("это", "this"), ("тот", "that"), ("здесь", "here"),
-    ("там", "there"), ("сейчас", "now"), ("очень", "very"), ("хорошо", "good"),
-    ("плохо", "bad"), ("классно", "cool"), ("круто", "cool"), ("отлично", "great"),
-    ("спасибо", "thanks"), ("пожалуйста", "please"), ("привет", "hello"),
-    ("пока", "bye"), ("как", "how"), ("что", "what"), ("где", "where"),
-    ("когда", "when"), ("почему", "why"), ("кто", "who"), ("если", "if"),
-    ("только", "only"), ("ещё", "still"), ("уже", "already"), ("все", "all"),
-    ("всё", "everything"), ("друг", "friend"), ("семья", "family"), ("имя", "name"),
-    ("время", "time"), ("день", "day"), ("утро", "morning"), ("вечер", "evening"),
-    ("ночь", "night"), ("стрим", "stream"), ("игра", "game"), ("чат", "chat"),
-    ("смотри", "watch"), ("люблю", "love"), ("любовь", "love"), ("счастлив", "happy"),
-    ("думаю", "think"), ("знаю", "know"), ("хочу", "want"), ("могу", "can"),
-    ("давай", "let's"), ("погнали", "let's go"), ("вау", "wow"), ("лол", "lol"),
+    ("\u{430}", "a"), ("\u{438}", "and"), ("\u{43D}\u{43E}", "but"), ("\u{434}\u{430}", "yes"), ("\u{43D}\u{435}\u{442}", "no"),
+    ("\u{44F}", "I"), ("\u{442}\u{44B}", "you"), ("\u{43E}\u{43D}", "he"), ("\u{43E}\u{43D}\u{430}", "she"), ("\u{43C}\u{44B}", "we"),
+    ("\u{43E}\u{43D}\u{438}", "they"), ("\u{44D}\u{442}\u{43E}", "this"), ("\u{442}\u{43E}\u{442}", "that"), ("\u{437}\u{434}\u{435}\u{441}\u{44C}", "here"),
+    ("\u{442}\u{430}\u{43C}", "there"), ("\u{441}\u{435}\u{439}\u{447}\u{430}\u{441}", "now"), ("\u{43E}\u{447}\u{435}\u{43D}\u{44C}", "very"), ("\u{445}\u{43E}\u{440}\u{43E}\u{448}\u{43E}", "good"),
+    ("\u{43F}\u{43B}\u{43E}\u{445}\u{43E}", "bad"), ("\u{43A}\u{43B}\u{430}\u{441}\u{441}\u{43D}\u{43E}", "cool"), ("\u{43A}\u{440}\u{443}\u{442}\u{43E}", "cool"), ("\u{43E}\u{442}\u{43B}\u{438}\u{447}\u{43D}\u{43E}", "great"),
+    ("\u{441}\u{43F}\u{430}\u{441}\u{438}\u{431}\u{43E}", "thanks"), ("\u{43F}\u{43E}\u{436}\u{430}\u{43B}\u{443}\u{439}\u{441}\u{442}\u{430}", "please"), ("\u{43F}\u{440}\u{438}\u{432}\u{435}\u{442}", "hello"),
+    ("\u{43F}\u{43E}\u{43A}\u{430}", "bye"), ("\u{43A}\u{430}\u{43A}", "how"), ("\u{447}\u{442}\u{43E}", "what"), ("\u{433}\u{434}\u{435}", "where"),
+    ("\u{43A}\u{43E}\u{433}\u{434}\u{430}", "when"), ("\u{43F}\u{43E}\u{447}\u{435}\u{43C}\u{443}", "why"), ("\u{43A}\u{442}\u{43E}", "who"), ("\u{435}\u{441}\u{43B}\u{438}", "if"),
+    ("\u{442}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E}", "only"), ("\u{435}\u{449}\u{451}", "still"), ("\u{443}\u{436}\u{435}", "already"), ("\u{432}\u{441}\u{435}", "all"),
+    ("\u{432}\u{441}\u{451}", "everything"), ("\u{434}\u{440}\u{443}\u{433}", "friend"), ("\u{441}\u{435}\u{43C}\u{44C}\u{44F}", "family"), ("\u{438}\u{43C}\u{44F}", "name"),
+    ("\u{432}\u{440}\u{435}\u{43C}\u{44F}", "time"), ("\u{434}\u{435}\u{43D}\u{44C}", "day"), ("\u{443}\u{442}\u{440}\u{43E}", "morning"), ("\u{432}\u{435}\u{447}\u{435}\u{440}", "evening"),
+    ("\u{43D}\u{43E}\u{447}\u{44C}", "night"), ("\u{441}\u{442}\u{440}\u{438}\u{43C}", "stream"), ("\u{438}\u{433}\u{440}\u{430}", "game"), ("\u{447}\u{430}\u{442}", "chat"),
+    ("\u{441}\u{43C}\u{43E}\u{442}\u{440}\u{438}", "watch"), ("\u{43B}\u{44E}\u{431}\u{43B}\u{44E}", "love"), ("\u{43B}\u{44E}\u{431}\u{43E}\u{432}\u{44C}", "love"), ("\u{441}\u{447}\u{430}\u{441}\u{442}\u{43B}\u{438}\u{432}", "happy"),
+    ("\u{434}\u{443}\u{43C}\u{430}\u{44E}", "think"), ("\u{437}\u{43D}\u{430}\u{44E}", "know"), ("\u{445}\u{43E}\u{447}\u{443}", "want"), ("\u{43C}\u{43E}\u{433}\u{443}", "can"),
+    ("\u{434}\u{430}\u{432}\u{430}\u{439}", "let's"), ("\u{43F}\u{43E}\u{433}\u{43D}\u{430}\u{43B}\u{438}", "let's go"), ("\u{432}\u{430}\u{443}", "wow"), ("\u{43B}\u{43E}\u{43B}", "lol"),
 ];
+
+
+async fn check_updates(client: &reqwest::Client) -> UiEvent {
+    #[derive(serde::Deserialize)]
+    struct Release {
+        tag_name: String,
+        html_url: Option<String>,
+    }
+
+    let response = match client
+        .get(GITHUB_LATEST_RELEASE_URL)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return UiEvent::UpdateStatus {
+                latest: String::new(),
+                url: GITHUB_RELEASES_PAGE.to_owned(),
+                newer: false,
+                error: Some(err.to_string()),
+            }
+        }
+    };
+
+    if !response.status().is_success() {
+        return UiEvent::UpdateStatus {
+            latest: String::new(),
+            url: GITHUB_RELEASES_PAGE.to_owned(),
+            newer: false,
+            error: Some(format!("HTTP {}", response.status())),
+        };
+    }
+
+    let release: Release = match response.json().await {
+        Ok(v) => v,
+        Err(err) => {
+            return UiEvent::UpdateStatus {
+                latest: String::new(),
+                url: GITHUB_RELEASES_PAGE.to_owned(),
+                newer: false,
+                error: Some(err.to_string()),
+            }
+        }
+    };
+
+    let latest = release.tag_name.trim().trim_start_matches('v').to_owned();
+    let current = env!("CARGO_PKG_VERSION");
+    let newer = is_newer_version(&latest, current);
+    UiEvent::UpdateStatus {
+        latest,
+        url: release.html_url.unwrap_or_else(|| GITHUB_RELEASES_PAGE.to_owned()),
+        newer,
+        error: None,
+    }
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    fn parse(v: &str) -> Option<(u64, u64, u64)> {
+        let mut parts = v.trim().trim_start_matches('v').split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next().unwrap_or("0").parse().ok()?;
+        let patch = parts.next().unwrap_or("0").split(|c: char| !c.is_ascii_digit()).next().unwrap_or("0").parse().ok()?;
+        Some((major, minor, patch))
+    }
+    match (parse(latest), parse(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
