@@ -45,11 +45,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Tailogs"
       VALUE "FileDescription", "Twitch Ghost Overlay"
-      VALUE "FileVersion", "2.1.3.0"
+      VALUE "FileVersion", "2.1.4.0"
       VALUE "InternalName", "twitch-ghost-overlay"
       VALUE "OriginalFilename", "TwitchGhostOverlay.exe"
       VALUE "ProductName", "Twitch Ghost Overlay"
-      VALUE "ProductVersion", "2.1.3"
+      VALUE "ProductVersion", "2.1.4"
       VALUE "LegalCopyright", "Tailogs, 2026"
     END
   END

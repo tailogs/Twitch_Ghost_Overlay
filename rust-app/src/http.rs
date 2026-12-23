@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.1.3";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.1.4";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const GITHUB_RELEASES_PAGE: &str =
