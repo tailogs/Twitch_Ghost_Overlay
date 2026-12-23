@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # Ignore rust-app/rust-toolchain.toml channel on CI; we install stable + GNU target explicitly.
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -15,10 +19,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
+      - name: Setup Rust (stable + GNU target)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add x86_64-pc-windows-gnu
+          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
 
       - name: Setup MSYS2 (MinGW-w64)
         uses: msys2/setup-msys2@v2
@@ -27,14 +36,11 @@ jobs:
           update: false
           install: mingw-w64-ucrt-x86_64-gcc
 
-      - name: Add cargo to PATH
-        shell: pwsh
-        run: |
-          $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
-          Add-Content -Path $env:GITHUB_PATH -Value $cargoBin
-
       - name: Build Rust overlay (release)
         shell: msys2 {0}
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: gcc
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_AR: ar
         run: |
           export PATH="$(cygpath -u "$USERPROFILE")/.cargo/bin:$HOME/.cargo/bin:/ucrt64/bin:$PATH"
           cd rust-app
