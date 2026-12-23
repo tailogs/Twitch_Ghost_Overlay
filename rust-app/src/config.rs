@@ -9,6 +9,10 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// Minimum usable overlay width (prevents narrow configs from turning into tall pillars).
+pub const MIN_OVERLAY_WIDTH: i32 = 320;
+pub const DEFAULT_OVERLAY_WIDTH: i32 = 380;
+
 pub const OVERLAY_CONFIG_FILE: &str = "overlay_config.json";
 pub const APP_STATE_FILE: &str = "app_state.json";
 pub const FILTERS_CONFIG_FILE: &str = "filters_config.json";
@@ -61,7 +65,7 @@ impl Default for OverlayConfig {
         Self {
             x: 40,
             y: 40,
-            width: 550,
+            width: DEFAULT_OVERLAY_WIDTH,
             height: 450,
             opacity: 0.78,
             font_size: 13,
@@ -87,7 +91,7 @@ impl OverlayConfig {
     pub fn clamp(&mut self) {
         self.x = self.x.clamp(-30000, 30000);
         self.y = self.y.clamp(-30000, 30000);
-        self.width = self.width.clamp(100, 8000);
+        self.width = self.width.clamp(MIN_OVERLAY_WIDTH, 8000);
         self.height = self.height.clamp(100, 8000);
         if !self.opacity.is_finite() {
             self.opacity = 0.78;

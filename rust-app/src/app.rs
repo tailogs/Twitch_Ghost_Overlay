@@ -278,7 +278,7 @@ impl OverlayApp {
             (
                 config.x,
                 config.y,
-                config.width.max(100),
+                config.width.max(crate::config::MIN_OVERLAY_WIDTH),
                 config.height.max(100),
                 config.opacity,
                 click_through,

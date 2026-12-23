@@ -159,10 +159,16 @@ impl OverlayView {
 
     pub fn ui(&mut self, ui: &mut Ui, config: &OverlayConfig, alerts: &AlertsConfig) {
         let rect = ui.max_rect();
+        // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
+        let effective_width = rect.width().max(crate::config::MIN_OVERLAY_WIDTH as f32);
+        let effective_rect = egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2(effective_width, rect.height()),
+        );
         if config.bg_enabled {
             let bg = hex_color(&config.bg_color, Color32::from_gray(10));
             let bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 220);
-            ui.painter().rect_filled(rect.shrink(1.0), 4.0, bg);
+            ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
         }
 
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
@@ -172,7 +178,7 @@ impl OverlayView {
         let card_border = Color32::from_rgba_unmultiplied(38, 45, 61, card_alpha);
 
         // Inner padding prevents cards from touching/clipping at window edges.
-        let content_rect = rect.shrink2(egui::vec2(12.0, 8.0));
+        let content_rect = effective_rect.shrink2(egui::vec2(12.0, 8.0));
         // Top-down cards pinned to the bottom via stick_to_bottom: the newest
         // message always sits at the bottom and wrapped/translation lines can
         // never overlap or be clipped by fixed line-height math.
@@ -246,8 +252,13 @@ impl OverlayView {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
 
-                    // Top row: timestamp, crisp role badges, colored username pill.
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    // Top row: fixed-height (22px) horizontal row with timestamp,
+                    // crisp role badges and compact username pill at top-left.
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center).with_cross_justify(false),
+                        |ui| {
+                        ui.set_max_height(22.0);
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if config.show_timestamps && !message.timestamp.is_empty() {
                             let mut ts_font = font.clone();
@@ -267,7 +278,7 @@ impl OverlayView {
                             self.draw_pill(ui, label, color, font.clone(), (font.size * 0.78).max(9.0));
                         }
                         self.draw_pill(ui, &message.display_name, name_color, font.clone(), font.size);
-                    });
+                        });
 
                     // Message row: clean white text with inline emotes aligned to center.
                     let body_color = if message.is_highlighted {
@@ -316,6 +327,7 @@ impl OverlayView {
         let _ = &message.censored;
     }
 
+    /// Compact single-line badge sized exactly to its text (never stretched vertically).
     fn draw_pill(
         &self,
         ui: &mut Ui,
@@ -331,13 +343,14 @@ impl OverlayView {
         } else {
             Color32::from_rgb(26, 26, 26)
         };
-        egui::Frame::default()
-            .fill(bg)
-            .corner_radius(4.0)
-            .inner_margin(egui::Margin::symmetric(5, 1))
-            .show(ui, |ui| {
-                ui.label(RichText::new(text.to_owned()).font(font).color(fg).strong());
-            });
+        let galley = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font, fg);
+        let pad = egui::vec2(6.0, 2.0);
+        let desired = galley.size() + pad * 2.0;
+        let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4.0, bg);
+        ui.painter().galley(rect.min + pad, galley, fg);
     }
 
     fn draw_message_text(
