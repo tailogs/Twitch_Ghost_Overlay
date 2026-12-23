@@ -52,6 +52,7 @@ fn main() -> eframe::Result<()> {
         control_visible: Arc::new(AtomicBool::new(true)),
         overlay_visible: Arc::new(AtomicBool::new(overlay_config.overlay_visible)),
         click_through: Arc::new(AtomicBool::new(overlay_config.click_through)),
+        animation_ticker: Arc::new(AtomicBool::new(false)),
         events: event_tx,
         commands: command_tx,
         tray_actions: tray_action_tx,
@@ -75,6 +76,11 @@ fn main() -> eframe::Result<()> {
         .spawn(move || run_network(network_handle, command_rx, irc_tx, irc_rx, http_tx, http_rx));
 
     tray::spawn(handle.clone());
+
+    let ticker_handle = handle.clone();
+    let _animation_ticker_thread = std::thread::Builder::new()
+        .name("emote-animation".to_owned())
+        .spawn(move || run_animation_ticker(ticker_handle));
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Twitch Ghost Overlay")
@@ -179,4 +185,23 @@ fn run_network(
         let _ = irc_tx.send(ControlCommand::Stop).await;
         let _ = http_tx.send(ControlCommand::Stop).await;
     });
+}
+
+/// Drive repaints from a background thread while animated emotes are visible.
+/// On Windows an unfocused MousePassthrough(true) viewport can ignore egui's
+/// request_repaint_after after 1-2 frames, freezing GIF/WebP emote playback.
+fn run_animation_ticker(handle: AppHandle) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    while !handle.is_shutting_down() {
+        std::thread::sleep(Duration::from_millis(50));
+        if handle.is_shutting_down() || !handle.animation_ticker.load(Ordering::Relaxed) {
+            continue;
+        }
+        if let Ok(guard) = handle.ui_ctx.lock() {
+            if let Some(ctx) = guard.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
 }

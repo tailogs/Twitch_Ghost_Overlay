@@ -441,9 +441,7 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
         if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
             for (i, frame) in decoder.into_frames().take(90).enumerate() {
                 let Ok(frame) = frame else { break; };
-                let (numer, denom) = frame.delay().numer_denom_ms();
-                let raw_ms = if denom == 0 { 0 } else { ((numer as u64 * 1000) / denom as u64) / 10 };
-                let delay_ms = if raw_ms == 0 { 100 } else { raw_ms.max(20) };
+                let delay_ms = frame_delay_ms(frame.delay());
                 let rgba = frame.into_buffer();
                 let (width, height) = rgba.dimensions();
                 if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
@@ -462,9 +460,7 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
                 let mut any = false;
                 for (i, frame) in decoder.into_frames().take(90).enumerate() {
                     let Ok(frame) = frame else { break; };
-                    let (numer, denom) = frame.delay().numer_denom_ms();
-                    let raw_ms = if denom == 0 { 0 } else { ((numer as u64 * 1000) / denom as u64) / 10 };
-                    let delay_ms = if raw_ms == 0 { 100 } else { raw_ms.max(20) };
+                    let delay_ms = frame_delay_ms(frame.delay());
                     let rgba = frame.into_buffer();
                     let (width, height) = rgba.dimensions();
                     if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
@@ -501,31 +497,47 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
     Some(EmoteAnim { frames, total: Duration::from_millis(total_ms) })
 }
 
+/// Delay in milliseconds from an `image` crate `Delay` (numerator/denominator is already ms).
+fn frame_delay_ms(delay: image::Delay) -> u64 {
+    let (numer, denom) = delay.numer_denom_ms();
+    let ms = if denom == 0 {
+        100
+    } else {
+        ((numer as u64 * 1000) + (denom as u64 / 2)) / denom as u64
+    };
+    ms.clamp(20, 1000)
+}
+
+/// Global elapsed clock -> (frame index, remaining ms in that frame).
+/// Frames advance smoothly across repaints without ever resetting on tick.
+fn active_frame(anim: &EmoteAnim) -> (usize, u64) {
+    if anim.frames.len() <= 1 {
+        return (0, 100);
+    }
+    let total = anim.total.as_millis() as u64;
+    let elapsed = Instant::now().duration_since(program_start()).as_millis() as u64;
+    let mut t = elapsed % total.max(1);
+    for (index, frame) in anim.frames.iter().enumerate() {
+        let d = frame.delay.as_millis() as u64;
+        if t < d.max(1) {
+            return (index, (d.max(1) - t).clamp(16, 1000));
+        }
+        t = t.saturating_sub(d.max(1));
+    }
+    (anim.frames.len() - 1, 100)
+}
+
 fn current_emote_texture<'a>(anim: &'a EmoteAnim, animate: bool) -> Option<&'a TextureHandle> {
     if anim.frames.is_empty() { return None; }
     if !animate || anim.frames.len() == 1 { return Some(&anim.frames[0].texture); }
-    let elapsed = (Instant::now().duration_since(program_start())).as_millis() as u64;
-    let total = anim.total.as_millis() as u64;
-    let mut t = elapsed % total.max(1);
-    for frame in &anim.frames {
-        let d = frame.delay.as_millis() as u64;
-        if t < d.max(1) { return Some(&frame.texture); }
-        t = t.saturating_sub(d.max(1));
-    }
-    anim.frames.last().map(|f| &f.texture)
+    let (index, _) = active_frame(anim);
+    anim.frames.get(index).or_else(|| anim.frames.last()).map(|f| &f.texture)
 }
 
 fn next_emote_delay(anim: &EmoteAnim) -> Option<Duration> {
     if anim.frames.len() <= 1 { return None; }
-    let elapsed = (Instant::now().duration_since(program_start())).as_millis() as u64;
-    let total = anim.total.as_millis() as u64;
-    let mut t = elapsed % total.max(1);
-    for frame in &anim.frames {
-        let d = frame.delay.as_millis() as u64;
-        if t < d.max(1) { return Some(Duration::from_millis((d.max(1) - t).clamp(16, 1000))); }
-        t = t.saturating_sub(d.max(1));
-    }
-    Some(Duration::from_millis(100))
+    let (_, remaining_ms) = active_frame(anim);
+    Some(Duration::from_millis(remaining_ms))
 }
 
 fn program_start() -> Instant {

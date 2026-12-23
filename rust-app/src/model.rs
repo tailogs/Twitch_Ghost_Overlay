@@ -205,6 +205,8 @@ pub struct AppHandle {
     pub control_visible: Arc<AtomicBool>,
     pub overlay_visible: Arc<AtomicBool>,
     pub click_through: Arc<AtomicBool>,
+    /// Set by the UI when visible animated emotes need continuous repaint ticks.
+    pub animation_ticker: Arc<AtomicBool>,
     pub events: tokio::sync::mpsc::Sender<UiEvent>,
     pub commands: tokio::sync::mpsc::Sender<ControlCommand>,
     pub tray_actions: std::sync::mpsc::Sender<TrayAction>,

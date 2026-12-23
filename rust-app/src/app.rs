@@ -392,6 +392,9 @@ impl eframe::App for OverlayApp {
 
         // Windows + click-through (unfocused) can starve repaint after first frames.
         // Drive animation explicitly while animated emotes are visible.
+        self.handle
+            .animation_ticker
+            .store(overlay_visible && overlay_has_animated_emotes, Ordering::Relaxed);
         if overlay_visible && overlay_has_animated_emotes {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
