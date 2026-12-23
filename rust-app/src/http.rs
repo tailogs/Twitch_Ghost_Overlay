@@ -12,7 +12,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.1.2";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.1.3";
 
 pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>) {
     let client = match reqwest::Client::builder()

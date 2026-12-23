@@ -1,21 +1,275 @@
 import time
 import re
-import random
 import os
-import hashlib
-import argparse
 import threading
 import queue
 import sys
-import traceback
 from datetime import datetime
 from collections import defaultdict, OrderedDict, deque
 import tkinter as tk
-from tkinter import ttk, font as tkfont, filedialog, messagebox
-import ctypes
-from ctypes import wintypes
-import string
-import struct
+from tkinter import ttk
+
+# Cold-start optimization: only modules required to build the visible UI are
+# imported on the main thread. Heavy stdlib modules are loaded lazily on first
+# use (usually on background threads after the window is already visible).
+_LAZY_MODULES = {}
+
+
+def _lazy_module(name):
+    mod = _LAZY_MODULES.get(name)
+    if mod is not None:
+        return mod
+    try:
+        mod = __import__(name, fromlist=['*'])
+        _LAZY_MODULES[name] = mod
+        return mod
+    except Exception:
+        return None
+
+
+_STARTUP_T0 = time.perf_counter()
+_STARTUP_PROFILE = False
+_STARTUP_STEPS = []
+
+
+def _startup_step(label):
+    if _STARTUP_PROFILE:
+        # In-memory only: writing to stderr on each step would distort timings.
+        _STARTUP_STEPS.append((label, (time.perf_counter() - _STARTUP_T0) * 1000.0))
+
+
+def _dump_startup_profile():
+    if not _STARTUP_PROFILE:
+        return
+    try:
+        lines = [f"[STARTUP] {elapsed:8.1f} ms  {label}" for label, elapsed in _STARTUP_STEPS]
+        sys.stderr.write('\n'.join(lines) + '\n')
+        sys.stderr.flush()
+    except Exception:
+        pass
+
+
+def _tcl_list_item(value):
+    s = str(value)
+    if any(ch.isspace() or ch in '{}"' for ch in s):
+        return '{' + s.replace('{', '\\{').replace('}', '\\}') + '}'
+    return s
+
+
+class _TkFont:
+    """Tuple-font wrapper with Font-like API; no tkinter.font or named fonts.
+
+    Tk named fonts trigger a slow Windows font enumeration on first realization
+    (~2.8s cold); anonymous tuple fonts realize in milliseconds.
+    """
+
+    __slots__ = ('_tk', 'family', 'size', 'weight')
+
+    def __init__(self, tk_root, family, size, weight='normal'):
+        self._tk = tk_root.tk
+        self.family = family
+        self.size = size
+        self.weight = weight
+
+    def __str__(self):
+        return f'{_tcl_list_item(self.family)} {self.size} {self.weight}'
+
+    def _desc(self):
+        return (self.family, self.size, self.weight)
+
+    def measure(self, text):
+        try:
+            return int(self._tk.call('font', 'measure', self._desc(), text))
+        except Exception:
+            return len(text) * 8
+
+    def metrics(self, key='linespace'):
+        try:
+            return int(self._tk.call('font', 'metrics', self._desc(), f'-{key}'))
+        except Exception:
+            return 16
+
+    def cget(self, key):
+        return getattr(self, key, '')
+
+    def configure(self, **kwargs):
+        for key, value in kwargs.items():
+            if key in ('family', 'size', 'weight'):
+                setattr(self, key, value)
+
+
+def _tk_font_families():
+    try:
+        return [str(f) for f in tk._default_root.tk.call('font', 'families')]
+    except Exception:
+        return ["Consolas", "Courier New", "Arial", "Segoe UI"]
+
+
+# Color emoji glyphs trigger a ~2s Windows DirectWrite font-fallback lookup on
+# first use in a Tk interpreter. Keep every widget's exact final text, but apply
+# emoji text only once during a single pre-reveal pass (while the native splash
+# is visible) so startup stays responsive and the revealed UI is 100% final.
+_EMOJI_PENDING = []
+_ORIG_TK_LABEL = tk.Label
+_ORIG_TK_BUTTON = tk.Button
+_ORIG_TK_MENU = tk.Menu
+
+
+def _split_emoji_text(text):
+    if not isinstance(text, str) or not any(ord(c) > 0xFFFF for c in text):
+        return text, False
+    return ''.join('  ' if ord(c) > 0xFFFF else c for c in text), True
+
+
+def _apply_emoji_pending():
+    pending = _EMOJI_PENDING[:]
+    _EMOJI_PENDING.clear()
+    for item in pending:
+        try:
+            if item[0] == 'notebook_tab':
+                _, nb, idx, real = item
+                nb.tab(idx, text=real)
+            elif item[0] == 'menu_entry':
+                _, menu, idx, real = item
+                menu.entryconfig(idx, label=real)
+            else:
+                widget, real = item
+                widget.config(text=real)
+        except Exception:
+            pass
+    _startup_step('deferred_emoji_applied')
+    _dump_startup_profile()
+
+
+def _wrap_tk_factory(factory):
+    def wrapped(master=None, cnf=None, **kw):
+        if cnf is None:
+            cnf = {}
+        original = kw.get('text', cnf.get('text'))
+        placeholder, has_emoji = _split_emoji_text(original)
+        if has_emoji:
+            if 'text' in kw:
+                kw['text'] = placeholder
+            else:
+                cnf = dict(cnf)
+                cnf['text'] = placeholder
+        w = factory(master, cnf, **kw) if master is not None else factory(cnf, **kw)
+        if has_emoji:
+            _EMOJI_PENDING.append((w, original))
+        return w
+    return wrapped
+
+
+_TK_LABEL_DEFERRED = _wrap_tk_factory(_ORIG_TK_LABEL)
+_TK_BUTTON_DEFERRED = _wrap_tk_factory(_ORIG_TK_BUTTON)
+
+
+class _TK_MENU_DEFERRED(_ORIG_TK_MENU):
+    """Menu subclass that defers color-emoji item labels until reveal."""
+
+    def add(self, itemType, cnf=None, **kw):
+        opts = cnf or kw
+        label = opts.get('label')
+        placeholder, has_emoji = _split_emoji_text(label)
+        if has_emoji:
+            opts = dict(opts)
+            opts['label'] = placeholder
+            super().add(itemType, opts)
+            try:
+                idx = self.index('end')
+                if idx is None:
+                    idx = 0
+                _EMOJI_PENDING.append(('menu_entry', self, idx, label))
+            except Exception:
+                pass
+        else:
+            super().add(itemType, opts)
+
+
+class _defer_emoji_build:
+    """Temporarily defer color-emoji text on hidden widgets until deiconify."""
+
+    def __enter__(self):
+        tk.Label = _TK_LABEL_DEFERRED
+        tk.Button = _TK_BUTTON_DEFERRED
+        tk.Menu = _TK_MENU_DEFERRED
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        tk.Label = _ORIG_TK_LABEL
+        tk.Button = _ORIG_TK_BUTTON
+        tk.Menu = _ORIG_TK_MENU
+
+
+def _apply_color_key_transparency(root, opacity):
+    """Apply black color-key transparency via Win32 (~2ms) instead of Tk's
+    -transparentcolor (~2.8s first-layout font/color enumeration on Windows).
+    Falls back to Tk's attribute if the Win32 call is unavailable.
+    """
+    ctypes = _lazy_module('ctypes')
+    if ctypes is None:
+        return 0
+    hwnd = 0
+    try:
+        user32 = ctypes.WinDLL('user32', use_last_error=True)
+        hwnd_t = ctypes.c_void_p
+        user32.GetParent.argtypes = [hwnd_t]
+        user32.GetParent.restype = hwnd_t
+        user32.GetWindowLongW.argtypes = [hwnd_t, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [hwnd_t, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetLayeredWindowAttributes.argtypes = [
+            hwnd_t, ctypes.c_uint32, ctypes.c_ubyte, ctypes.c_uint32
+        ]
+        user32.SetLayeredWindowAttributes.restype = ctypes.c_int
+        root.update_idletasks()
+        hwnd = user32.GetParent(root.winfo_id())
+        if hwnd:
+            ex_style = user32.GetWindowLongW(hwnd, -20)  # GWL_EXSTYLE
+            user32.SetWindowLongW(hwnd, -20, ex_style | 0x00080000)  # WS_EX_LAYERED
+            alpha = max(0, min(255, int(float(opacity) * 255)))
+            ok = user32.SetLayeredWindowAttributes(hwnd, 0x000000, alpha, 3)
+            if ok:
+                return int(hwnd)
+    except Exception:
+        pass
+    try:
+        root.attributes('-transparentcolor', 'black')
+    except Exception:
+        pass
+    return int(hwnd) if hwnd else 0
+
+
+def _signal_splash_ready(cli_args):
+    """Dismiss the native Rust splash right after the main UI is revealed."""
+    hwnd = getattr(cli_args, 'splash_hwnd', None)
+    event_name = getattr(cli_args, 'splash_event', None)
+    if not hwnd and not event_name:
+        return
+    ctypes = _lazy_module('ctypes')
+    if ctypes is None:
+        return
+    try:
+        if event_name:
+            kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel32.OpenEventW.restype = ctypes.c_void_p
+            kernel32.OpenEventW.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_wchar_p]
+            kernel32.SetEvent.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            handle = kernel32.OpenEventW(0x0002, 0, event_name)  # EVENT_MODIFY_STATE
+            if handle:
+                kernel32.SetEvent(handle)
+                kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+    try:
+        if hwnd:
+            user32 = ctypes.windll.user32
+            user32.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint32,
+                                            ctypes.c_void_p, ctypes.c_void_p]
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE to splash HWND
+    except Exception:
+        pass
 
 # ==================== ИМПОРТЫ ДЛЯ WINDOWS И GUI ====================
 WIN32_OK = False
@@ -75,7 +329,7 @@ def _lazy_import_pystray():
 
 # ==================== ИНФОРМАЦИЯ О ПРОГРАММЕ ====================
 APP_NAME = "Twitch Ghost Overlay"
-APP_VERSION = "2.1.2"
+APP_VERSION = "2.1.3"
 APP_AUTHOR = "Tailogs"
 APP_YEAR = "2026"
 APP_DESCRIPTION = "Overlay for Twitch chat with filters and highlights"
@@ -785,7 +1039,7 @@ def save_app_state(state):
 
 TWITCH_HOST = "irc.chat.twitch.tv"
 TWITCH_PORT = 6667
-ANON_NICK = "justinfan" + str(random.randint(10000, 99999))
+ANON_NICK = "justinfan" + str(10000 + (int.from_bytes(os.urandom(4), 'little') % 90000))
 
 DEFAULT_COLORS = [
     "#FF6699", "#00FFAA", "#FFAA00", "#66CCFF",
@@ -1100,7 +1354,7 @@ def process_chat_commands(message):
     try:
         msg_lower = message.lower().strip()
         if '!8ball' in msg_lower:
-            answer = random.choice(
+            answer = _lazy_module('random').choice(
                 COMMAND_8BALL_ANSWERS_RU if _current_lang == 'ru' else COMMAND_8BALL_ANSWERS_EN
             )
             return message, f"🎱 {answer}"
@@ -1109,12 +1363,12 @@ def process_chat_commands(message):
             try:
                 max_val = int(match.group(1)) if match.group(1) else 100
                 max_val = min(max_val, 1000000)
-                result = random.randint(1, max(1, max_val))
+                result = _lazy_module('random').randint(1, max(1, max_val))
                 return message, f"🎲 {result}/{max_val}"
             except Exception:
-                return message, f"🎲 {random.randint(1, 100)}/100"
+                return message, f"🎲 {_lazy_module('random').randint(1, 100)}/100"
         if '!coin' in msg_lower or '!flip' in msg_lower:
-            result = random.choice(
+            result = _lazy_module('random').choice(
                 ["Орёл 🦅", "Решка 👑"] if _current_lang == 'ru' else ["Heads 🦅", "Tails 👑"]
             )
             return message, result
@@ -1131,12 +1385,12 @@ def process_chat_commands(message):
                 options = options_str.split()
             options = [o for o in options if o]
             if options:
-                return message, f"👉 {random.choice(options)}"
+                return message, f"👉 {_lazy_module('random').choice(options)}"
         match = re.search(r'!rate\s+(.+)', message, re.IGNORECASE)
         if match:
             thing = match.group(1).strip()
             if thing:
-                score = int(hashlib.md5(thing.lower().encode()).hexdigest()[:8], 16) % 101
+                score = int(_lazy_module('hashlib').md5(thing.lower().encode()).hexdigest()[:8], 16) % 101
                 bar_filled = score // 10
                 bar = '█' * bar_filled + '░' * (10 - bar_filled)
                 return message, f"📊 {thing}: {score}/100 [{bar}]"
@@ -1148,7 +1402,7 @@ def process_chat_commands(message):
         match = re.search(r'!love\s+@?(\S+)', message, re.IGNORECASE)
         if match:
             target = match.group(1)
-            score = int(hashlib.md5(target.lower().encode()).hexdigest()[:8], 16) % 101
+            score = int(_lazy_module('hashlib').md5(target.lower().encode()).hexdigest()[:8], 16) % 101
             return message, f"💕 {target}: {score}% love"
         return message, None
     except Exception:
@@ -1467,7 +1721,7 @@ def _censor_word(word):
         blur_chars = ['░', '▒', '▓', '█', '◼', '●', '◆']
         result = word[0]
         for i in range(1, len(word)):
-            result += random.choice(blur_chars)
+            result += _lazy_module('random').choice(blur_chars)
         return result
     except Exception:
         return word
@@ -1989,8 +2243,10 @@ class GhostOverlay:
     def __init__(self, overlay_cfg):
         self.cfg = overlay_cfg
         self.root = tk.Tk()
+        _startup_step('tk_Tk')
         self.root.withdraw()  # never reveal a partially built window
         apply_window_icon(self.root)
+        _startup_step('window_icon')
         self.running = True
         self.visible = True
         self.settings_mode = False
@@ -2008,21 +2264,19 @@ class GhostOverlay:
         self.root.attributes('-topmost', True)
         self.root.attributes('-alpha', self.cfg['opacity'])
         self.root.configure(bg='black')
-        try:
-            self.root.attributes('-transparentcolor', 'black')
-        except Exception:
-            pass
         self._apply_geometry()
+        self._cached_hwnd = _apply_color_key_transparency(self.root, self.cfg['opacity']) or None
         self.canvas = tk.Canvas(self.root, bg='black', highlightthickness=0, bd=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
-        self.text_font = tkfont.Font(
-            family=self.cfg['font_family'],
+        _startup_step('overlay_canvas')
+        self.text_font = _TkFont(
+            self.root, family=self.cfg['font_family'],
             size=self.cfg['font_size'], weight='normal')
-        self.name_font = tkfont.Font(
-            family=self.cfg['font_family'],
+        self.name_font = _TkFont(
+            self.root, family=self.cfg['font_family'],
             size=max(9, self.cfg['font_size'] - 2), weight='bold')
-        self.special_font = tkfont.Font(
-            family=self.cfg['font_family'],
+        self.special_font = _TkFont(
+            self.root, family=self.cfg['font_family'],
             size=self.cfg['font_size'], weight='bold')
         self.padding = 12
         self.line_spacing = self.cfg['font_size'] + 8
@@ -2044,6 +2298,7 @@ class GhostOverlay:
         self.root.after(500, self._keep_topmost_loop)
         self.root.after(33, self._process_queue)
         self.root.after(30, self._drain_ui_queue)
+        _startup_step('overlay_fonts_timers')
 
     def _touch_main_heartbeat(self):
         _main_thread_heartbeat[0] = time.time()
@@ -2098,7 +2353,7 @@ class GhostOverlay:
         try:
             if self._cached_hwnd:
                 return self._cached_hwnd
-            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            hwnd = _lazy_module('ctypes').windll.user32.GetParent(self.root.winfo_id())
             if hwnd:
                 self._cached_hwnd = hwnd
             return hwnd
@@ -2649,7 +2904,7 @@ class GhostOverlay:
                                     anim_frames[0] if len(frames) > 1 else None)
                         except Exception as e:
                             log_to_gui(f"Alert PhotoImage error: {e}", "WARN")
-                    label_font = tkfont.Font(family='Segoe UI', size=16, weight='bold')
+                    label_font = _TkFont(self.root, family='Segoe UI', size=16, weight='bold')
                     label_h = 28
                     img_block_h = img_h + 8 if img_h else 0
                     block_h = label_h + img_block_h + pad * 2
@@ -3710,8 +3965,11 @@ class ControlPanel:
             self.window.geometry(
                 f"{self.WIN_W}x{self.WIN_H}+{(sw-self.WIN_W)//2}+{(sh-self.WIN_H)//2}")
             self.window.minsize(850, 600)
+            _startup_step('control_panel_toplevel')
             self._build_all()
+            _startup_step('control_panel_widgets')
             self.window.update_idletasks()
+            _startup_step('control_panel_idletasks')
             self._built = True
             self.window.bind('<Destroy>', lambda e: self._save_on_close())
             self.window.bind('<Map>', self._on_map)
@@ -3795,11 +4053,14 @@ class ControlPanel:
 
     def _build_all(self):
         try:
+            _startup_step('ttk_style_start')
             style = ttk.Style()
+            _startup_step('ttk_style_created')
             try:
                 style.theme_use('clam')
             except Exception:
                 pass
+            _startup_step('ttk_theme_clam')
             style.configure('TNotebook', background='#1e1e1e', borderwidth=0)
             style.configure('TNotebook.Tab', background='#2a2a2a', foreground='#cccccc',
                             padding=[32, 10], font=('Segoe UI', 10))
@@ -3807,11 +4068,14 @@ class ControlPanel:
                       background=[('selected', '#9146FF')],
                       foreground=[('selected', 'white')])
             style.configure('TScale', background='#1e1e1e', troughcolor='#333333')
+            _startup_step('ttk_style_config')
             saved_lang = self.app_state.get('language', 'en')
             set_language(saved_lang)
             self._build_status_bar()
+            _startup_step('status_bar')
             self._notebook = ttk.Notebook(self.window)
             self._notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
+            _startup_step('notebook_created')
             self._tab_builders = [
                 ("tab_connection", self._build_connection_tab),
                 ("tab_logs", self._build_log_tab),
@@ -3822,13 +4086,19 @@ class ControlPanel:
             ]
             self._tab_frames = {}
             self._tab_built = {}
-            for tab_key, _builder in self._tab_builders:
+            for tab_idx, (tab_key, _builder) in enumerate(self._tab_builders):
                 frame = tk.Frame(self._notebook, bg='#1e1e1e')
-                self._notebook.add(frame, text=t(tab_key))
+                real_label = t(tab_key)
+                label, has_emoji = _split_emoji_text(real_label)
+                self._notebook.add(frame, text=label)
+                if has_emoji:
+                    _EMOJI_PENDING.append(('notebook_tab', self._notebook, tab_idx, real_label))
                 self._tab_frames[tab_key] = frame
                 self._tab_built[tab_key] = False
             # Build only the initially active tab; secondary tabs are built on click.
+            _startup_step('before_initial_tab')
             self._ensure_tab_built(0)
+            _startup_step('after_initial_tab')
 
             def on_tab_change(event=None):
                 try:
@@ -3882,19 +4152,24 @@ class ControlPanel:
             bar.pack_propagate(False)
             inner = tk.Frame(bar, bg='#0d0d0d')
             inner.pack(fill=tk.BOTH, expand=True, padx=12, pady=6)
+            _startup_step('status_bar_frames')
             tk.Label(inner, text="🎬 ", font=('Segoe UI', 14),
                      bg='#0d0d0d', fg='#9146FF').pack(side=tk.LEFT)
+            _startup_step('status_bar_icon_label')
             self.brand_label = tk.Label(inner, text=f"{t('app_brand')} v{APP_VERSION}",
                 font=('Segoe UI', 11, 'bold'), bg='#0d0d0d', fg='#FFFFFF')
             self.brand_label.pack(side=tk.LEFT)
+            _startup_step('status_bar_brand')
             tk.Label(inner, text=f"  |  {t('about_developer', author=APP_AUTHOR)}",
                 font=('Segoe UI', 9), bg='#0d0d0d', fg='#666666').pack(side=tk.LEFT, padx=(8, 0))
+            _startup_step('status_bar_dev')
             self.status_label = tk.Label(inner, text=t("status_disconnected"),
                 font=('Segoe UI', 10, 'bold'), bg='#0d0d0d', fg='#888888')
             self.status_label.pack(side=tk.RIGHT)
             self.current_channel_label = tk.Label(inner, text="",
                 font=('Consolas', 10, 'bold'), bg='#0d0d0d', fg='#9146FF')
             self.current_channel_label.pack(side=tk.RIGHT, padx=(0, 10))
+            _startup_step('status_bar_done')
         except Exception:
             pass
 
@@ -3902,8 +4177,10 @@ class ControlPanel:
         try:
             outer = tk.Frame(parent, bg='#1e1e1e', padx=32, pady=24)
             outer.pack(fill=tk.BOTH, expand=True)
+            _startup_step('conn_outer')
             tk.Label(outer, text=t("conn_title"), font=('Segoe UI', 16, 'bold'),
                      bg='#1e1e1e', fg='#9146FF').pack(pady=(0, 6), anchor='w')
+            _startup_step('conn_title')
             tk.Label(outer, text=t("conn_subtitle"), font=('Segoe UI', 10),
                      bg='#1e1e1e', fg='#888888', justify='left').pack(pady=(0, 24), anchor='w')
             card = tk.Frame(outer, bg='#252525', padx=24, pady=20)
@@ -3919,6 +4196,7 @@ class ControlPanel:
                 bg='#0d0d0d', fg='#FFFFFF', insertbackground='#9146FF', relief='flat', bd=0)
             self.channel_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=10, padx=(0, 8))
             self.channel_entry.insert(0, self.app_state.get('last_channel', ''))
+            _startup_step('conn_entry')
             self.channel_entry.bind('<Return>', lambda e: self._on_connect_click())
             self.channel_entry.bind('<Control-v>', self._paste_channel)
             self.channel_entry.bind('<Control-V>', self._paste_channel)
@@ -3945,6 +4223,7 @@ class ControlPanel:
                 relief='flat', padx=10, pady=4, cursor='hand2',
                 activebackground='#9146FF', activeforeground='white')
             self._paste_btn.pack(side=tk.RIGHT, padx=(0, 6))
+            _startup_step('conn_paste_btn')
             self.conn_error_label = tk.Label(card, text="", font=('Segoe UI', 9),
                                              bg='#252525', fg='#FF5555')
             self.conn_error_label.pack(anchor='w', pady=(4, 12))
@@ -3961,12 +4240,14 @@ class ControlPanel:
                 cursor='hand2', activebackground='#666666', activeforeground='white',
                 state='disabled')
             self.disconnect_btn.pack(side=tk.LEFT)
+            _startup_step('conn_buttons')
             hint = tk.Frame(outer, bg='#1e1e1e')
             hint.pack(fill=tk.X, pady=(20, 0))
             tk.Label(hint, text=t("hint_title"), font=('Segoe UI', 9, 'bold'),
                      bg='#1e1e1e', fg='#FFCC44').pack(anchor='w')
             tk.Label(hint, text=t("hint_lines") + ANON_NICK, font=('Segoe UI', 9),
                      bg='#1e1e1e', fg='#888888', justify='left').pack(anchor='w', pady=(4, 0))
+            _startup_step('conn_done')
         except Exception:
             pass
 
@@ -4204,7 +4485,7 @@ class ControlPanel:
                      font=('Segoe UI', 10), bg='#1e1e1e', fg='#aaaaaa',
                      width=22, anchor='w').pack(side=tk.LEFT)
             try:
-                available_fonts = sorted(set(tkfont.families()))
+                available_fonts = sorted(set(_tk_font_families()))
             except Exception:
                 available_fonts = ["Consolas", "Courier New", "Arial", "Segoe UI"]
             font_var = tk.StringVar(value=self.overlay.cfg.get('font_family', 'Consolas'))
@@ -5116,7 +5397,7 @@ class ControlPanel:
 
     def _browse_alert_image(self):
         try:
-            filepath = filedialog.askopenfilename(
+            filepath = _lazy_module('tkinter.filedialog').askopenfilename(
                 title="Select alert image",
                 filetypes=[
                     ("Images", "*.png *.jpg *.jpeg *.gif *.webp *.bmp"),
@@ -5320,7 +5601,7 @@ def log_chat_to_gui(username, message, badges):
 
 def hash_user(username):
     try:
-        return hashlib.sha256((HASH_SALT + username.lower()).encode()).hexdigest()[:12]
+        return _lazy_module('hashlib').sha256((HASH_SALT + username.lower()).encode()).hexdigest()[:12]
     except Exception:
         return "unknown"
 
@@ -5997,7 +6278,7 @@ def chat_loop(overlay: GhostOverlay):
         except Exception as e:
             try:
                 log_to_gui(f"chat_loop outer error: {e}", "ERROR")
-                tb = traceback.format_exc()
+                tb = _lazy_module('traceback').format_exc()
                 with open(CRASH_LOG_FILE, "a", encoding="utf-8") as f:
                     f.write(f"\n[{datetime.now().isoformat()}] chat_loop\n{tb}\n")
             except Exception:
@@ -6059,7 +6340,7 @@ def _dump_thread_stacks():
         tname = name_by_id.get(tid, '?')
         parts.append(f"--- Thread {tid} ({tname}) ---")
         try:
-            parts.append(''.join(traceback.format_stack(frame, limit=20)))
+            parts.append(''.join(_lazy_module('traceback').format_stack(frame, limit=20)))
         except Exception:
             parts.append("<stack unavailable>\n")
     return '\n'.join(parts)
@@ -6101,7 +6382,7 @@ def _chat_loop_supervisor(overlay):
             chat_loop(overlay)
         except Exception as e:
             try:
-                tb = traceback.format_exc()
+                tb = _lazy_module('traceback').format_exc()
                 log_to_gui(f"chat_loop crashed: {e}", "ERROR")
                 with open(CRASH_LOG_FILE, "a", encoding="utf-8") as f:
                     f.write(f"\n[{datetime.now().isoformat()}] "
@@ -6150,21 +6431,50 @@ def _cleanup_emote_disk_cache():
         pass
 
 
+class _CliArgs:
+    __slots__ = ('channel', 'help', 'test', 'supervisor_pid',
+                 'splash_hwnd', 'splash_event', 'profile_startup')
+
+    def __init__(self):
+        self.channel = None
+        self.help = False
+        self.test = False
+        self.supervisor_pid = None
+        self.splash_hwnd = None
+        self.splash_event = None
+        self.profile_startup = False
+
+
 def parse_args():
-    try:
-        parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("channel", nargs="?", default=None)
-        parser.add_argument("--help", "-h", action="store_true")
-        parser.add_argument("--test", "-t", action="store_true")
-        parser.add_argument("--supervisor-pid", type=int, default=None)
-        return parser.parse_args()
-    except Exception:
-        class _FakeArgs:
-            channel = None
-            help = False
-            test = False
-            supervisor_pid = None
-        return _FakeArgs()
+    """Fast zero-import argument parsing (argparse costs ~150ms on cold start)."""
+    args = _CliArgs()
+    raw = sys.argv[1:]
+    i = 0
+    while i < len(raw):
+        token = raw[i]
+        if token in ('--help', '-h'):
+            args.help = True
+        elif token in ('--test', '-t'):
+            args.test = True
+        elif token == '--profile-startup':
+            args.profile_startup = True
+        elif token in ('--supervisor-pid', '--splash-hwnd', '--splash-event'):
+            if i + 1 < len(raw):
+                value = raw[i + 1]
+                try:
+                    if token == '--supervisor-pid':
+                        args.supervisor_pid = int(value)
+                    elif token == '--splash-hwnd':
+                        args.splash_hwnd = int(value)
+                    else:
+                        args.splash_event = value
+                except Exception:
+                    pass
+                i += 1
+        elif not token.startswith('-') and args.channel is None:
+            args.channel = token
+        i += 1
+    return args
 
 
 def _watch_supervisor(supervisor_pid: int):
@@ -6183,7 +6493,7 @@ def _watch_supervisor(supervisor_pid: int):
 def _setup_global_exception_handler(overlay_ref=None):
     def _handler(exc, val, tb):
         try:
-            msg = ''.join(traceback.format_exception(exc, val, tb))
+            msg = ''.join(_lazy_module('traceback').format_exception(exc, val, tb))
             log_to_gui(f"Uncaught: {val}", "ERROR")
             with open(CRASH_LOG_FILE, "a", encoding="utf-8") as f:
                 f.write(f"\n[{datetime.now().isoformat()}]\n{msg}\n")
@@ -6241,11 +6551,18 @@ def _safe_put(cmd):
 
 
 def run_overlay():
-    global system_log_file
+    global _STARTUP_PROFILE
     args = parse_args()
+    if args.help:
+        print("Twitch Ghost Overlay [--test] [channel] [--supervisor-pid PID] "
+              "[--splash-hwnd HWND] [--splash-event NAME] [--profile-startup]")
+        return
+    _STARTUP_PROFILE = args.profile_startup
+    _startup_step('args')
     if args.test:
         twitch_config["test_mode"] = True
     _rotate_crash_log()
+    _startup_step('crash_log_rotate')
 
     # Only small JSON config reads on the main thread (while root is hidden),
     # so the exact geometry, theme, language and saved state are known before
@@ -6259,24 +6576,36 @@ def run_overlay():
     twitch_config['auto_translate'] = initial_state.get('auto_translate', True)
     twitch_config['censor_enabled'] = initial_state.get('censor_enabled', True)
     overlay_cfg = load_overlay_config()
+    _startup_step('config_load')
 
-    # root is withdrawn immediately; 100% of geometry, styles and widgets are
-    # built while hidden so the user never sees a small/empty/partial window.
+    # root is withdrawn immediately; 100% of geometry, styles and visible tab
+    # widgets are built while hidden so the user never sees a partial window.
     overlay = GhostOverlay(overlay_cfg)
+    _startup_step('overlay_created')
     _setup_global_exception_handler(overlay)
     tray = TrayManager(overlay, None)
     control_panel = ControlPanel(overlay, tray_ref=tray, app_state=initial_state)
     tray.control_panel = control_panel
     overlay._control_panel_ref = control_panel
     overlay._tray_ref = tray
-    control_panel.build()
+    with _defer_emoji_build():
+        control_panel.build()
+    _startup_step('control_panel_build')
+    # Single batched emoji/font-fallback pass on hidden widgets while the native
+    # splash is visible; the revealed UI has every exact emoji already in place.
+    _apply_emoji_pending()
 
     # Reveal the complete, fully styled window all at once in its final size.
     overlay.root.update_idletasks()
     if control_panel.window is not None:
         control_panel.window.update_idletasks()
+    _startup_step('update_idletasks')
     overlay.root.deiconify()
     control_panel.open()
+    _startup_step('deiconify')
+    # Dismiss the native Rust splash exactly when the main UI becomes visible.
+    _signal_splash_ready(args)
+    _startup_step('splash_signal')
 
     # Heavy startup work now runs on real daemon threads (never on Tk mainloop).
     def _finish_startup():

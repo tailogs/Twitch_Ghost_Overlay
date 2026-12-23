@@ -1,0 +1,5 @@
+# MSVC link.exe is not installed on this machine. The MinGW-w64 based
+# GNU toolchain is used so both build scripts and the final exe link with gcc.
+[toolchain]
+channel = "stable-x86_64-pc-windows-gnu"
+profile = "minimal"
