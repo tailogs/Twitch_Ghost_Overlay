@@ -70,7 +70,7 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "C:\msys64\ucrt64\bin;$env:PATH"
-          python -m nuitka --standalone --mingw64 --windows-console-mode=disable --enable-plugin=tk-inter --windows-icon-from-ico=icon.ico --include-data-file=icon.ico=icon.ico --output-filename=twitch_overlay_core.exe --output-dir=dist twitch_overlay.pyw
+          python -m nuitka --standalone --mingw64 --windows-console-mode=disable --enable-plugin=tk-inter --assume-yes-for-downloads --windows-icon-from-ico=icon.ico --include-data-file=icon.ico=icon.ico --output-filename=twitch_overlay_core.exe --output-dir=dist twitch_overlay.pyw
 
       - name: Build native Rust splash launcher
         shell: pwsh
