@@ -62,12 +62,12 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path staging | Out-Null
           Copy-Item 'rust-app/target/x86_64-pc-windows-gnu/release/twitch-ghost-overlay.exe' 'staging/TwitchGhostOverlay.exe' -Force
-          Compress-Archive -Path 'staging/TwitchGhostOverlay.exe' -DestinationPath 'TwitchGhostOverlay-Rust-Recommended-win64.zip' -Force
+          Compress-Archive -Path 'staging/TwitchGhostOverlay.exe' -DestinationPath 'TwitchGhostOverlay-${{ github.ref_name }}-Rust-Recommended-win64.zip' -Force
 
       - name: Build Python binary
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --onedir --noconsole --icon=icon.ico --name TwitchGhostOverlay-Python --add-data "icon.ico;." twitch_ghost_overlay.py
+          pyinstaller --noconfirm --clean --onedir --noconsole --optimize 2 --icon=icon.ico --name TwitchGhostOverlay-Python --add-data "icon.ico;." --exclude-module unittest --exclude-module pydoc --exclude-module doctest --exclude-module test --exclude-module lib2to3 --exclude-module xmlrpc --exclude-module ftplib --exclude-module imaplib --exclude-module poplib --exclude-module smtplib --exclude-module telnetlib --exclude-module distutils twitch_ghost_overlay.py
 
       - name: Package Python binary
         shell: pwsh
@@ -75,22 +75,22 @@ jobs:
           # Bundle icon.ico next to the exe for reliable runtime lookup in onedir builds.
           Copy-Item 'icon.ico' 'dist/TwitchGhostOverlay-Python/icon.ico' -Force
           if (-not (Test-Path 'dist/TwitchGhostOverlay-Python/TwitchGhostOverlay-Python.exe')) { throw 'PyInstaller output exe not found' }
-          Compress-Archive -Path 'dist/TwitchGhostOverlay-Python' -DestinationPath 'TwitchGhostOverlay-Python-Legacy-win64.zip' -Force
+          Compress-Archive -Path 'dist/TwitchGhostOverlay-Python' -DestinationPath 'TwitchGhostOverlay-${{ github.ref_name }}-Python-Legacy-win64.zip' -Force
 
       - name: Verify archives
         shell: pwsh
         run: |
-          $rust = Get-Item 'TwitchGhostOverlay-Rust-Recommended-win64.zip'
-          $python = Get-Item 'TwitchGhostOverlay-Python-Legacy-win64.zip'
+          $rust = Get-Item 'TwitchGhostOverlay-${{ github.ref_name }}-Rust-Recommended-win64.zip'
+          $python = Get-Item 'TwitchGhostOverlay-${{ github.ref_name }}-Python-Legacy-win64.zip'
           if ($rust.Length -lt 100000) { throw "Rust archive is too small: $($rust.Length) bytes" }
           if ($python.Length -lt 100000) { throw "Python archive is too small: $($python.Length) bytes" }
-          Get-Item 'TwitchGhostOverlay-Rust-Recommended-win64.zip', 'TwitchGhostOverlay-Python-Legacy-win64.zip' | Select-Object Name, Length
+          Get-Item 'TwitchGhostOverlay-${{ github.ref_name }}-Rust-Recommended-win64.zip', 'TwitchGhostOverlay-${{ github.ref_name }}-Python-Legacy-win64.zip' | Select-Object Name, Length
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            TwitchGhostOverlay-Rust-Recommended-win64.zip
-            TwitchGhostOverlay-Python-Legacy-win64.zip
+            TwitchGhostOverlay-${{ github.ref_name }}-Rust-Recommended-win64.zip
+            TwitchGhostOverlay-${{ github.ref_name }}-Python-Legacy-win64.zip
           generate_release_notes: true
           fail_on_unmatched_files: true

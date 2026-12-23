@@ -75,7 +75,7 @@ def _lazy_import_pystray():
 
 # ==================== ИНФОРМАЦИЯ О ПРОГРАММЕ ====================
 APP_NAME = "Twitch Ghost Overlay"
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.1.2"
 APP_AUTHOR = "Tailogs"
 APP_YEAR = "2026"
 APP_DESCRIPTION = "Overlay for Twitch chat with filters and highlights"
@@ -3621,6 +3621,7 @@ class ControlPanel:
         self.window = None
         self.log_text = None
         self.sliders = {}
+        self.stats_labels = {}
         self.is_open = False
         self.max_log_lines = 500
         self.app_state = app_state if app_state is not None else load_app_state()
@@ -3811,21 +3812,28 @@ class ControlPanel:
             self._build_status_bar()
             self._notebook = ttk.Notebook(self.window)
             self._notebook.pack(fill=tk.BOTH, expand=True, padx=8, pady=(0, 8))
-            for tab_key, builder in [
+            self._tab_builders = [
                 ("tab_connection", self._build_connection_tab),
                 ("tab_logs", self._build_log_tab),
                 ("tab_settings", self._build_settings_tab),
                 ("tab_filters", self._build_filters_tab),
                 ("tab_stats", self._build_stats_tab),
                 ("tab_alerts", self._build_alerts_tab),
-            ]:
+            ]
+            self._tab_frames = {}
+            self._tab_built = {}
+            for tab_key, _builder in self._tab_builders:
                 frame = tk.Frame(self._notebook, bg='#1e1e1e')
                 self._notebook.add(frame, text=t(tab_key))
-                builder(frame)
+                self._tab_frames[tab_key] = frame
+                self._tab_built[tab_key] = False
+            # Build only the initially active tab; secondary tabs are built on click.
+            self._ensure_tab_built(0)
 
-            def on_tab_change(event):
+            def on_tab_change(event=None):
                 try:
                     idx = self._notebook.index(self._notebook.select())
+                    self._ensure_tab_built(idx)
                     # индекс 2 = вкладка настроек (для показа рамок)
                     self.overlay.set_settings_mode(idx == 2)
                 except Exception:
@@ -3833,6 +3841,19 @@ class ControlPanel:
             self._notebook.bind('<<NotebookTabChanged>>', on_tab_change)
         except Exception as e:
             log_to_gui(f"_build_all error: {e}", "ERROR")
+
+    def _ensure_tab_built(self, idx):
+        """Create widgets for a hidden tab on first selection (lazy construction)."""
+        try:
+            if idx < 0 or idx >= len(self._tab_builders):
+                return
+            tab_key, builder = self._tab_builders[idx]
+            if self._tab_built.get(tab_key):
+                return
+            builder(self._tab_frames[tab_key])
+            self._tab_built[tab_key] = True
+        except Exception as e:
+            log_to_gui(f"_ensure_tab_built error: {e}", "ERROR")
 
     def _rebuild_ui(self):
         try:
