@@ -19,6 +19,17 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
+
+/// Dark elevated card used throughout the control panel tabs (#161B26, 1px #262D3D, radius 10).
+fn elevated_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
+    egui::Frame::default()
+        .fill(Color32::from_rgb(22, 27, 38))
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 45, 61)))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(16, 14))
+        .show(ui, add_contents)
+}
+
 fn control_viewport() -> ViewportId {
     ViewportId::from_hash_of("twitch_ghost_control")
 }
@@ -396,7 +407,7 @@ impl eframe::App for OverlayApp {
             .animation_ticker
             .store(overlay_visible && overlay_has_animated_emotes, Ordering::Relaxed);
         if overlay_visible && overlay_has_animated_emotes {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         // Keep the click-through state in sync even when the user toggles it
@@ -570,29 +581,165 @@ impl ControlUi {
         self.sync_alert_fields();
         self.maybe_auto_save(handle);
 
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Connection, tr(language, "tab_connection"));
-            ui.selectable_value(&mut self.tab, Tab::Logs, tr(language, "tab_logs"));
-            ui.selectable_value(&mut self.tab, Tab::Settings, tr(language, "tab_settings"));
-            ui.selectable_value(&mut self.tab, Tab::Statistics, tr(language, "tab_stats"));
-            ui.selectable_value(&mut self.tab, Tab::Alerts, tr(language, "tab_alerts"));
-            ui.selectable_value(&mut self.tab, Tab::Filters, tr(language, "tab_filters"));
+        // Modern dark header: app icon, title + version, developer credit, live status pill.
+        let (status_text, status_bg, status_fg) = {
+            let state = handle.state();
+            if state.connection.connected {
+                let channel = state.connection.channel.as_deref().unwrap_or("");
+                (
+                    if channel.is_empty() {
+                        tr(language, "status_connected").to_owned()
+                    } else {
+                        format!("#{} \u{2022} {}", channel, tr(language, "status_connected"))
+                    },
+                    Color32::from_rgba_unmultiplied(20, 83, 45, 230),
+                    Color32::from_rgb(74, 222, 128),
+                )
+            } else if state.connection.connecting {
+                (
+                    tr(language, "status_connecting").to_owned(),
+                    Color32::from_rgba_unmultiplied(92, 68, 12, 230),
+                    Color32::from_rgb(250, 204, 21),
+                )
+            } else {
+                (
+                    tr(language, "status_disconnected").to_owned(),
+                    Color32::from_rgba_unmultiplied(38, 45, 61, 230),
+                    Color32::from_rgb(148, 163, 184),
+                )
+            }
+        };
+        egui::Frame::default()
+            .fill(Color32::from_rgb(14, 18, 28))
+            .corner_radius(10.0)
+            .inner_margin(egui::Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    // App icon badge
+                    egui::Frame::default()
+                        .fill(Color32::from_rgb(145, 70, 255))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("\u{1F47B}").size(20.0));
+                        });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new(tr(language, "app_title"))
+                                .size(17.0)
+                                .strong()
+                                .color(Color32::from_rgb(241, 245, 249)),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "v{} \u{2022} {}",
+                                env!("CARGO_PKG_VERSION"),
+                                tr(language, "developer")
+                            ))
+                            .size(11.0)
+                            .color(Color32::from_rgb(148, 163, 184)),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        egui::Frame::default()
+                            .fill(status_bg)
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(status_text)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(status_fg),
+                                );
+                            });
+                    });
+                });
+            });
+        ui.add_space(10.0);
+
+        // Segmented tab bar with generous padding.
+        let tabs = [
+            (Tab::Connection, tr(language, "tab_connection")),
+            (Tab::Logs, tr(language, "tab_logs")),
+            (Tab::Settings, tr(language, "tab_settings")),
+            (Tab::Filters, tr(language, "tab_filters")),
+            (Tab::Statistics, tr(language, "tab_stats")),
+            (Tab::Alerts, tr(language, "tab_alerts")),
+        ];
+        egui::Frame::default()
+            .fill(Color32::from_rgb(15, 20, 31))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 45, 61)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(4, 3))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
+                    for (tab, label) in tabs {
+                        let active = self.tab == tab;
+                        let button = egui::Button::new(
+                            RichText::new(label)
+                                .size(12.5)
+                                .color(if active {
+                                    Color32::from_rgb(241, 245, 249)
+                                } else {
+                                    Color32::from_rgb(148, 163, 184)
+                                })
+                                .strong(),
+                        )
+                        .fill(if active {
+                            Color32::from_rgb(38, 45, 61)
+                        } else {
+                            Color32::TRANSPARENT
+                        })
+                        .corner_radius(6.0)
+                        .min_size(egui::vec2(0.0, 28.0));
+                        if ui.add(button).clicked() {
+                            self.tab = tab;
+                        }
+                    }
+                });
+            });
+        ui.add_space(10.0);
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            elevated_card(ui, |ui| match self.tab {
+                Tab::Connection => self.connection_tab(ui, handle, language),
+                Tab::Logs => self.logs_tab(ui, handle, language),
+                Tab::Settings => self.settings_tab(ui, handle, language),
+                Tab::Statistics => self.stats_tab(ui, handle, language),
+                Tab::Alerts => self.alerts_tab(ui, handle, language),
+                Tab::Filters => self.filters_tab(ui, handle, language),
+            });
+            ui.add_space(10.0);
+            if self.tab == Tab::Connection {
+                elevated_card(ui, |ui| self.tips_card(ui, language));
+            }
+            ui.add_space(6.0);
         });
-        ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-            Tab::Connection => self.connection_tab(ui, handle, language),
-            Tab::Logs => self.logs_tab(ui, handle, language),
-            Tab::Settings => self.settings_tab(ui, handle, language),
-            Tab::Statistics => self.stats_tab(ui, handle, language),
-            Tab::Alerts => self.alerts_tab(ui, handle, language),
-            Tab::Filters => self.filters_tab(ui, handle, language),
-        });
-        ui.separator();
         if let Some((text, when)) = &self.status {
             if when.elapsed() < Duration::from_secs(5) {
                 ui.label(RichText::new(text.clone()).color(Color32::from_rgb(120, 255, 180)));
             }
         }
+    }
+
+    fn tips_card(&mut self, ui: &mut Ui, language: Lang) {
+        ui.label(
+            RichText::new(format!("\u{1F4A1} {}", tr(language, "tips_title")))
+                .size(14.0)
+                .strong()
+                .color(Color32::from_rgb(241, 245, 249)),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(tr(language, "tips_lines"))
+                .size(12.0)
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
     }
 
     fn connection_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {

@@ -194,7 +194,7 @@ fn run_animation_ticker(handle: AppHandle) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     while !handle.is_shutting_down() {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(33));
         if handle.is_shutting_down() || !handle.animation_ticker.load(Ordering::Relaxed) {
             continue;
         }

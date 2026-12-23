@@ -11,15 +11,13 @@ use std::io::Cursor;
 use std::time::{Duration, Instant};
 
 enum OverlayEntry {
-    Chat(ChatMessage),
+    Chat {
+        message: ChatMessage,
+        translation: Option<String>,
+    },
     System {
         text: String,
         style: SystemStyle,
-    },
-    Translation {
-        original: String,
-        translated: String,
-        name_color: String,
     },
 }
 
@@ -60,7 +58,7 @@ impl OverlayView {
     pub fn has_animated_emotes(&self) -> bool {
         // True only when an animated emote is referenced by a currently visible chat message.
         for entry in &self.entries {
-            if let OverlayEntry::Chat(msg) = entry {
+            if let OverlayEntry::Chat { message: msg, .. } = entry {
                 for (_, _, id) in &msg.emotes {
                     if let Some(anim) = self.emotes.get(id) {
                         if anim.frames.len() > 1 {
@@ -82,24 +80,24 @@ impl OverlayView {
     ) {
         match event {
             UiEvent::Chat(message) => {
-                self.entries.push(OverlayEntry::Chat(message));
+                self.entries.push(OverlayEntry::Chat { message, translation: None });
                 self.trim(max_messages);
             }
             UiEvent::System { text, style } => {
                 self.entries.push(OverlayEntry::System { text, style });
                 self.trim(max_messages);
             }
-            UiEvent::Translation {
-                original,
-                translated,
-                name_color,
-            } => {
-                self.entries.push(OverlayEntry::Translation {
-                    original,
-                    translated,
-                    name_color,
-                });
-                self.trim(max_messages);
+            UiEvent::Translation { original, translated, .. } => {
+                // Attach translation to its chat card; never render as a separate message.
+                let needle = original.trim();
+                for entry in self.entries.iter_mut().rev() {
+                    if let OverlayEntry::Chat { message, translation } = entry {
+                        if message.text.trim() == needle || message.text.trim().ends_with(needle) {
+                            *translation = Some(translated);
+                            break;
+                        }
+                    }
+                }
             }
             UiEvent::Clear => {
                 self.entries.clear();
@@ -107,7 +105,7 @@ impl OverlayView {
             }
             UiEvent::Delete { id } => {
                 self.entries.retain(|entry| match entry {
-                    OverlayEntry::Chat(message) => message.id.as_deref() != Some(id.as_str()),
+                    OverlayEntry::Chat { message, .. } => message.id.as_deref() != Some(id.as_str()),
                     _ => true,
                 });
             }
@@ -168,138 +166,178 @@ impl OverlayView {
         }
 
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
-        let text_color = hex_color(&config.text_color, Color32::WHITE);
+        // Dark rounded card with a slight transparency so the game stays visible.
+        let card_alpha = (config.opacity.clamp(0.3, 1.0) * 230.0).round() as u8;
+        let card_bg = Color32::from_rgba_unmultiplied(15, 18, 25, card_alpha);
+        let card_border = Color32::from_rgba_unmultiplied(38, 45, 61, card_alpha);
 
-        // Inner padding prevents text from touching/clipping at window edges.
+        // Inner padding prevents cards from touching/clipping at window edges.
         let content_rect = rect.shrink2(egui::vec2(12.0, 8.0));
-        let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-        content_ui.set_clip_rect(content_rect);
-        // Bottom-up layout keeps newest messages pinned to the bottom and prevents
-        // wrapped/translation lines from being clipped by fixed line-height math.
-        content_ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            ui.set_width(content_rect.width());
-            for entry in self.entries.iter().rev() {
-                // Stop rendering once we are above the visible area.
-                if ui.available_height() <= 0.0 {
-                    break;
-                }
-                match entry {
-                    OverlayEntry::Chat(message) => {
-                        self.draw_chat(ui, message, config, font.clone(), text_color);
-                    }
-                    OverlayEntry::System { text, style } => {
-                        let (icon, color, tint) = style.visuals();
-                        let color = hex_color(color, Color32::WHITE);
-                        if style.is_framed() {
-                            let tint = tint.unwrap_or("#101010");
-                            let tint = hex_color(tint, Color32::from_gray(16));
-                            let row = ui.available_rect_before_wrap();
-                            let row_height = ui.text_style_height(&egui::TextStyle::Body).max(font.size + 6.0);
-                            let row = egui::Rect::from_min_size(
-                                egui::pos2(row.min.x, row.max.y - row_height - 2.0),
-                                egui::vec2(row.width(), row_height + 2.0),
+        // Top-down cards pinned to the bottom via stick_to_bottom: the newest
+        // message always sits at the bottom and wrapped/translation lines can
+        // never overlap or be clipped by fixed line-height math.
+        egui::ScrollArea::vertical()
+            .stick_to_bottom(true)
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                ui.set_width(content_rect.width());
+                ui.set_clip_rect(content_rect);
+                for entry in &self.entries {
+                    match entry {
+                        OverlayEntry::Chat { message, translation } => {
+                            self.draw_chat_card(
+                                ui,
+                                message,
+                                translation.as_deref(),
+                                config,
+                                font.clone(),
+                                card_bg,
+                                card_border,
                             );
-                            ui.painter().rect_filled(row, 3.0, tint);
                         }
-                        ui.label(
-                            RichText::new(format!("{} {}", icon, text))
-                                .font(font.clone())
-                                .color(color),
-                        );
-                    }
-                    OverlayEntry::Translation {
-                        original,
-                        translated,
-                        name_color,
-                    } => {
-                        let name_color = readable_name_color(hex_color(
-                            name_color,
-                            Color32::from_rgb(180, 140, 255),
-                        ));
-                        let tr_color = hex_color(
-                            &config.translation_color,
-                            Color32::from_rgb(68, 221, 255),
-                        );
-                        let same = translated.trim() == original.trim() || translated.trim().is_empty();
-                        // Bottom-up layout: add translation first (rendered lower), then original above it.
-                        // This guarantees no overlap and includes both heights in layout.
-                        if !same {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(translated.clone())
-                                        .font(font.clone())
-                                        .color(tr_color),
-                                )
-                                .wrap(),
-                            );
-                            ui.add_space(2.0);
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if same { original.clone() } else { format!("{}  ->", original) })
+                        OverlayEntry::System { text, style } => {
+                            let (icon, color, tint) = style.visuals();
+                            let color = hex_color(color, Color32::WHITE);
+                            if style.is_framed() {
+                                let tint = tint.unwrap_or("#101010");
+                                let tint = hex_color(tint, Color32::from_gray(16));
+                                let row = ui.available_rect_before_wrap();
+                                let row_height = ui.text_style_height(&egui::TextStyle::Body).max(font.size + 6.0);
+                                let row = egui::Rect::from_min_size(
+                                    egui::pos2(row.min.x, row.min.y),
+                                    egui::vec2(row.width(), row_height + 2.0),
+                                );
+                                ui.painter().rect_filled(row, 3.0, tint);
+                            }
+                            ui.label(
+                                RichText::new(format!("{} {}", icon, text))
                                     .font(font.clone())
-                                    .color(name_color),
-                            )
-                            .wrap(),
-                        );
+                                    .color(color),
+                            );
+                        }
                     }
+                    // 6px vertical gap between message cards.
+                    ui.add_space(6.0);
                 }
-                ui.add_space(2.0);
-            }
-        });
+            });
 
         self.draw_alert(ui, config, alerts);
     }
 
-    fn draw_chat(
+    /// Sleek dark chat card: username pill + role badges on top, clean message
+    /// text with inline emotes below, optional muted translation line inside.
+    fn draw_chat_card(
         &self,
         ui: &mut Ui,
         message: &ChatMessage,
+        translation: Option<&str>,
         config: &OverlayConfig,
         font: FontId,
-        text_color: Color32,
+        card_bg: Color32,
+        card_border: Color32,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if config.show_timestamps && !message.timestamp.is_empty() {
-                ui.label(
-                    RichText::new(format!("[{}]", message.timestamp))
-                        .font(font.clone())
-                        .color(Color32::from_gray(130)),
-                );
-            }
-            if let Some(badge) = message.badge.as_deref() {
-                ui.label(RichText::new(badge.to_owned()).font(font.clone()));
-            }
-            let name_color = readable_name_color(hex_color(
-                &message.name_color,
-                Color32::from_rgb(180, 140, 255),
-            ));
-            // No white/opaque background fill and no blur/shadow behind usernames.
-            ui.label(
-                RichText::new(format!("{}:", message.display_name))
-                    .font(font.clone())
-                    .color(name_color),
-            );
+        egui::Frame::default()
+            .fill(card_bg)
+            .stroke(egui::Stroke::new(1.0_f32, card_border))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0;
 
-            let body_color = if message.is_highlighted {
-                hex_color(&config.translation_color, Color32::YELLOW)
-            } else {
-                text_color
-            };
-            self.draw_message_text(ui, message, config, font.clone(), body_color);
+                    // Top row: timestamp, crisp role badges, colored username pill.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if config.show_timestamps && !message.timestamp.is_empty() {
+                            let mut ts_font = font.clone();
+                            ts_font.size = (font.size * 0.85).max(8.0);
+                            ui.label(
+                                RichText::new(format!("[{}]", message.timestamp))
+                                    .font(ts_font)
+                                    .color(Color32::from_rgb(130, 140, 160)),
+                            );
+                        }
+                        let name_color = readable_name_color(hex_color(
+                            &message.name_color,
+                            Color32::from_rgb(180, 140, 255),
+                        ));
+                        if let Some(badge) = message.badge.as_deref() {
+                            let (label, color) = role_badge(badge);
+                            self.draw_pill(ui, label, color, font.clone(), (font.size * 0.78).max(9.0));
+                        }
+                        self.draw_pill(ui, &message.display_name, name_color, font.clone(), font.size);
+                    });
 
-            if let Some(response) = &message.command_response {
-                ui.label(
-                    RichText::new(response.clone())
-                        .font(font.clone())
-                        .color(Color32::from_rgb(255, 210, 120)),
-                );
-            }
-        });
+                    // Message row: clean white text with inline emotes aligned to center.
+                    let body_color = if message.is_highlighted {
+                        hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71))
+                    } else {
+                        Color32::from_rgb(241, 245, 249) // #F1F5F9
+                    };
+                    ui.with_layout(
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                        |ui| {
+                        ui.spacing_mut().item_spacing.x = 3.0;
+                        self.draw_message_text(ui, message, config, font.clone(), body_color);
+                        if let Some(response) = &message.command_response {
+                            ui.label(
+                                RichText::new(response.clone())
+                                    .font(font.clone())
+                                    .color(Color32::from_rgb(255, 210, 120)),
+                            );
+                        }
+                        });
+
+                    // Translation row: muted italic line inside the same card, never overlapping.
+                    if let Some(translated) = translation {
+                        let trimmed = translated.trim();
+                        let unique = !trimmed.is_empty() && trimmed != message.text.trim();
+                        if unique {
+                            let tr_color = hex_color(
+                                &config.translation_color,
+                                Color32::from_rgb(147, 197, 253), // #93C5FD
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(translated)
+                                        .font(font.clone())
+                                        .color(tr_color)
+                                        .italics(),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    }
+                });
+            });
         // Censored ranges are already rendered as block characters by the
         // sanitizer; the metadata is kept for future per-fragment styling.
         let _ = &message.censored;
+    }
+
+    fn draw_pill(
+        &self,
+        ui: &mut Ui,
+        text: &str,
+        bg: Color32,
+        mut font: FontId,
+        size: f32,
+    ) {
+        font.size = size.max(9.0);
+        let luminance = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
+        let fg = if luminance < 140.0 {
+            Color32::WHITE
+        } else {
+            Color32::from_rgb(26, 26, 26)
+        };
+        egui::Frame::default()
+            .fill(bg)
+            .corner_radius(4.0)
+            .inner_margin(egui::Margin::symmetric(5, 1))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text.to_owned()).font(font).color(fg).strong());
+            });
     }
 
     fn draw_message_text(
@@ -498,14 +536,19 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
 }
 
 /// Delay in milliseconds from an `image` crate `Delay` (numerator/denominator is already ms).
+/// Missing or tiny delays become ~50ms (20 FPS) instead of stalling at 500ms+.
 fn frame_delay_ms(delay: image::Delay) -> u64 {
     let (numer, denom) = delay.numer_denom_ms();
     let ms = if denom == 0 {
-        100
+        0
     } else {
         ((numer as u64 * 1000) + (denom as u64 / 2)) / denom as u64
     };
-    ms.clamp(20, 1000)
+    if ms < 20 {
+        50
+    } else {
+        ms.clamp(40, 500)
+    }
 }
 
 /// Global elapsed clock -> (frame index, remaining ms in that frame).
@@ -543,6 +586,17 @@ fn next_emote_delay(anim: &EmoteAnim) -> Option<Duration> {
 fn program_start() -> Instant {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     *START.get_or_init(Instant::now)
+}
+
+/// Map Twitch role badge strings to crisp colored role pills.
+fn role_badge(badge: &str) -> (&'static str, Color32) {
+    match badge {
+        "[LIVE]" | "LIVE" | "STREAMER" => ("LIVE", Color32::from_rgb(255, 75, 75)),
+        "[MOD]" | "MOD" => ("MOD", Color32::from_rgb(0, 173, 3)),
+        "[VIP]" | "VIP" => ("VIP", Color32::from_rgb(224, 5, 185)),
+        "[SUB]" | "SUB" => ("SUB", Color32::from_rgb(145, 70, 255)),
+        _ => ("MOD", Color32::from_rgb(90, 100, 120)),
+    }
 }
 
 pub fn hex_color(value: &str, fallback: Color32) -> Color32 {

@@ -85,7 +85,12 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 handle.send_event(UiEvent::Alert { index, bytes });
             }
             ControlCommand::Translate { text, name_color } => {
-                let translated = translate(&text);
+                let language = handle.state().app.language.clone();
+                let translated = if should_translate(&text, &language) {
+                    translate(&text)
+                } else {
+                    text.clone()
+                };
                 if translated != text {
                     handle.send_event(UiEvent::Translation {
                         original: text,
@@ -147,6 +152,40 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
         Some(owned)
     } else {
         None
+    }
+}
+
+/// Strict translation gate ported from twitch_overlay.pyw:
+/// - strip emote codes / URLs / commands / mentions before counting letters,
+/// - ignore anything with fewer than 4 alphabetic letters,
+/// - translate only when the foreign-script letters are >= 4 and > 50% of all letters.
+pub fn should_translate(text: &str, language: &str) -> bool {
+    use std::sync::OnceLock;
+    static CLEAN_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = CLEAN_RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)\b(?:https?://|ftp://|www\.)[^\s]+|:[a-z0-9_]+:|!\w+|@\w+|\[[^\]]+\]",
+        )
+        .expect("valid translation cleanup regex")
+    });
+    let cleaned = re.replace_all(text, " ");
+    let mut latin = 0usize;
+    let mut cyrillic = 0usize;
+    for c in cleaned.chars() {
+        if c.is_ascii_alphabetic() {
+            latin += 1;
+        } else if matches!(c, '\u{400}'..='\u{4FF}') {
+            cyrillic += 1;
+        }
+    }
+    let total = latin + cyrillic;
+    if total < 4 {
+        return false;
+    }
+    if language.eq_ignore_ascii_case("ru") {
+        latin >= 4 && latin * 2 > total
+    } else {
+        cyrillic >= 4 && cyrillic * 2 > total
     }
 }
 

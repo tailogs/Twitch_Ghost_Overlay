@@ -3,7 +3,7 @@
 use crate::irc_parse::IrcLine;
 use crate::model::{AppHandle, ChatMessage, ControlCommand, SystemStyle, UiEvent};
 use crate::sanitize::{
-    censor_profanity, count_words, format_duration, has_highlight, has_mention,
+    censor_profanity, format_duration, has_highlight,
     is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
     sanitize_message, sanitize_username, valid_emote_id,
 };
@@ -150,13 +150,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     };
     let (processed, command_response) = process_chat_commands(&censored_text, language_ru);
     let needs_translation = auto_translate
-        && processed.chars().count() >= 2
-        && !processed.trim_start().starts_with('!')
-        && !processed.trim_start().starts_with('/')
-        && !has_mention(&processed)
-        && count_words(&processed) >= 2
         && !is_reply
-        && emotes.is_empty();
+        && crate::http::should_translate(&processed, &state.app.language);
 
     // Alerts are checked on the original text (before commands/censoring).
     let alerts_config = state.alerts.clone();

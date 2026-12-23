@@ -146,6 +146,12 @@ const EN: &[(&str, &str)] = &[
     ("ov_status_connecting", "Connecting..."),
     ("ov_status_disconnected", "Disconnected"),
     ("ov_status_failed", "Connection failed: {}"),
+    ("developer", "Developer: Tailogs"),
+    ("tips_title", "Tips"),
+    ("tips_lines", "\u{2022} To change channel \u{2014} disconnect and connect to a new one
+\u{2022} Overlay shows over any window (including borderless games)
+\u{2022} Mouse clicks pass through the overlay \u{2014} it won\u{2019}t block your game
+\u{2022} F8 = full restart (supervisor hotkey)"),
 ];
 
 const RU: &[(&str, &str)] = &[
@@ -277,6 +283,12 @@ const RU: &[(&str, &str)] = &[
     ("ov_status_connecting", "\u{041F}\u{043E}\u{0434}\u{043A}\u{043B}\u{044E}\u{0447}\u{0435}\u{043D}\u{0438}\u{0435}..."),
     ("ov_status_disconnected", "\u{041E}\u{0442}\u{043A}\u{043B}\u{044E}\u{0447}\u{0435}\u{043D}\u{043E}"),
     ("ov_status_failed", "\u{041E}\u{0448}\u{0438}\u{0431}\u{043A}\u{0430} \u{043F}\u{043E}\u{0434}\u{043A}\u{043B}\u{044E}\u{0447}\u{0435}\u{043D}\u{0438}\u{044F}: {}"),
+    ("developer", "Developer: Tailogs"),
+    ("tips_title", "\u{0421}\u{043E}\u{0432}\u{0435}\u{0442}\u{044B}"),
+    ("tips_lines", "\u{2022} \u{0427}\u{0442}\u{043E}\u{0431}\u{044B} \u{0441}\u{043C}\u{0435}\u{043D}\u{0438}\u{0442}\u{044C} \u{043A}\u{0430}\u{043D}\u{0430}\u{043B} \u{2014} \u{043E}\u{0442}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{0435}\u{0441}\u{044C} \u{0438} \u{043F}\u{043E}\u{0434}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{0435}\u{0441}\u{044C} \u{043A} \u{043D}\u{043E}\u{0432}\u{043E}\u{043C}\u{0443}
+\u{2022} \u{041E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{043F}\u{043E}\u{043A}\u{0430}\u{0437}\u{044B}\u{0432}\u{0430}\u{0435}\u{0442}\u{0441}\u{044F} \u{043F}\u{043E}\u{0432}\u{0435}\u{0440}\u{0445} \u{043B}\u{044E}\u{0431}\u{043E}\u{0433}\u{043E} \u{043E}\u{043A}\u{043D}\u{0430} (\u{0432}\u{043A}\u{043B}\u{044E}\u{0447}\u{0430}\u{044F} \u{0431}\u{0435}\u{0437}\u{0440}\u{0430}\u{043C}\u{043A}\u{0438}\u{0435} \u{0438}\u{0433}\u{0440}\u{044B})
+\u{2022} \u{041A}\u{043B}\u{0438}\u{043A}\u{0438} \u{043C}\u{044B}\u{0448}\u{0438} \u{043F}\u{0440}\u{043E}\u{0445}\u{043E}\u{0434}\u{044F}\u{0442} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{044C} \u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{044F}
+\u{2022} F8 = \u{043F}\u{043E}\u{043B}\u{043D}\u{044B}\u{0439} \u{043F}\u{0435}\u{0440}\u{0435}\u{0437}\u{0430}\u{043F}\u{0443}\u{0441}\u{043A}"),
 ];
 
 pub fn tr(language: Lang, key: &str) -> &'static str {
