@@ -1,13 +1,13 @@
 //! Translation of parsed IRC events into overlay messages.
 
 use crate::irc_parse::IrcLine;
-use crate::model::{AppHandle, ChatMessage, ControlCommand, SystemStyle, UiEvent};
+use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemStyle, UiEvent};
 use crate::sanitize::{
-    censor_profanity, format_duration, has_highlight,
+    censor_profanity, first_mention, format_duration, has_highlight,
     is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
     sanitize_message, sanitize_username, valid_emote_id,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_COLORS: &[&str] = &[
     "#FF6699", "#00FFAA", "#FFAA00", "#66CCFF", "#FF66CC", "#AAFF66",
@@ -29,6 +29,22 @@ fn clock_string() -> String {
 fn color_for_user(login: &str) -> String {
     let sum: u32 = login.bytes().map(u32::from).sum();
     DEFAULT_COLORS[(sum as usize) % DEFAULT_COLORS.len()].to_owned()
+}
+
+fn unescape_irc_tag(value: &str) -> String {
+    value.replace("\\s", " ").replace("\\:", ";").replace("\\\\", "\\")
+}
+
+fn truncate_snippet(value: &str, max_chars: usize) -> String {
+    let clean = value.replace('\n', " ").replace('\r', " ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        clean
+    } else {
+        let mut out: String = chars[..max_chars].iter().collect();
+        out.push('\u{2026}');
+        out
+    }
 }
 
 fn system(handle: &AppHandle, text: impl Into<String>, style: SystemStyle) {
@@ -124,6 +140,44 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let is_reply = !line.tag("reply-parent-user-login").is_empty()
         || !line.tag("reply-parent-msg-id").is_empty();
     let first_msg = line.tag("first-msg") == "1";
+
+    // Prefer IRCv3 reply tags, otherwise resolve the first `@mention` against
+    // the ring buffer of the last 100 parsed messages.
+    let reply_context = {
+        let parent_body = line.tag("reply-parent-msg-body");
+        let parent_name = line.tag("reply-parent-display-name");
+        if !parent_body.is_empty() {
+            let author = if parent_name.is_empty() {
+                line.tag("reply-parent-user-login")
+            } else {
+                parent_name
+            };
+            let snippet = unescape_irc_tag(parent_body);
+            if author.is_empty() || snippet.is_empty() {
+                None
+            } else {
+                Some(ReplyContext {
+                    author: author.to_owned(),
+                    snippet: truncate_snippet(&snippet, 90),
+                })
+            }
+        } else if let Some(mentioned) = first_mention(&line.trailing) {
+            let target = mentioned.to_ascii_lowercase();
+            state.recent_messages.iter().rev().find_map(|prev| {
+                let prev_login = prev.display_name.to_ascii_lowercase();
+                if prev_login == target {
+                    Some(ReplyContext {
+                        author: prev.display_name.clone(),
+                        snippet: truncate_snippet(&prev.text, 90),
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        }
+    };
 
     state.stats.record_message(
         &login,
@@ -225,7 +279,13 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         format!("{}: {}", display_name, censored_text),
     );
 
-    handle.send_event(UiEvent::Chat(ChatMessage {
+    let timestamp = clock_string();
+    let clip_slug = crate::links::extract_urls(&line.trailing)
+        .into_iter()
+        .find_map(|url| crate::links::parse_clip_slug(&url));
+    crate::links::record_urls(handle, &line.trailing, &display_name, &name_color, &timestamp);
+
+    let message = ChatMessage {
         id: line.tags.get("id").cloned(),
         display_name,
         text: processed,
@@ -233,10 +293,21 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         badge,
         emotes,
         is_highlighted,
-        timestamp: clock_string(),
+        timestamp,
         command_response,
         censored: censored_ranges,
-    }));
+        reply_context,
+        clip_slug,
+        created_at: Instant::now(),
+        exiting_at: None,
+    };
+    if let Ok(mut state) = handle.state.lock() {
+        state.recent_messages.push_back(message.clone());
+        while state.recent_messages.len() > 100 {
+            state.recent_messages.pop_front();
+        }
+    }
+    handle.send_event(UiEvent::Chat(message));
 }
 
 pub fn usernotice(handle: &AppHandle, line: &IrcLine) {

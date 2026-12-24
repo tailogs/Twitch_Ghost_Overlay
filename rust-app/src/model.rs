@@ -1,10 +1,13 @@
 //! Shared types and handles connecting the IRC, UI, tray and HTTP tasks.
 
 use crate::config::{AlertsConfig, AppState, FiltersConfig, OverlayConfig};
+use crate::links::{DownloadState, SavedLink};
 use crate::log::LogBuffer;
 use crate::stats::Stats;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemStyle {
@@ -64,6 +67,13 @@ impl SystemStyle {
     }
 }
 
+/// Quoted parent message shown as a compact thread header above a replying card.
+#[derive(Debug, Clone)]
+pub struct ReplyContext {
+    pub author: String,
+    pub snippet: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
     pub id: Option<String>,
@@ -76,6 +86,14 @@ pub struct ChatMessage {
     pub timestamp: String,
     pub command_response: Option<String>,
     pub censored: Vec<(usize, usize)>,
+    /// Quoted context from IRC reply tags or a first `@mention` lookup.
+    pub reply_context: Option<ReplyContext>,
+    /// Clean Twitch clip slug if the message contains a clip URL.
+    pub clip_slug: Option<String>,
+    /// Creation time used for the selectable entry animation.
+    pub created_at: Instant,
+    /// Set when a message starts its exit animation.
+    pub exiting_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +131,18 @@ pub enum UiEvent {
         newer: bool,
         error: Option<String>,
     },
+    /// OpenGraph title / thumbnail resolved for a Twitch clip.
+    ClipPreview {
+        slug: String,
+        title: Option<String>,
+        thumbnail_url: Option<String>,
+        thumbnail_bytes: Option<Vec<u8>>,
+    },
+    /// Result of a direct clip `.mp4` download.
+    LinkDownload {
+        id: u64,
+        state: DownloadState,
+    },
     /// A fatal network condition that needs the UI to react (rare).
     Fatal(String),
 }
@@ -133,6 +163,14 @@ pub enum ControlCommand {
     FetchAlert {
         index: usize,
         url: String,
+    },
+    FetchClipPreview {
+        slug: String,
+    },
+    DownloadClip {
+        id: u64,
+        slug: String,
+        title: String,
     },
 }
 
@@ -166,7 +204,13 @@ pub struct SharedState {
     /// Keyword -> last time (epoch seconds) the alert fired.
     pub alert_last_fired: std::collections::HashMap<String, u64>,
     /// Seen message ids (bounded).
-    pub seen_ids: std::collections::VecDeque<String>,
+    pub seen_ids: VecDeque<String>,
+    /// Ring buffer of the last 100 parsed chat messages for `@mention` reply lookup.
+    pub recent_messages: VecDeque<ChatMessage>,
+    /// Last 30 chat links (newest at the back), mirrored to `links_history.jsonl`.
+    pub links: VecDeque<SavedLink>,
+    /// Monotonic id assigned to each saved link.
+    pub next_link_id: u64,
 }
 
 impl SharedState {
@@ -175,7 +219,9 @@ impl SharedState {
         app: AppState,
         filters: FiltersConfig,
         alerts: AlertsConfig,
+        links: VecDeque<SavedLink>,
     ) -> Self {
+        let next_link_id = links.back().map(|link| link.id.saturating_add(1)).unwrap_or(1);
         Self {
             overlay,
             app,
@@ -184,7 +230,10 @@ impl SharedState {
             stats: Stats::new(),
             connection: ConnectionState::default(),
             alert_last_fired: std::collections::HashMap::new(),
-            seen_ids: std::collections::VecDeque::with_capacity(1000),
+            seen_ids: VecDeque::with_capacity(1000),
+            recent_messages: VecDeque::with_capacity(100),
+            links,
+            next_link_id,
         }
     }
 

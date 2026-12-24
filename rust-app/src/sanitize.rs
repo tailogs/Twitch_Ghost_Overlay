@@ -271,6 +271,16 @@ pub fn has_mention(text: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// First `@username` mention (3-25 characters) in a message, case-preserved.
+pub fn first_mention(text: &str) -> Option<String> {
+    use std::sync::OnceLock;
+    static MENTION_LOOKUP_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let re = MENTION_LOOKUP_RE.get_or_init(|| Regex::new(r"@([a-zA-Z0-9_]{3,25})").ok()).as_ref()?;
+    re.captures(text)
+        .and_then(|caps| caps.get(1))
+        .map(|m| m.as_str().to_owned())
+}
+
 pub fn is_user_ignored(login: &str, ignored: &[String], auto_bots: bool) -> bool {
     if login.is_empty() {
         return false;

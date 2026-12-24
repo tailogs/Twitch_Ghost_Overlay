@@ -21,6 +21,8 @@ pub const LOG_FILE: &str = "app.log";
 pub const LOG_OLD_FILE: &str = "app.log.old";
 pub const STATS_DIR: &str = "chat_logs";
 pub const EMOTE_DIR: &str = "emote_cache";
+pub const LINKS_HISTORY_FILE: &str = "links_history.jsonl";
+pub const CLIPS_DIR: &str = "clips";
 
 /// Directory next to the running executable. Falls back to the current
 /// directory if the executable path cannot be determined.
@@ -112,6 +114,17 @@ impl OverlayConfig {
     }
 }
 
+/// Selectable message entry / exit animation style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnimationMode {
+    #[default]
+    SlideFade,
+    PopScale,
+    FadeOnly,
+    None,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -122,6 +135,8 @@ pub struct AppState {
     pub censor_enabled: bool,
     /// Persistent Dark/Light theme for control panel and overlay cards.
     pub dark_theme: bool,
+    /// Selectable message entry/exit animation style.
+    pub animation_mode: AnimationMode,
     /// Set after first successful layout/save so we don't re-apply default side-by-side placement.
     pub control_position_set: bool,
 }
@@ -135,6 +150,7 @@ impl Default for AppState {
             auto_translate: true,
             censor_enabled: true,
             dark_theme: true,
+            animation_mode: AnimationMode::default(),
             control_position_set: false,
         }
     }

@@ -15,6 +15,7 @@ mod i18n;
 mod irc;
 mod irc_handlers;
 mod irc_parse;
+mod links;
 mod log;
 mod model;
 mod overlay;
@@ -62,6 +63,7 @@ fn main() -> eframe::Result<()> {
             app_state,
             filters,
             alerts,
+            links::load_recent_links(),
         ))),
         logs: Arc::new(Mutex::new(log::LogBuffer::new())),
         ui_ctx: Arc::new(Mutex::new(None)),
@@ -177,6 +179,8 @@ fn run_network(
                 ControlCommand::Translate { .. }
                 | ControlCommand::FetchEmote { .. }
                 | ControlCommand::FetchAlert { .. }
+                | ControlCommand::FetchClipPreview { .. }
+                | ControlCommand::DownloadClip { .. }
                 | ControlCommand::CheckUpdates => http_tx.send(command).await,
             };
             if result.is_err() || stop {
