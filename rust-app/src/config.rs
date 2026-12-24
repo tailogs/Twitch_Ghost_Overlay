@@ -60,6 +60,10 @@ pub struct OverlayConfig {
     pub click_through: bool,
     pub overlay_visible: bool,
     pub animate_emotes: bool,
+    /// 30 FPS (power saving) by default; 60 FPS when false.
+    pub fps_30: bool,
+    /// Off by default: downscale emote textures to <=24px / 75% to cut GPU fill-rate.
+    pub high_quality_emotes: bool,
 }
 
 impl Default for OverlayConfig {
@@ -82,6 +86,8 @@ impl Default for OverlayConfig {
             click_through: true,
             overlay_visible: true,
             animate_emotes: true,
+            fps_30: true,
+            high_quality_emotes: false,
         }
     }
 }
@@ -98,7 +104,7 @@ impl OverlayConfig {
         if !self.opacity.is_finite() {
             self.opacity = 0.78;
         }
-        self.opacity = self.opacity.clamp(0.05, 1.0);
+        self.opacity = self.opacity.clamp(0.0, 1.0);
         self.font_size = self.font_size.clamp(6, 72);
         self.max_messages = self.max_messages.clamp(10, 500);
         self.emote_size = self.emote_size.clamp(14, 48);

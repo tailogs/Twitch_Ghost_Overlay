@@ -206,6 +206,7 @@ pub struct OverlayApp {
     last_opacity: f32,
     last_click_through: bool,
     last_overlay_visible: bool,
+    last_topmost_assert: Instant,
     control_position_initialized: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
@@ -247,6 +248,7 @@ impl OverlayApp {
             last_opacity: opacity,
             last_click_through: overlay.click_through,
             last_overlay_visible: overlay.overlay_visible,
+            last_topmost_assert: Instant::now(),
             control_position_initialized,
             #[cfg(windows)]
             hwnd: None,
@@ -432,13 +434,15 @@ impl OverlayApp {
         // "Hidden" overlay is rendered as a tiny transparent offscreen passthrough window.
         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
 
+        // Window-level alpha stays 255 while visible: individual card backdrops
+        // own their >=200 alpha so 0% global background never hides chat text.
         let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
             (
                 config.x,
                 config.y,
                 config.width.max(crate::config::MIN_OVERLAY_WIDTH),
                 config.height.max(100),
-                config.opacity,
+                1.0,
                 click_through,
             )
         } else {
@@ -480,12 +484,17 @@ impl OverlayApp {
             self.last_overlay_visible = overlay_visible;
         }
 
-        // Re-apply Win32 styles every frame while passthrough is active.
-        // winit/eframe may reset extended window styles during updates.
+        // Re-apply Win32 styles every frame while passthrough is active, and
+        // gently re-assert topmost every 2s so stubborn games cannot cover us.
+        // Uses only SetWindowPos (no hooks / OpenProcess): anti-cheat safe.
         #[cfg(windows)]
-        if apply_passthrough {
-            if let Some(hwnd) = self.hwnd {
+        if let Some(hwnd) = self.hwnd {
+            if apply_passthrough {
                 set_click_through(hwnd, true);
+            }
+            if overlay_visible && self.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
+                self.last_topmost_assert = Instant::now();
+                assert_topmost(hwnd);
             }
         }
 
@@ -598,23 +607,29 @@ impl eframe::App for OverlayApp {
             });
         }
 
-        // Smart repaint scheduler: 60 FPS only during an active 220ms transition,
-        // exact frame deadline for visible animated emotes, and zero timer repaints
-        // when idle (background threads request repaints on real events).
-        let transitioning = overlay_visible && self.overlay_view.is_animating(animation_mode);
-        let emote_wait = if overlay_visible && animate_emotes {
+        // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
+        // during transitions and visible animated emotes, and zero timer
+        // repaints when the overlay is hidden, empty or static.
+        let fps_30 = {
+            let state = self.handle.state();
+            state.overlay.fps_30
+        };
+        let min_frame = Duration::from_millis(if fps_30 { 33 } else { 16 });
+        let active = overlay_visible && !self.overlay_view.is_empty();
+        let transitioning = active && self.overlay_view.is_animating(animation_mode);
+        let emote_wait = if active && animate_emotes {
             self.overlay_view.next_emote_repaint()
         } else {
             None
         };
         self.handle.animation_ticker.store(
-            overlay_visible && (transitioning || emote_wait.is_some()),
+            transitioning || emote_wait.is_some(),
             Ordering::Relaxed,
         );
         if transitioning {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint_after(min_frame);
         } else if let Some(wait) = emote_wait {
-            ctx.request_repaint_after(wait.max(Duration::from_millis(16)));
+            ctx.request_repaint_after(wait.max(min_frame));
         }
     }
 
@@ -1239,6 +1254,18 @@ impl ControlUi {
         });
         ui.separator();
 
+        // Cap overlay/emote repaints at 30 FPS by default to cut CPU/GPU load.
+        ui.horizontal(|ui| {
+            ui.label(tr(language, "fps_30"));
+            ui.selectable_value(&mut self.draft.overlay.fps_30, true, "30 FPS");
+            ui.selectable_value(&mut self.draft.overlay.fps_30, false, "60 FPS");
+        });
+        ui.checkbox(
+            &mut self.draft.overlay.high_quality_emotes,
+            tr(language, "high_quality_emotes"),
+        );
+        ui.separator();
+
         ui.collapsing(tr(language, "position"), |ui| {
             integer_field(ui, &tr(language, "x").to_owned(), &mut self.draft.overlay.x);
             integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
@@ -1262,7 +1289,7 @@ impl ControlUi {
         });
         ui.collapsing(tr(language, "appearance"), |ui| {
             ui.add(
-                egui::Slider::new(&mut self.draft.overlay.opacity, 0.05..=1.0)
+                egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0)
                     .text(tr(language, "opacity")),
             );
             ui.add(
@@ -1619,10 +1646,11 @@ fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
-        norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes
+        norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
+        o.fps_30, o.high_quality_emotes
     ));
     let a = &draft.app;
     parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode));
@@ -1693,6 +1721,8 @@ fn configure_fonts(ctx: &Context) {
         // Symbol/emoji fallbacks (full Unicode emoji coverage where available).
         ("seguiemj", "C:\\Windows\\Fonts\\seguiemj.ttf"),
         ("seguisym", "C:\\Windows\\Fonts\\seguisym.ttf"),
+        ("segoeuib", "C:\\Windows\\Fonts\\segoeuib.ttf"),
+        ("arialbd", "C:\\Windows\\Fonts\\arialbd.ttf"),
     ];
 
     let mut installed = Vec::new();
@@ -1711,7 +1741,7 @@ fn configure_fonts(ctx: &Context) {
         // Text fonts first, emoji/symbol fonts as fallbacks.
         let text_fonts: Vec<String> = installed
             .iter()
-            .filter(|k| !matches!(k.as_str(), "seguiemj" | "seguisym"))
+            .filter(|k| !matches!(k.as_str(), "seguiemj" | "seguisym" | "segoeuib" | "arialbd"))
             .cloned()
             .collect();
         let emoji_fonts: Vec<String> = installed
@@ -1734,6 +1764,18 @@ fn configure_fonts(ctx: &Context) {
             if !monospace.iter().any(|v| v == key) {
                 monospace.push(key.clone());
             }
+        }
+        let bold_names: Vec<String> = ["segoeuib", "arialbd"]
+            .iter()
+            .filter(|k| installed.iter().any(|v| v == *k))
+            .map(|k| (*k).to_owned())
+            .collect();
+        if !bold_names.is_empty() {
+            let mut named = bold_names;
+            named.extend(text_fonts.iter().cloned());
+            fonts
+                .families
+                .insert(FontFamily::Name("overlay_bold".into()), named);
         }
         ctx.set_fonts(fonts);
     }
@@ -1811,11 +1853,34 @@ fn set_click_through(hwnd: isize, enabled: bool) {
 #[cfg(not(windows))]
 fn set_click_through(_hwnd: isize, _enabled: bool) {}
 
+/// Lightweight anti-cheat-safe topmost re-assertion (no hooks, no OpenProcess).
+#[cfg(windows)]
+fn assert_topmost(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    unsafe {
+        SetWindowPos(
+            hwnd as HWND,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn assert_topmost(_hwnd: isize) {}
+
 #[cfg(windows)]
 fn set_window_alpha(hwnd: isize, opacity: f32) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetLayeredWindowAttributes, LWA_ALPHA};
-    let alpha = (opacity.clamp(0.05, 1.0) * 255.0) as u8;
+    let alpha = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
     unsafe {
         SetLayeredWindowAttributes(hwnd as HWND, 0, alpha, LWA_ALPHA);
     }

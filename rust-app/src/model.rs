@@ -88,6 +88,8 @@ pub struct ChatMessage {
     pub censored: Vec<(usize, usize)>,
     /// Quoted context from IRC reply tags or a first `@mention` lookup.
     pub reply_context: Option<ReplyContext>,
+    /// True for known chat bots or messages with promo links (amber accent card).
+    pub is_bot: bool,
     /// Clean Twitch clip slug if the message contains a clip URL.
     pub clip_slug: Option<String>,
     /// Creation time used for the selectable entry animation.
@@ -257,6 +259,8 @@ pub struct AppHandle {
     pub click_through: Arc<AtomicBool>,
     /// Set by the UI when visible animated emotes need continuous repaint ticks.
     pub animation_ticker: Arc<AtomicBool>,
+    /// Set when batchable chat events are waiting for the 16ms coalescing window.
+    pub batch_pending: Arc<AtomicBool>,
     pub events: tokio::sync::mpsc::Sender<UiEvent>,
     pub commands: tokio::sync::mpsc::Sender<ControlCommand>,
     pub tray_actions: std::sync::mpsc::Sender<TrayAction>,
@@ -325,10 +329,19 @@ impl AppHandle {
                 state.connection.channel = channel.clone();
             }
         }
+        let batchable = matches!(
+            event,
+            UiEvent::Chat(_) | UiEvent::System { .. } | UiEvent::Translation { .. }
+        );
         if let Err(error) = self.events.try_send(event) {
             tracing::warn!(error = %error, "UI event queue full, dropping event");
         }
-        self.repaint_all();
+        if batchable {
+            // Coalesce bursts of IRC messages into at most one repaint per 16ms.
+            self.batch_pending.store(true, Ordering::Release);
+        } else {
+            self.repaint_all();
+        }
     }
 
     pub fn send_command(&self, command: ControlCommand) {

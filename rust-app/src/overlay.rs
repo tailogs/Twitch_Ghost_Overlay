@@ -5,7 +5,7 @@ use crate::i18n::{fmt, tr, Lang};
 use crate::model::{ChatMessage, SystemStyle, UiEvent};
 use egui::load::SizedTexture;
 use egui::{
-    Color32, Context, FontId, Image, RichText, TextWrapMode, TextureHandle, TextureOptions, Ui,
+    Color32, Context, FontId, Image, RichText, TextureHandle, TextureOptions, Ui,
 };
 use image::{AnimationDecoder, GenericImageView};
 use std::collections::HashMap;
@@ -16,6 +16,67 @@ const ENTER_SLIDE_MS: u64 = 220;
 const ENTER_POP_MS: u64 = 200;
 const CARD_MAX_WIDTH: f32 = 340.0;
 const REPLY_INDENT: f32 = 16.0;
+const EMOTE_BYTES_LIMIT: usize = 300;
+
+/// Theme-bound overlay palette. Card backdrops always keep alpha >= 200 so
+/// contrast remains readable even with the global window background at 0%.
+#[derive(Clone, Copy)]
+struct OverlayPalette {
+    dark: bool,
+    card_bg: Color32,
+    card_border: Color32,
+    text: Color32,
+    muted: Color32,
+    quote_bg: Color32,
+    quote_author: Color32,
+    accent: Color32,
+    bot_accent: Color32,
+    bot_tint: Color32,
+    system_tint: Color32,
+    tr_bg: Color32,
+    tr_text: Color32,
+    tr_bar: Color32,
+}
+
+impl OverlayPalette {
+    fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark,
+                card_bg: Color32::from_rgba_unmultiplied(20, 22, 28, 225),
+                card_border: Color32::from_rgba_unmultiplied(44, 48, 60, 225),
+                text: Color32::from_rgb(241, 243, 245),
+                muted: Color32::from_rgb(154, 160, 172),
+                quote_bg: Color32::from_rgba_unmultiplied(139, 92, 246, 36),
+                quote_author: Color32::from_rgb(167, 139, 250),
+                accent: Color32::from_rgb(139, 92, 246),
+                bot_accent: Color32::from_rgb(245, 158, 11),
+                bot_tint: Color32::from_rgba_unmultiplied(245, 158, 11, 26),
+                system_tint: Color32::from_rgba_unmultiplied(139, 92, 246, 38),
+                tr_bg: Color32::from_rgba_unmultiplied(56, 189, 248, 26),
+                tr_text: Color32::from_rgb(224, 242, 254),
+                tr_bar: Color32::from_rgb(56, 189, 248),
+            }
+        } else {
+            Self {
+                dark,
+                card_bg: Color32::from_rgba_unmultiplied(255, 255, 255, 235),
+                card_border: Color32::from_rgb(208, 213, 221),
+                text: Color32::from_rgb(24, 26, 31),
+                muted: Color32::from_rgb(95, 102, 114),
+                quote_bg: Color32::from_rgba_unmultiplied(124, 58, 237, 26),
+                quote_author: Color32::from_rgb(109, 40, 217),
+                accent: Color32::from_rgb(139, 92, 246),
+                bot_accent: Color32::from_rgb(245, 158, 11),
+                bot_tint: Color32::from_rgba_unmultiplied(245, 158, 11, 22),
+                system_tint: Color32::from_rgba_unmultiplied(124, 58, 237, 24),
+                tr_bg: Color32::from_rgba_unmultiplied(2, 132, 199, 20),
+                tr_text: Color32::from_rgb(3, 105, 161),
+                tr_bar: Color32::from_rgb(56, 189, 248),
+            }
+        }
+    }
+}
 
 enum OverlayEntry {
     Chat {
@@ -146,6 +207,8 @@ struct EmoteAnim {
 pub struct OverlayView {
     entries: Vec<OverlayEntry>,
     emotes: HashMap<String, EmoteAnim>,
+    emote_bytes: HashMap<String, Vec<u8>>,
+    last_high_quality: Option<bool>,
     alert_images: HashMap<usize, TextureHandle>,
     clip_thumbnails: HashMap<String, TextureHandle>,
     active_alert: Option<(usize, Instant)>,
@@ -156,6 +219,8 @@ impl OverlayView {
         Self {
             entries: Vec::new(),
             emotes: HashMap::new(),
+            emote_bytes: HashMap::new(),
+            last_high_quality: None,
             alert_images: HashMap::new(),
             clip_thumbnails: HashMap::new(),
             active_alert: None,
@@ -165,6 +230,11 @@ impl OverlayView {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.active_alert = None;
+    }
+
+    /// True when the overlay has nothing on screen and needs no timer repaints.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.active_alert.is_none()
     }
 
     /// Exact time until the soonest visible animated emote advances to its next frame.
@@ -250,15 +320,26 @@ impl OverlayView {
             UiEvent::Alert { index, bytes } => {
                 self.active_alert = Some((index, Instant::now()));
                 if let Some(bytes) = bytes {
-                    if let Some(texture) = load_texture(ctx, format!("alert_{}", index), &bytes) {
+                    if let Some(texture) = load_texture(
+                        ctx,
+                        format!("alert_{}", index),
+                        &bytes,
+                        self.last_high_quality.unwrap_or(false),
+                    ) {
                         self.alert_images.insert(index, texture);
                     }
                 }
             }
             UiEvent::Emote { id, bytes } => {
+                let high_quality = self.last_high_quality.unwrap_or(false);
                 if !self.emotes.contains_key(&id) {
-                    if let Some(anim) = load_emote_anim(ctx, &format!("emote_{}", id), &bytes) {
-                        self.emotes.insert(id, anim);
+                    if let Some(anim) =
+                        load_emote_anim(ctx, &format!("emote_{}", id), &bytes, high_quality)
+                    {
+                        self.emotes.insert(id.clone(), anim);
+                        if self.emote_bytes.len() < EMOTE_BYTES_LIMIT {
+                            self.emote_bytes.insert(id, bytes);
+                        }
                     }
                 }
             }
@@ -381,6 +462,25 @@ impl OverlayView {
         language: Lang,
         mode: AnimationMode,
     ) {
+        let ctx = ui.ctx().clone();
+        let high_quality = config.high_quality_emotes;
+        // Re-upload cached emote frames if the quality setting was toggled.
+        if self.last_high_quality != Some(high_quality) {
+            self.last_high_quality = Some(high_quality);
+            if !self.emote_bytes.is_empty() {
+                self.emotes.clear();
+                for (id, bytes) in &self.emote_bytes {
+                    if let Some(anim) =
+                        load_emote_anim(&ctx, &format!("emote_{}", id), bytes, high_quality)
+                    {
+                        self.emotes.insert(id.clone(), anim);
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        let palette = OverlayPalette::new(dark_theme);
         let rect = ui.max_rect();
         // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
         let effective_width = rect.width().max(crate::config::MIN_OVERLAY_WIDTH as f32);
@@ -388,25 +488,14 @@ impl OverlayView {
             rect.min,
             egui::vec2(effective_width, rect.height()),
         );
-        if config.bg_enabled {
+        if config.bg_enabled && config.opacity > 0.0 {
             let bg = hex_color(&config.bg_color, Color32::from_gray(10));
-            let bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 220);
+            let alpha = (config.opacity.clamp(0.0, 1.0) * 220.0).round() as u8;
+            let bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha);
             ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
         }
 
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
-        // Semi-transparent rounded cards matched to the active Dark/Light theme.
-        let card_alpha = (config.opacity.clamp(0.3, 1.0) * 230.0).round() as u8;
-        let (base, border_rgb, body_default, tr_default) = if dark_theme {
-            ((27u8, 30u8, 38u8), (44u8, 48u8, 60u8), Color32::from_rgb(241, 243, 245), Color32::from_rgb(167, 139, 250))
-        } else {
-            ((255u8, 255u8, 255u8), (220u8, 224u8, 230u8), Color32::from_rgb(24, 26, 31), Color32::from_rgb(124, 58, 237))
-        };
-        let card_bg = Color32::from_rgba_unmultiplied(base.0, base.1, base.2, card_alpha);
-        let card_border = Color32::from_rgba_unmultiplied(
-            border_rgb.0, border_rgb.1, border_rgb.2, card_alpha.min(220),
-        );
-
         // Explicit horizontal margins keep cards and text from clipping at x = 0.
         let margin_left = 8.0;
         let margin_right = 8.0;
@@ -477,11 +566,7 @@ impl OverlayView {
                                             clip_title.as_deref(),
                                             config,
                                             scaled_font,
-                                            card_bg,
-                                            card_border,
-                                            body_default,
-                                            tr_default,
-                                            dark_theme,
+                                            palette,
                                             language,
                                         )
                                     },
@@ -506,8 +591,7 @@ impl OverlayView {
                                             *style,
                                             &scaled_font,
                                             card_max_width * scale,
-                                            dark_theme,
-                                            body_default,
+                                            palette,
                                         )
                                     },
                                 )
@@ -526,12 +610,12 @@ impl OverlayView {
             }
         });
 
-        self.draw_alert(ui, config, alerts);
+        self.draw_alert(ui, config, alerts, palette);
     }
 
-    /// Sleek chat card: optional thread quote, username pill + role badges on
-    /// top, clean message text with inline emotes, optional clip preview and
-    /// muted translation line inside.
+    /// Sleek chat card: wrapped reply quote box, username pill + role badges,
+    /// clean message text with inline emotes, optional clip preview and a
+    /// tinted translation sub-block inside.
     #[allow(clippy::too_many_arguments)]
     fn draw_chat_card(
         &self,
@@ -542,18 +626,19 @@ impl OverlayView {
         clip_title: Option<&str>,
         config: &OverlayConfig,
         font: FontId,
-        card_bg: Color32,
-        card_border: Color32,
-        body_default: Color32,
-        tr_default: Color32,
-        dark_theme: bool,
+        palette: OverlayPalette,
         language: Lang,
     ) -> f32 {
-        let inner = egui::Frame::default()
-            .fill(card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, card_border))
+        let card_fill = if message.is_bot {
+            blend_over_card(palette.card_bg, palette.bot_tint)
+        } else {
+            palette.card_bg
+        };
+        let frame = egui::Frame::default()
+            .fill(card_fill)
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
             .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(8, 6))
+            .inner_margin(egui::Margin { left: 11, right: 8, top: 7, bottom: 7 })
             .show(ui, |ui| {
                 // cross_justify(false) is critical: without it egui stretches
                 // rows vertically to fill the scroll area, creating empty gaps.
@@ -562,37 +647,9 @@ impl OverlayView {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
 
-                        // Compact muted quoted header above the nickname badge.
+                        // Wrapped 3-line reply quote box with highlighted @author.
                         if let Some(ctx) = &message.reply_context {
-                            let base_muted = if dark_theme {
-                                Color32::from_rgb(154, 160, 172)
-                            } else {
-                                Color32::from_rgb(95, 102, 114)
-                            };
-                            let quote_color = Color32::from_rgba_unmultiplied(
-                                base_muted.r(),
-                                base_muted.g(),
-                                base_muted.b(),
-                                (255.0 * 0.65) as u8,
-                            );
-                            let accent = Color32::from_rgba_unmultiplied(139, 92, 246, 128);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                let (bar_rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(2.0, 15.0),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter().rect_filled(bar_rect, 1.0, accent);
-                                ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "\u{21B3} @{}: {}",
-                                        ctx.author, ctx.snippet
-                                    ))
-                                    .size(11.5)
-                                    .color(quote_color),
-                                );
-                            });
+                            self.draw_reply_quote(ui, ctx, palette);
                         }
 
                         // Top row: fixed-height (22px) horizontal row with timestamp,
@@ -609,17 +666,18 @@ impl OverlayView {
                                     ui.label(
                                         RichText::new(format!("[{}]", message.timestamp))
                                             .font(ts_font)
-                                            .color(if dark_theme {
-                                                Color32::from_rgb(154, 160, 172)
-                                            } else {
-                                                Color32::from_rgb(95, 102, 114)
-                                            }),
+                                            .color(palette.muted),
                                     );
                                 }
                                 let name_color = readable_name_color(hex_color(
                                     &message.name_color,
                                     Color32::from_rgb(180, 140, 255),
                                 ));
+                                let name_color = if palette.dark {
+                                    name_color
+                                } else {
+                                    darken_for_light(name_color)
+                                };
                                 if let Some(badge) = message.badge.as_deref() {
                                     let (label, color) = role_badge(badge);
                                     self.draw_pill(ui, label, color, font.clone(), (font.size * 0.78).max(9.0));
@@ -631,9 +689,9 @@ impl OverlayView {
                         // Message row: clean text with inline emotes aligned to center.
                         let body_color = if message.is_highlighted {
                             let color = hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71));
-                            if dark_theme { color } else { darken_for_light(color) }
+                            if palette.dark { color } else { darken_for_light(color) }
                         } else {
-                            body_default
+                            palette.text
                         };
                         ui.with_layout(
                             egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
@@ -644,7 +702,11 @@ impl OverlayView {
                                     ui.label(
                                         RichText::new(response.clone())
                                             .font(font.clone())
-                                            .color(Color32::from_rgb(255, 210, 120)),
+                                            .color(if palette.dark {
+                                                Color32::from_rgb(255, 210, 120)
+                                            } else {
+                                                Color32::from_rgb(161, 98, 7)
+                                            }),
                                     );
                                 }
                             },
@@ -655,10 +717,10 @@ impl OverlayView {
                             let thumbnail = self.clip_thumbnails.get(slug);
                             let title = clip_title.unwrap_or(tr(language, "clip_preview_title"));
                             if thumbnail.is_some() || clip_title.is_some() {
-                                let inner_bg = if dark_theme {
-                                    Color32::from_rgba_unmultiplied(18, 20, 25, 210)
+                                let inner_bg = if palette.dark {
+                                    Color32::from_rgba_unmultiplied(12, 14, 19, 235)
                                 } else {
-                                    Color32::from_rgba_unmultiplied(243, 244, 246, 235)
+                                    Color32::from_rgba_unmultiplied(243, 244, 246, 245)
                                 };
                                 let available = ui.available_width();
                                 egui::Frame::default()
@@ -680,42 +742,115 @@ impl OverlayView {
                                             ui.label(
                                                 RichText::new(truncate_two_lines(title, 66))
                                                     .size(11.0)
-                                                    .color(body_default),
+                                                    .color(palette.text),
                                             );
                                         });
                                     });
                             }
                         }
 
-                        // Translation row: muted italic line inside the same card, never overlapping.
+                        // Translation sub-block: tinted pill with 2.5px cyan bar.
                         if let Some(translated) = translation {
                             let trimmed = translated.trim();
                             let unique = !trimmed.is_empty() && trimmed != message.text.trim();
                             if unique {
-                                let tr_color = hex_color(&config.translation_color, tr_default);
-                                let tr_color = if dark_theme { tr_color } else { darken_for_light(tr_color) };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(translated)
-                                            .font(font.clone())
-                                            .color(tr_color)
-                                            .italics(),
-                                    )
-                                    .wrap(),
-                                );
+                                self.draw_translation(ui, trimmed, font.clone(), palette);
                             }
                         }
                     },
                 );
             });
-        // Censored ranges are already rendered as block characters by the
-        // sanitizer; the metadata is kept for future per-fragment styling.
+        // Known chat bots / promo links get an amber 3.5px left accent bar.
+        if message.is_bot {
+            let rect = frame.response.rect;
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(rect.min, egui::vec2(3.5, rect.height())),
+                1.5,
+                palette.bot_accent,
+            );
+        }
         let _ = &message.censored;
-        inner.response.rect.height()
+        frame.response.rect.height()
     }
 
-    /// Special events (first message, sub, gift, highlight...) rendered as a
-    /// subtle tinted card with a solid 3px purple left accent bar.
+    /// Nested quote box: tinted backdrop, 3px purple left bar, bold @author,
+    /// 12px high-contrast wrapped text (max 3 lines).
+    fn draw_reply_quote(&self, ui: &mut Ui, ctx: &crate::model::ReplyContext, palette: OverlayPalette) {
+        let resp = egui::Frame::default()
+            .fill(palette.quote_bg)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin { left: 10, right: 7, top: 6, bottom: 6 })
+            .show(ui, |ui| {
+                ui.with_layout(
+                    egui::Layout::top_down(egui::Align::LEFT).with_cross_justify(false),
+                    |ui| {
+                        let width = ui.available_width().max(40.0);
+                        let mut job = egui::text::LayoutJob::default();
+                        job.wrap = egui::text::TextWrapping {
+                            max_width: width,
+                            max_rows: 3,
+                            ..Default::default()
+                        };
+                        job.break_on_newline = false;
+                        let author_format = egui::text::TextFormat {
+                            font_id: bold_font(12.0),
+                            color: palette.quote_author,
+                            ..Default::default()
+                        };
+                        let [r, g, b, _] = palette.text.to_array();
+                        let body_format = egui::text::TextFormat {
+                            font_id: egui::FontId::new(12.0, egui::FontFamily::Monospace),
+                            color: Color32::from_rgba_unmultiplied(r, g, b, 230),
+                            ..Default::default()
+                        };
+                        job.append(
+                            &format!("\u{21B3} @{}: ", ctx.author),
+                            0.0,
+                            author_format,
+                        );
+                        let clean = ctx.snippet.replace(['\n', '\r'], " ");
+                        job.append(&clean, 0.0, body_format);
+                        let galley = ui.painter().layout_job(job);
+                        let (rect, _) = ui.allocate_exact_size(galley.size(), egui::Sense::hover());
+                        ui.painter().galley(rect.min, galley, palette.text);
+                    },
+                );
+            });
+        let rect = resp.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
+            1.0,
+            palette.accent,
+        );
+    }
+
+    /// Subtle tinted translation pill with a 2.5px cyan left bar.
+    fn draw_translation(&self, ui: &mut Ui, text: &str, font: FontId, palette: OverlayPalette) {
+        let resp = egui::Frame::default()
+            .fill(palette.tr_bg)
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin { left: 9, right: 7, top: 5, bottom: 5 })
+            .show(ui, |ui| {
+                ui.with_layout(
+                    egui::Layout::top_down(egui::Align::LEFT).with_cross_justify(false),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(text).font(font).color(palette.tr_text))
+                                .wrap(),
+                        );
+                    },
+                );
+            });
+        let rect = resp.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(2.5, rect.height())),
+            1.0,
+            palette.tr_bar,
+        );
+    }
+
+    /// Every system/subscription/streak/first-message notification gets an
+    /// opaque rounded card with a 3.5px solid left accent bar.
     fn draw_system_entry(
         &self,
         ui: &mut Ui,
@@ -723,36 +858,47 @@ impl OverlayView {
         style: SystemStyle,
         font: &FontId,
         card_max_width: f32,
-        dark_theme: bool,
-        body_default: Color32,
+        palette: OverlayPalette,
     ) -> f32 {
-        if style.is_framed() {
-            let tint = Color32::from_rgba_unmultiplied(139, 92, 246, if dark_theme { 38 } else { 28 });
-            let accent = Color32::from_rgb(139, 92, 246);
-            let response = egui::Frame::default()
-                .fill(tint)
-                .corner_radius(8.0)
-                .inner_margin(egui::Margin::symmetric(9, 6))
-                .show(ui, |ui| {
-                    ui.set_max_width((card_max_width - 18.0).max(40.0));
-                    ui.label(RichText::new(text).size(12.5).color(body_default));
-                });
-            let rect = response.response.rect;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height())),
-                1.5,
-                accent,
-            );
-            rect.height()
+        let is_bot = matches!(style, SystemStyle::Reward)
+            && (text.to_ascii_lowercase().contains("https://")
+                || text.to_ascii_lowercase().contains("http://"));
+        let (tint, bar) = if is_bot {
+            (palette.bot_tint, palette.bot_accent)
+        } else if style.is_framed() || matches!(style, SystemStyle::Alert | SystemStyle::Reward) {
+            (palette.system_tint, palette.accent)
         } else {
-            let (_, color, _) = style.visuals();
-            let color = hex_color(color, if dark_theme { body_default } else { darken_for_light(body_default) });
-            let color = if dark_theme { color } else { darken_for_light(color) };
-            ui.set_max_width(card_max_width);
-            ui.label(RichText::new(text).font(font.clone()).color(color))
-                .rect
-                .height()
-        }
+            (Color32::TRANSPARENT, palette.accent)
+        };
+        let fill = blend_over_card(palette.card_bg, tint);
+        let response = egui::Frame::default()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin { left: 11, right: 9, top: 7, bottom: 7 })
+            .show(ui, |ui| {
+                ui.with_layout(
+                    egui::Layout::top_down(egui::Align::LEFT).with_cross_justify(false),
+                    |ui| {
+                        ui.set_max_width((card_max_width - 20.0).max(40.0));
+                        let (_, style_color, _) = style.visuals();
+                        let base_color = if style.is_framed() || is_bot {
+                            palette.text
+                        } else {
+                            let c = hex_color(style_color, palette.text);
+                            if palette.dark { c } else { darken_for_light(c) }
+                        };
+                        ui.add(egui::Label::new(RichText::new(text).font(font.clone()).color(base_color)).wrap());
+                    },
+                );
+            });
+        let rect = response.response.rect;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(3.5, rect.height())),
+            1.5,
+            bar,
+        );
+        rect.height()
     }
 
     /// Compact single-line badge sized exactly to its text (never stretched vertically).
@@ -827,7 +973,13 @@ impl OverlayView {
         }
     }
 
-    fn draw_alert(&mut self, ui: &mut Ui, _config: &OverlayConfig, alerts: &AlertsConfig) {
+    fn draw_alert(
+        &mut self,
+        ui: &mut Ui,
+        _config: &OverlayConfig,
+        alerts: &AlertsConfig,
+        palette: OverlayPalette,
+    ) {
         let Some((index, started)) = self.active_alert else {
             return;
         };
@@ -850,7 +1002,7 @@ impl OverlayView {
         let size = egui::vec2(220.0, 190.0);
         let alert_rect = egui::Rect::from_center_size(anchor - egui::vec2(0.0, 60.0), size);
         let painter = ui.painter();
-        painter.rect_filled(alert_rect, 8.0, Color32::from_rgba_unmultiplied(8, 8, 12, 180));
+        painter.rect_filled(alert_rect, 8.0, palette.card_bg);
         painter.rect_stroke(
             alert_rect,
             8.0,
@@ -867,11 +1019,42 @@ impl OverlayView {
                     ),
                 );
             } else {
-                ui.label(RichText::new("!").size(72.0));
+                ui.label(RichText::new("!").size(72.0).color(palette.text));
             }
-            ui.label(RichText::new(label).size(20.0).color(Color32::from_rgb(255, 215, 0)));
+            ui.label(RichText::new(label).size(20.0).color(if palette.dark {
+                Color32::from_rgb(255, 215, 0)
+            } else {
+                Color32::from_rgb(161, 98, 7)
+            }));
         });
     }
+}
+
+fn bold_font(size: f32) -> FontId {
+    FontId::new(size, egui::FontFamily::Name("overlay_bold".into()))
+}
+
+/// Composite a translucent tint over the readable card backdrop, preserving
+/// an effective alpha >= 200.
+fn blend_over_card(base: Color32, tint: Color32) -> Color32 {
+    if tint.a() == 0 {
+        return base;
+    }
+    let [br, bg, bb, ba] = base.to_array();
+    let [tr, tg, tb, ta] = tint.to_array();
+    let a_src = ta as f32 / 255.0;
+    let a_dst = ba as f32 / 255.0;
+    let out_a = a_src + a_dst * (1.0 - a_src);
+    let mix = |dst: u8, src: u8| -> u8 {
+        ((src as f32 * a_src + dst as f32 * a_dst * (1.0 - a_src)) / out_a.max(0.001))
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgba_unmultiplied(
+        mix(br, tr),
+        mix(bg, tg),
+        mix(bb, tb),
+        (out_a * 255.0).clamp(200.0, 255.0) as u8,
+    )
 }
 
 fn truncate_two_lines(value: &str, max_chars: usize) -> String {
@@ -906,8 +1089,8 @@ fn has_webp_anim_chunks(bytes: &[u8]) -> bool {
     false
 }
 
-fn load_texture(ctx: &Context, name: String, bytes: &[u8]) -> Option<TextureHandle> {
-    load_emote_anim(ctx, &name, bytes)
+fn load_texture(ctx: &Context, name: String, bytes: &[u8], high_quality: bool) -> Option<TextureHandle> {
+    load_emote_anim(ctx, &name, bytes, high_quality)
         .and_then(|anim| anim.frames.first().map(|f| f.texture.clone()))
 }
 
@@ -929,27 +1112,55 @@ fn load_thumbnail(ctx: &Context, slug: &str, bytes: &[u8]) -> Option<TextureHand
     ))
 }
 
-fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim> {
+/// Downscale decoded emote frames to 75% with a 24x24 internal cap using
+/// fast triangle (bilinear) sampling. Cuts GPU/CPU fill-rate by default.
+fn downscale_rgba(rgba: &image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = rgba.dimensions();
+    let tw = ((w as f32 * 0.75).round() as u32).clamp(1, 24).min(w);
+    let th = ((h as f32 * 0.75).round() as u32).clamp(1, 24).min(h);
+    if tw == w && th == h {
+        rgba.clone()
+    } else {
+        image::imageops::resize(rgba, tw, th, image::imageops::FilterType::Triangle)
+    }
+}
+
+fn load_emote_anim(
+    ctx: &Context,
+    name: &str,
+    bytes: &[u8],
+    high_quality: bool,
+) -> Option<EmoteAnim> {
     // Detect animated formats by magic bytes (not URL extension).
     let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
     let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
     let is_animated_webp = is_webp && has_webp_anim_chunks(bytes);
     let mut frames: Vec<EmoteFrame> = Vec::new();
+    let tex_name = if high_quality { name.to_owned() } else { format!("{}_lq", name) };
+
+    let push_frame = |frames: &mut Vec<EmoteFrame>,
+                      index: usize,
+                      rgba: image::RgbaImage,
+                      delay_ms: u64| {
+        let rgba = if high_quality { rgba } else { downscale_rgba(&rgba) };
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            rgba.as_raw(),
+        );
+        let texture = ctx.load_texture(format!("{}_{}", tex_name, index), image, TextureOptions::LINEAR);
+        frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+    };
 
     if is_gif {
         if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
             for (i, frame) in decoder.into_frames().take(90).enumerate() {
                 let Ok(frame) = frame else { break; };
                 let delay_ms = frame_delay_ms(frame.delay());
-                let rgba = frame.into_buffer();
-                let (width, height) = rgba.dimensions();
-                if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
-                let image = egui::ColorImage::from_rgba_unmultiplied(
-                    [width as usize, height as usize],
-                    rgba.as_raw(),
-                );
-                let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
-                frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+                push_frame(&mut frames, i, frame.into_buffer(), delay_ms);
             }
         }
     } else if is_animated_webp {
@@ -960,15 +1171,7 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
                 for (i, frame) in decoder.into_frames().take(90).enumerate() {
                     let Ok(frame) = frame else { break; };
                     let delay_ms = frame_delay_ms(frame.delay());
-                    let rgba = frame.into_buffer();
-                    let (width, height) = rgba.dimensions();
-                    if width == 0 || height == 0 || width > 512 || height > 512 { continue; }
-                    let image = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        rgba.as_raw(),
-                    );
-                    let texture = ctx.load_texture(format!("{}_{}", name, i), image, TextureOptions::LINEAR);
-                    frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+                    push_frame(&mut frames, i, frame.into_buffer(), delay_ms);
                     any = true;
                 }
                 if !any {
@@ -984,12 +1187,7 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
         if width == 0 || height == 0 || width > 512 || height > 512 {
             return None;
         }
-        let image = egui::ColorImage::from_rgba_unmultiplied(
-            [width as usize, height as usize],
-            image.as_raw(),
-        );
-        let texture = ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR);
-        frames.push(EmoteFrame { texture, delay: Duration::from_millis(100) });
+        push_frame(&mut frames, 0, image, 100);
     }
 
     let total_ms = frames.iter().map(|f| f.delay.as_millis() as u64).sum::<u64>().max(20);
@@ -1082,11 +1280,11 @@ pub fn darken_for_light(color: Color32) -> Color32 {
     if lum <= 150.0 {
         return color;
     }
-    let factor = 0.55_f32;
+    let scale = 150.0 / lum;
     Color32::from_rgba_unmultiplied(
-        (r as f32 * factor) as u8,
-        (g as f32 * factor) as u8,
-        (b as f32 * factor) as u8,
+        (r as f32 * scale).clamp(0.0, 255.0) as u8,
+        (g as f32 * scale).clamp(0.0, 255.0) as u8,
+        (b as f32 * scale).clamp(0.0, 255.0) as u8,
         a,
     )
 }

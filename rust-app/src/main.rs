@@ -54,6 +54,7 @@ fn main() -> eframe::Result<()> {
         overlay_visible: Arc::new(AtomicBool::new(overlay_config.overlay_visible)),
         click_through: Arc::new(AtomicBool::new(overlay_config.click_through)),
         animation_ticker: Arc::new(AtomicBool::new(false)),
+        batch_pending: Arc::new(AtomicBool::new(false)),
         events: event_tx,
         commands: command_tx,
         tray_actions: tray_action_tx,
@@ -85,6 +86,11 @@ fn main() -> eframe::Result<()> {
     let _animation_ticker_thread = std::thread::Builder::new()
         .name("emote-animation".to_owned())
         .spawn(move || run_animation_ticker(ticker_handle));
+
+    let batch_handle = handle.clone();
+    let _event_batcher_thread = std::thread::Builder::new()
+        .name("event-batcher".to_owned())
+        .spawn(move || run_event_batcher(batch_handle));
 
     let mut viewport = ViewportBuilder::default()
         .with_title("Twitch Ghost Overlay")
@@ -200,7 +206,8 @@ fn run_animation_ticker(handle: AppHandle) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     while !handle.is_shutting_down() {
-        std::thread::sleep(Duration::from_millis(16));
+        let frame_ms = if handle.state().overlay.fps_30 { 33 } else { 16 };
+        std::thread::sleep(Duration::from_millis(frame_ms));
         if handle.is_shutting_down() || !handle.animation_ticker.load(Ordering::Relaxed) {
             continue;
         }
@@ -208,6 +215,21 @@ fn run_animation_ticker(handle: AppHandle) {
             if let Some(ctx) = guard.as_ref() {
                 ctx.request_repaint();
             }
+        }
+    }
+}
+
+/// Coalesce bursts of incoming chat/system events into one UI repaint per 16ms.
+fn run_event_batcher(handle: AppHandle) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    while !handle.is_shutting_down() {
+        std::thread::sleep(Duration::from_millis(16));
+        if handle.is_shutting_down() {
+            break;
+        }
+        if handle.batch_pending.swap(false, Ordering::AcqRel) {
+            handle.repaint_all();
         }
     }
 }

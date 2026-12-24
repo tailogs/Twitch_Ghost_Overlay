@@ -81,7 +81,7 @@ const EN: &[(&str, &str)] = &[
     ("tray_check_updates", "Check for updates"),
     ("tray_quit", "Quit"),
     ("about", "About"),
-    ("about_text", "Twitch Ghost Overlay v2.2.0\nDeveloped by Tailogs, 2026\n\nTransparent click-through Twitch chat overlay."),
+    ("about_text", "Twitch Ghost Overlay v2.2.1\nDeveloped by Tailogs, 2026\n\nTransparent click-through Twitch chat overlay."),
     ("update_checking", "Checking for updates..."),
     ("update_available", "Update available: v{} (current v{})"),
     ("update_latest", "You have the latest version (v{})."),
@@ -171,6 +171,8 @@ const EN: &[(&str, &str)] = &[
     ("anim_fade_only", "Fade only"),
     ("anim_none", "None"),
     ("clip_preview_title", "Twitch clip"),
+    ("fps_30", "30 FPS (CPU saver)"),
+    ("high_quality_emotes", "High quality emotes / GIFs"),
 ];
 
 const RU: &[(&str, &str)] = &[
@@ -237,7 +239,7 @@ const RU: &[(&str, &str)] = &[
     ("tray_check_updates", "\u{041F}\u{0440}\u{043E}\u{0432}\u{0435}\u{0440}\u{0438}\u{0442}\u{044C} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{044F}"),
     ("tray_quit", "\u{0412}\u{044B}\u{0445}\u{043E}\u{0434}"),
     ("about", "\u{041E} \u{043F}\u{0440}\u{043E}\u{0433}\u{0440}\u{0430}\u{043C}\u{043C}\u{0435}"),
-    ("about_text", "Twitch Ghost Overlay v2.2.0\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch \u{0441} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{043E}\u{043C} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0445} \u{043A}\u{043B}\u{0438}\u{043A}\u{043E}\u{0432}."),
+    ("about_text", "Twitch Ghost Overlay v2.2.1\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch \u{0441} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{043E}\u{043C} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0445} \u{043A}\u{043B}\u{0438}\u{043A}\u{043E}\u{0432}."),
     ("update_checking", "\u{041F}\u{0440}\u{043E}\u{0432}\u{0435}\u{0440}\u{043A}\u{0430} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{0439}..."),
     ("update_available", "\u{0414}\u{043E}\u{0441}\u{0442}\u{0443}\u{043F}\u{043D}\u{043E} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{0435}: v{} (\u{0442}\u{0435}\u{043A}\u{0443}\u{0449}\u{0430}\u{044F} v{})"),
     ("update_latest", "\u{0423} \u{0432}\u{0430}\u{0441} \u{043F}\u{043E}\u{0441}\u{043B}\u{0435}\u{0434}\u{043D}\u{044F}\u{044F} \u{0432}\u{0435}\u{0440}\u{0441}\u{0438}\u{044F} (v{})."),
@@ -327,6 +329,8 @@ const RU: &[(&str, &str)] = &[
     ("anim_fade_only", "\u{422}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E} \u{43F}\u{440}\u{43E}\u{437}\u{440}\u{430}\u{447}\u{43D}\u{43E}\u{441}\u{442}\u{44C}"),
     ("anim_none", "\u{411}\u{435}\u{437} \u{430}\u{43D}\u{438}\u{43C}\u{430}\u{446}\u{438}\u{438}"),
     ("clip_preview_title", "\u{41A}\u{43B}\u{438}\u{43F} Twitch"),
+    ("fps_30", "30 FPS (\u{042D}\u{043A}\u{043E}\u{043D}\u{043E}\u{043C}\u{0438}\u{044F} \u{0426}\u{041F})"),
+    ("high_quality_emotes", "\u{0412}\u{044B}\u{0441}\u{043E}\u{043A}\u{043E}\u{0435} \u{043A}\u{0430}\u{0447}\u{0435}\u{0441}\u{0442}\u{0432}\u{043E} \u{0441}\u{043C}\u{0430}\u{0439}\u{043B}\u{043E}\u{0432} / \u{0433}\u{0438}\u{0444}\u{043E}\u{043A}"),
 ];
 
 pub fn tr(language: Lang, key: &str) -> &'static str {

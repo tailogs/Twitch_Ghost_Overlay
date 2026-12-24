@@ -281,6 +281,16 @@ pub fn first_mention(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_owned())
 }
 
+/// True for known chat bots or promo-link messages that should get an amber bot card.
+pub fn is_bot_message(login: &str, text: &str) -> bool {
+    let lower = login.trim().to_ascii_lowercase();
+    if KNOWN_BOTS.iter().any(|bot| lower == *bot || lower.ends_with(&format!("_{}", bot))) {
+        return true;
+    }
+    let low_text = text.to_ascii_lowercase();
+    low_text.contains("https://") || low_text.contains("http://")
+}
+
 pub fn is_user_ignored(login: &str, ignored: &[String], auto_bots: bool) -> bool {
     if login.is_empty() {
         return false;

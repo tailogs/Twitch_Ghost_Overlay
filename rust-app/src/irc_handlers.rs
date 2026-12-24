@@ -4,7 +4,7 @@ use crate::irc_parse::IrcLine;
 use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemStyle, UiEvent};
 use crate::sanitize::{
     censor_profanity, first_mention, format_duration, has_highlight,
-    is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
+    is_bot_message, is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
     sanitize_message, sanitize_username, valid_emote_id,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -158,7 +158,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
             } else {
                 Some(ReplyContext {
                     author: author.to_owned(),
-                    snippet: truncate_snippet(&snippet, 90),
+                    snippet: truncate_snippet(&snippet, 160),
                 })
             }
         } else if let Some(mentioned) = first_mention(&line.trailing) {
@@ -168,7 +168,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
                 if prev_login == target {
                     Some(ReplyContext {
                         author: prev.display_name.clone(),
-                        snippet: truncate_snippet(&prev.text, 90),
+                        snippet: truncate_snippet(&prev.text, 160),
                     })
                 } else {
                     None
@@ -297,6 +297,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         command_response,
         censored: censored_ranges,
         reply_context,
+        is_bot: is_bot_message(&login, &line.trailing),
         clip_slug,
         created_at: Instant::now(),
         exiting_at: None,

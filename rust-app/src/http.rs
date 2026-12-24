@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTML_BYTES: usize = 512 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.2.0";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.2.1";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const GITHUB_RELEASES_PAGE: &str =
