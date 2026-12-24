@@ -141,6 +141,7 @@ pub enum TrayAction {
     OpenControl,
     ToggleOverlay,
     ToggleClickThrough,
+    ToggleTheme,
     ClearChat,
     CheckUpdates,
     About,

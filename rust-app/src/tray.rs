@@ -41,6 +41,12 @@ fn run(handle: AppHandle) {
         true,
         None,
     );
+    let toggle_theme = MenuItem::with_id(
+        "toggle_theme",
+        theme_label(language, handle.state().app.dark_theme),
+        true,
+        None,
+    );
     let clear = MenuItem::with_id("clear", tr(language, "tray_clear"), true, None);
     let check_updates = MenuItem::with_id(
         "check_updates",
@@ -55,6 +61,7 @@ fn run(handle: AppHandle) {
         &open,
         &toggle_overlay,
         &toggle_click,
+        &toggle_theme,
         &clear,
         &check_updates,
         &about,
@@ -69,6 +76,9 @@ fn run(handle: AppHandle) {
             return;
         }
     };
+
+    #[cfg(windows)]
+    apply_windows_theme(handle.state().app.dark_theme);
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
@@ -95,6 +105,7 @@ fn run(handle: AppHandle) {
                 "open" => Some(TrayAction::OpenControl),
                 "toggle_overlay" => Some(TrayAction::ToggleOverlay),
                 "toggle_click" => Some(TrayAction::ToggleClickThrough),
+                "toggle_theme" => Some(TrayAction::ToggleTheme),
                 "clear" => Some(TrayAction::ClearChat),
                 "check_updates" => Some(TrayAction::CheckUpdates),
                 "about" => Some(TrayAction::About),
@@ -120,6 +131,10 @@ fn run(handle: AppHandle) {
             language,
             handle.click_through.load(Ordering::Relaxed),
         ));
+        let dark_theme = handle.state().app.dark_theme;
+        toggle_theme.set_text(theme_label(language, dark_theme));
+        #[cfg(windows)]
+        apply_windows_theme(dark_theme);
 
         if !pump_messages() {
             break;
@@ -150,11 +165,53 @@ fn click_label(language: Lang, click_through: bool) -> &'static str {
     }
 }
 
+fn theme_label(language: Lang, dark_theme: bool) -> &'static str {
+    match (language, dark_theme) {
+        (Lang::Ru, true) => "\u{041F}\u{0435}\u{0440}\u{0435}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{044C} \u{043D}\u{0430} \u{0441}\u{0432}\u{0435}\u{0442}\u{043B}\u{0443}\u{044E} \u{0442}\u{0435}\u{043C}\u{0443}",
+        (Lang::Ru, false) => "\u{041F}\u{0435}\u{0440}\u{0435}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{044C} \u{043D}\u{0430} \u{0442}\u{0451}\u{043C}\u{043D}\u{0443}\u{044E} \u{0442}\u{0435}\u{043C}\u{0443}",
+        (Lang::En, true) => "Switch to Light theme",
+        (Lang::En, false) => "Switch to Dark theme",
+    }
+}
+
+/// Enable native dark/light popup menu theming on Windows via undocumented
+/// uxtheme.dll ordinals (135 = SetPreferredAppMode, 136 = FlushMenuThemes).
+/// Calling this before creating the tray icon and on theme changes makes the
+/// `tray-icon` native context menu follow Dark/Light mode instead of always white.
+#[cfg(windows)]
+pub fn apply_windows_theme(dark_theme: bool) {
+    use windows_sys::Win32::Foundation::HMODULE;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    unsafe {
+        let name: Vec<u16> = "uxtheme.dll\0".encode_utf16().collect();
+        let module: HMODULE = GetModuleHandleW(name.as_ptr());
+        if module.is_null() {
+            return;
+        }
+        // PreferredAppMode: Default=0, AllowDark=1, ForceDark=2, ForceLight=3
+        type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+        type FlushMenuThemes = unsafe extern "system" fn();
+        let set_mode: Option<SetPreferredAppMode> =
+            std::mem::transmute(GetProcAddress(module, 135 as *const u8));
+        let flush: Option<FlushMenuThemes> =
+            std::mem::transmute(GetProcAddress(module, 136 as *const u8));
+        if let Some(set_mode) = set_mode {
+            set_mode(if dark_theme { 2 } else { 3 });
+        }
+        if let Some(flush) = flush {
+            flush();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn apply_windows_theme(_dark_theme: bool) {}
+
 #[cfg(windows)]
 pub(crate) fn show_about_dialog() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
     let title: Vec<u16> = "Twitch Ghost Overlay\0".encode_utf16().collect();
-    let text: Vec<u16> = "Twitch Ghost Overlay v2.1.7\n\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch.\0"
+    let text: Vec<u16> = "Twitch Ghost Overlay v2.1.8\n\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch.\0"
         .encode_utf16()
         .collect();
     unsafe {

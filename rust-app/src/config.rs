@@ -120,6 +120,8 @@ pub struct AppState {
     pub show_events: bool,
     pub auto_translate: bool,
     pub censor_enabled: bool,
+    /// Persistent Dark/Light theme for control panel and overlay cards.
+    pub dark_theme: bool,
     /// Set after first successful layout/save so we don't re-apply default side-by-side placement.
     pub control_position_set: bool,
 }
@@ -132,6 +134,7 @@ impl Default for AppState {
             show_events: true,
             auto_translate: true,
             censor_enabled: true,
+            dark_theme: true,
             control_position_set: false,
         }
     }

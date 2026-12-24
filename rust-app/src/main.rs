@@ -75,6 +75,8 @@ fn main() -> eframe::Result<()> {
         .name("network".to_owned())
         .spawn(move || run_network(network_handle, command_rx, irc_tx, irc_rx, http_tx, http_rx));
 
+    #[cfg(windows)]
+    tray::apply_windows_theme(handle.state().app.dark_theme);
     tray::spawn(handle.clone());
 
     let ticker_handle = handle.clone();
@@ -194,7 +196,7 @@ fn run_animation_ticker(handle: AppHandle) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     while !handle.is_shutting_down() {
-        std::thread::sleep(Duration::from_millis(33));
+        std::thread::sleep(Duration::from_millis(16));
         if handle.is_shutting_down() || !handle.animation_ticker.load(Ordering::Relaxed) {
             continue;
         }

@@ -157,7 +157,7 @@ impl OverlayView {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, config: &OverlayConfig, alerts: &AlertsConfig) {
+    pub fn ui(&mut self, ui: &mut Ui, config: &OverlayConfig, alerts: &AlertsConfig, dark_theme: bool) {
         let rect = ui.max_rect();
         // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
         let effective_width = rect.width().max(crate::config::MIN_OVERLAY_WIDTH as f32);
@@ -172,61 +172,79 @@ impl OverlayView {
         }
 
         let font = FontId::monospace(config.font_size.clamp(6, 72) as f32);
-        // Dark rounded card with a slight transparency so the game stays visible.
+        // Semi-transparent rounded cards matched to the active Dark/Light theme.
         let card_alpha = (config.opacity.clamp(0.3, 1.0) * 230.0).round() as u8;
-        let card_bg = Color32::from_rgba_unmultiplied(15, 18, 25, card_alpha);
-        let card_border = Color32::from_rgba_unmultiplied(38, 45, 61, card_alpha);
+        let (base, border_rgb, body_default, tr_default) = if dark_theme {
+            ((15u8, 18u8, 25u8), (38u8, 45u8, 61u8), Color32::from_rgb(241, 245, 249), Color32::from_rgb(147, 197, 253))
+        } else {
+            ((255u8, 255u8, 255u8), (203u8, 213u8, 225u8), Color32::from_rgb(15, 23, 42), Color32::from_rgb(29, 78, 216))
+        };
+        let card_bg = Color32::from_rgba_unmultiplied(base.0, base.1, base.2, card_alpha);
+        let card_border = Color32::from_rgba_unmultiplied(
+            border_rgb.0, border_rgb.1, border_rgb.2, card_alpha.min(220),
+        );
 
-        // Inner padding prevents cards from touching/clipping at window edges.
-        let content_rect = effective_rect.shrink2(egui::vec2(12.0, 8.0));
+        // Explicit horizontal margins keep cards and text from clipping at x = 0.
+        let margin_left = 8.0;
+        let margin_right = 8.0;
+        let content_rect = egui::Rect::from_min_max(
+            egui::pos2(effective_rect.min.x + margin_left, effective_rect.min.y + 8.0),
+            egui::pos2(effective_rect.max.x - margin_right, effective_rect.max.y - 8.0),
+        );
         // Top-down cards pinned to the bottom via stick_to_bottom: the newest
         // message always sits at the bottom and wrapped/translation lines can
         // never overlap or be clipped by fixed line-height math.
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.set_width(content_rect.width());
-                ui.set_clip_rect(content_rect);
-                for entry in &self.entries {
-                    match entry {
-                        OverlayEntry::Chat { message, translation } => {
-                            self.draw_chat_card(
-                                ui,
-                                message,
-                                translation.as_deref(),
-                                config,
-                                font.clone(),
-                                card_bg,
-                                card_border,
-                            );
-                        }
-                        OverlayEntry::System { text, style } => {
-                            let (icon, color, tint) = style.visuals();
-                            let color = hex_color(color, Color32::WHITE);
-                            if style.is_framed() {
-                                let tint = tint.unwrap_or("#101010");
-                                let tint = hex_color(tint, Color32::from_gray(16));
-                                let row = ui.available_rect_before_wrap();
-                                let row_height = ui.text_style_height(&egui::TextStyle::Body).max(font.size + 6.0);
-                                let row = egui::Rect::from_min_size(
-                                    egui::pos2(row.min.x, row.min.y),
-                                    egui::vec2(row.width(), row_height + 2.0),
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+            ui.set_clip_rect(content_rect);
+            egui::ScrollArea::vertical()
+                .stick_to_bottom(true)
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_width(content_rect.width());
+                    for entry in &self.entries {
+                        match entry {
+                            OverlayEntry::Chat { message, translation } => {
+                                self.draw_chat_card(
+                                    ui,
+                                    message,
+                                    translation.as_deref(),
+                                    config,
+                                    font.clone(),
+                                    card_bg,
+                                    card_border,
+                                    body_default,
+                                    tr_default,
+                                    dark_theme,
                                 );
-                                ui.painter().rect_filled(row, 3.0, tint);
                             }
-                            ui.label(
-                                RichText::new(format!("{} {}", icon, text))
-                                    .font(font.clone())
-                                    .color(color),
-                            );
+                            OverlayEntry::System { text, style } => {
+                                let (icon, color, tint) = style.visuals();
+                                let color = hex_color(color, Color32::WHITE);
+                                let color = if dark_theme { color } else { darken_for_light(color) };
+                                if style.is_framed() {
+                                    let tint = tint.unwrap_or("#101010");
+                                    let tint = hex_color(tint, Color32::from_gray(16));
+                                    let row = ui.available_rect_before_wrap();
+                                    let row_height = ui.text_style_height(&egui::TextStyle::Body).max(font.size + 6.0);
+                                    let row = egui::Rect::from_min_size(
+                                        egui::pos2(row.min.x, row.min.y),
+                                        egui::vec2(row.width(), row_height + 2.0),
+                                    );
+                                    ui.painter().rect_filled(row, 3.0, tint);
+                                }
+                                ui.label(
+                                    RichText::new(format!("{} {}", icon, text))
+                                        .font(font.clone())
+                                        .color(color),
+                                );
+                            }
                         }
+                        // 6px vertical gap between message cards.
+                        ui.add_space(6.0);
                     }
-                    // 6px vertical gap between message cards.
-                    ui.add_space(6.0);
-                }
-            });
+                });
+        });
 
         self.draw_alert(ui, config, alerts);
     }
@@ -242,6 +260,9 @@ impl OverlayView {
         font: FontId,
         card_bg: Color32,
         card_border: Color32,
+        body_default: Color32,
+        tr_default: Color32,
+        dark_theme: bool,
     ) {
         egui::Frame::default()
             .fill(card_bg)
@@ -249,7 +270,11 @@ impl OverlayView {
             .corner_radius(8.0)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                ui.vertical(|ui| {
+                // cross_justify(false) is critical: without it egui stretches
+                // rows vertically to fill the scroll area, creating empty gaps.
+                ui.with_layout(
+                    egui::Layout::top_down(egui::Align::Min).with_cross_justify(false),
+                    |ui| {
                     ui.spacing_mut().item_spacing.y = 4.0;
 
                     // Top row: fixed-height (22px) horizontal row with timestamp,
@@ -282,9 +307,10 @@ impl OverlayView {
 
                     // Message row: clean white text with inline emotes aligned to center.
                     let body_color = if message.is_highlighted {
-                        hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71))
+                        let color = hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71));
+                        if dark_theme { color } else { darken_for_light(color) }
                     } else {
-                        Color32::from_rgb(241, 245, 249) // #F1F5F9
+                        body_default
                     };
                     ui.with_layout(
                         egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
@@ -305,10 +331,8 @@ impl OverlayView {
                         let trimmed = translated.trim();
                         let unique = !trimmed.is_empty() && trimmed != message.text.trim();
                         if unique {
-                            let tr_color = hex_color(
-                                &config.translation_color,
-                                Color32::from_rgb(147, 197, 253), // #93C5FD
-                            );
+                            let tr_color = hex_color(&config.translation_color, tr_default);
+                            let tr_color = if dark_theme { tr_color } else { darken_for_light(tr_color) };
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(translated)
@@ -320,7 +344,7 @@ impl OverlayView {
                             );
                         }
                     }
-                });
+                    });
             });
         // Censored ranges are already rendered as block characters by the
         // sanitizer; the metadata is kept for future per-fragment styling.
@@ -549,19 +573,16 @@ fn load_emote_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
 }
 
 /// Delay in milliseconds from an `image` crate `Delay` (numerator/denominator is already ms).
-/// Missing or tiny delays become ~50ms (20 FPS) instead of stalling at 500ms+.
+/// Respect native GIF/WebP frame delays; only literally 0ms delays get the
+/// standard browser fallback of 25ms (40 FPS cap for degenerate frames).
 fn frame_delay_ms(delay: image::Delay) -> u64 {
     let (numer, denom) = delay.numer_denom_ms();
     let ms = if denom == 0 {
         0
     } else {
-        ((numer as u64 * 1000) + (denom as u64 / 2)) / denom as u64
+        (numer as u64 + (denom as u64 / 2)) / denom as u64
     };
-    if ms < 20 {
-        50
-    } else {
-        ms.clamp(40, 500)
-    }
+    if ms == 0 { 25 } else { ms }
 }
 
 /// Global elapsed clock -> (frame index, remaining ms in that frame).
@@ -632,3 +653,19 @@ fn readable_name_color(color: Color32) -> Color32 {
     Color32::from_rgb(blend(r), blend(g), blend(b))
 }
 
+
+/// Keep bright accent colors readable on light-theme cards.
+fn darken_for_light(color: Color32) -> Color32 {
+    let [r, g, b, a] = color.to_array();
+    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+    if lum <= 150.0 {
+        return color;
+    }
+    let factor = 0.55_f32;
+    Color32::from_rgba_unmultiplied(
+        (r as f32 * factor) as u8,
+        (g as f32 * factor) as u8,
+        (b as f32 * factor) as u8,
+        a,
+    )
+}
