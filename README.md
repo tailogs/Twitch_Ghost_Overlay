@@ -79,9 +79,9 @@ python twitch_ghost_overlay.py
 
 Если проект вам полезен, вы можете поддержать его разработку:
 
-- Telegram: [https://t.me/YOUR_USERNAME](https://t.me/YOUR_USERNAME) *(замените на реальную ссылку)*
-- Boosty: [https://boosty.to/YOUR_USERNAME](https://boosty.to/YOUR_USERNAME) *(замените на реальную ссылку)*
-- DonationAlerts: [https://www.donationalerts.com/r/YOUR_USERNAME](https://www.donationalerts.com/r/YOUR_USERNAME) *(замените на реальную ссылку)*
+* **Разработчик:** [Tailogs](https://github.com/tailogs)
+* **Все соцсети, Telegram-канал и поддержка проекта:** [tailogs.github.io](https://tailogs.github.io/)
+ogs.github.io](https://github.io)
 
 ## Лицензия
 
