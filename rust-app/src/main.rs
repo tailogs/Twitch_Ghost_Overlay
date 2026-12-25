@@ -10,6 +10,7 @@
 
 mod app;
 mod config;
+mod file_picker;
 mod http;
 mod i18n;
 mod irc;
@@ -54,7 +55,7 @@ fn main() -> eframe::Result<()> {
         overlay_visible: Arc::new(AtomicBool::new(overlay_config.overlay_visible)),
         click_through: Arc::new(AtomicBool::new(overlay_config.click_through)),
         animation_ticker: Arc::new(AtomicBool::new(false)),
-        batch_pending: Arc::new(AtomicBool::new(false)),
+        batch_pending: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
         events: event_tx,
         commands: command_tx,
         tray_actions: tray_action_tx,
@@ -199,13 +200,18 @@ fn run_network(
     });
 }
 
-/// Drive repaints from a background thread while animated emotes are visible.
+/// Drive repaints from a background thread ONLY while animated emotes are visible.
 /// On Windows an unfocused MousePassthrough(true) viewport can ignore egui's
 /// request_repaint_after after 1-2 frames, freezing GIF/WebP emote playback.
+/// When idle this thread never touches the shared state or request repaints.
 fn run_animation_ticker(handle: AppHandle) {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
     while !handle.is_shutting_down() {
+        if !handle.animation_ticker.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        }
         let frame_ms = if handle.state().overlay.fps_30 { 33 } else { 16 };
         std::thread::sleep(Duration::from_millis(frame_ms));
         if handle.is_shutting_down() || !handle.animation_ticker.load(Ordering::Relaxed) {
@@ -219,16 +225,28 @@ fn run_animation_ticker(handle: AppHandle) {
     }
 }
 
-/// Coalesce bursts of incoming chat/system events into one UI repaint per 16ms.
+/// Coalesce bursts of incoming chat/system events into one UI repaint.
+/// Blocks on a condvar until a real event arrives (zero idle wakeups).
 fn run_event_batcher(handle: AppHandle) {
-    use std::sync::atomic::Ordering;
     use std::time::Duration;
     while !handle.is_shutting_down() {
-        std::thread::sleep(Duration::from_millis(16));
+        let (lock, cvar) = &*handle.batch_pending;
+        let mut pending = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !*pending {
+            let (guard, _) = cvar
+                .wait_timeout(pending, Duration::from_millis(250))
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending = guard;
+        }
         if handle.is_shutting_down() {
             break;
         }
-        if handle.batch_pending.swap(false, Ordering::AcqRel) {
+        if *pending {
+            *pending = false;
+            drop(pending);
             handle.repaint_all();
         }
     }

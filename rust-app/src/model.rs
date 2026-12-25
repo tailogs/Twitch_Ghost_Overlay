@@ -6,7 +6,7 @@ use crate::log::LogBuffer;
 use crate::stats::Stats;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +67,7 @@ impl SystemStyle {
     }
 }
 
-/// Quoted parent message shown as a compact thread header above a replying card.
+/// Quoted parent message shown as a compact thread header inside a replying card.
 #[derive(Debug, Clone)]
 pub struct ReplyContext {
     pub author: String,
@@ -86,8 +86,11 @@ pub struct ChatMessage {
     pub timestamp: String,
     pub command_response: Option<String>,
     pub censored: Vec<(usize, usize)>,
-    /// Quoted context from IRC reply tags or a first `@mention` lookup.
+    /// Quoted context from IRC reply tags or any `@mention` of a recent author.
     pub reply_context: Option<ReplyContext>,
+    /// True for IRCv3 reply tags or any `@mention` matching a recent author;
+    /// drives the 16px right-indented thread style.
+    pub is_thread: bool,
     /// True for known chat bots or messages with promo links (amber accent card).
     pub is_bot: bool,
     /// Clean Twitch clip slug if the message contains a clip URL.
@@ -259,8 +262,8 @@ pub struct AppHandle {
     pub click_through: Arc<AtomicBool>,
     /// Set by the UI when visible animated emotes need continuous repaint ticks.
     pub animation_ticker: Arc<AtomicBool>,
-    /// Set when batchable chat events are waiting for the 16ms coalescing window.
-    pub batch_pending: Arc<AtomicBool>,
+    /// Signaled when a real batchable chat event arrives for the event batcher.
+    pub batch_pending: Arc<(Mutex<bool>, Condvar)>,
     pub events: tokio::sync::mpsc::Sender<UiEvent>,
     pub commands: tokio::sync::mpsc::Sender<ControlCommand>,
     pub tray_actions: std::sync::mpsc::Sender<TrayAction>,
@@ -280,6 +283,11 @@ impl AppHandle {
         self.shutdown.store(true, Ordering::Relaxed);
         self.control_visible.store(false, Ordering::Relaxed);
         let _ = self.commands.try_send(ControlCommand::Stop);
+        let (lock, cvar) = &*self.batch_pending;
+        if let Ok(mut pending) = lock.lock() {
+            *pending = true;
+            cvar.notify_all();
+        }
         self.repaint_all();
     }
 
@@ -337,8 +345,12 @@ impl AppHandle {
             tracing::warn!(error = %error, "UI event queue full, dropping event");
         }
         if batchable {
-            // Coalesce bursts of IRC messages into at most one repaint per 16ms.
-            self.batch_pending.store(true, Ordering::Release);
+            // Wake the batcher only when an actual chat event arrived.
+            let (lock, cvar) = &*self.batch_pending;
+            if let Ok(mut pending) = lock.lock() {
+                *pending = true;
+                cvar.notify_one();
+            }
         } else {
             self.repaint_all();
         }

@@ -271,14 +271,16 @@ pub fn has_mention(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// First `@username` mention (3-25 characters) in a message, case-preserved.
-pub fn first_mention(text: &str) -> Option<String> {
+/// Every `@username` mention (3-25 characters) in a message, case-preserved.
+pub fn mention_names(text: &str) -> Vec<String> {
     use std::sync::OnceLock;
     static MENTION_LOOKUP_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let re = MENTION_LOOKUP_RE.get_or_init(|| Regex::new(r"@([a-zA-Z0-9_]{3,25})").ok()).as_ref()?;
-    re.captures(text)
-        .and_then(|caps| caps.get(1))
-        .map(|m| m.as_str().to_owned())
+    let Some(re) = MENTION_LOOKUP_RE.get_or_init(|| Regex::new(r"@([a-zA-Z0-9_]{3,25})").ok()).as_ref() else {
+        return Vec::new();
+    };
+    re.captures_iter(text)
+        .filter_map(|caps| caps.get(1).map(|m| m.as_str().to_owned()))
+        .collect()
 }
 
 /// True for known chat bots or promo-link messages that should get an amber bot card.

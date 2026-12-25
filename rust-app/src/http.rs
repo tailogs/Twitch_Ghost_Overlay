@@ -14,15 +14,16 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_HTML_BYTES: usize = 512 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.2.1";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.2.2";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
 const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+const CLIP_METADATA_QUERY: &str =
+    "query Clip($slug: ID!) { clip(slug: $slug) { title thumbnailURL } }";
 const VIDEO_ACCESS_TOKEN_HASH: &str =
     "36b89d2507fce29e5ca551df756d27c1cfe079e2609642b4390aa4c35796eb11";
 
@@ -204,29 +205,50 @@ struct ClipPreview {
     thumbnail_bytes: Option<Vec<u8>>,
 }
 
-/// Fetch OpenGraph title / image for a Twitch clip with a hard 4s timeout.
+/// Fetch a Twitch clip's `title` and `thumbnailURL` directly from the public
+/// Twitch GraphQL endpoint (no SPA HTML scraping), then cache the thumbnail.
 async fn fetch_clip_preview(client: &reqwest::Client, slug: &str) -> Option<ClipPreview> {
     let work = async {
-        let url = links::clip_url(slug);
-        let response = client.get(&url).send().await.ok()?;
+        let body = serde_json::json!({
+            "operationName": "Clip",
+            "query": CLIP_METADATA_QUERY,
+            "variables": { "slug": slug },
+        });
+        let response = client
+            .post(TWITCH_GQL_URL)
+            .header("Client-ID", TWITCH_CLIENT_ID)
+            .json(&body)
+            .send()
+            .await
+            .ok()?;
         if !response.status().is_success() {
             return None;
         }
-        let html = bounded_bytes(response, MAX_HTML_BYTES).await?;
-        let html_text = String::from_utf8_lossy(&html);
-        let (title, thumbnail_url) = links::parse_og_meta(&html_text);
+        let value: serde_json::Value = response.json().await.ok()?;
+        let clip = &value["data"]["clip"];
+        let title = clip["title"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        let thumbnail_url = clip["thumbnailURL"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
         let thumbnail_bytes = if let Some(image_url) = &thumbnail_url {
-            download_thumbnail(client, image_url).await
+            download_thumbnail(client, slug, image_url).await
         } else {
             None
         };
+        if title.is_none() && thumbnail_bytes.is_none() {
+            return None;
+        }
         Some(ClipPreview {
             title,
             thumbnail_url,
             thumbnail_bytes,
         })
     };
-    tokio::time::timeout(Duration::from_secs(4), work).await.ok().flatten()
+    tokio::time::timeout(Duration::from_secs(6), work).await.ok().flatten()
 }
 
 async fn bounded_bytes(mut response: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
@@ -247,16 +269,30 @@ async fn bounded_bytes(mut response: reqwest::Response, max_bytes: usize) -> Opt
     Some(bytes)
 }
 
-async fn download_thumbnail(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
+async fn download_thumbnail(client: &reqwest::Client, slug: &str, url: &str) -> Option<Vec<u8>> {
+    if let Some(path) = crate::config::clip_thumbnail_path(slug) {
+        if let Ok(bytes) = fs::read(&path) {
+            if valid_image(&bytes) {
+                return Some(bytes);
+            }
+        }
+    }
     let response = client.get(url).send().await.ok()?;
     if !response.status().is_success() {
         return None;
     }
     let bytes = bounded_bytes(response, MAX_IMAGE_BYTES).await?;
-    let img = image::load_from_memory(&bytes).ok()?.thumbnail(96, 54);
+    let img = image::load_from_memory(&bytes).ok()?.thumbnail(160, 90);
     let mut out = Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    Some(out.into_inner())
+    let png = out.into_inner();
+    if let Some(path) = crate::config::clip_thumbnail_path(slug) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, &png);
+    }
+    Some(png)
 }
 
 fn quality_rank(quality: &serde_json::Value) -> u64 {

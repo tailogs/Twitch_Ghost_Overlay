@@ -8,13 +8,14 @@ use crate::i18n::{fmt, tr, Lang};
 use crate::links::{self, DownloadState, SavedLink};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
-use crate::overlay::{hex_color, OverlayView};
+use crate::overlay::{hex_color, load_cached_clip_thumbnail, load_thumbnail, OverlayView};
 use crate::tray::show_about_dialog;
 use crate::stats;
 use egui::{
-    Color32, Context, Pos2, RichText, Ui, Vec2, ViewportBuilder, ViewportClass, ViewportCommand,
-    ViewportId,
+    load::SizedTexture, Color32, Context, Image, Pos2, RichText, TextureHandle, Ui, Vec2,
+    ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
 };
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -89,7 +90,7 @@ impl ThemePalette {
                 warn_fg: Color32::from_rgb(161, 98, 7),
                 neutral_bg: Color32::from_rgb(234, 237, 242),
                 neutral_fg: Color32::from_rgb(95, 102, 114),
-                link: Color32::from_rgb(124, 58, 237),
+                link: Color32::from_rgb(3, 105, 161),       // #0369A1
             }
         }
     }
@@ -139,6 +140,17 @@ impl ThemePalette {
         });
     }
 }
+
+const ABOUT_TITLE: &str = "\u{041E}\u{0431} \u{0430}\u{0432}\u{0442}\u{043E}\u{0440}\u{0435}";
+const ABOUT_COPY_BTC: &str = "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C} BTC";
+const ABOUT_BTC: &str = "bc1qd8ptc4vjq9m4f553ehul4p33akdg55kgklrxmd";
+const ABOUT_LINKS: &[(&str, &str)] = &[
+    ("Website", "https://tailogs.github.io/"),
+    ("Telegram", "https://t.me/tailogs"),
+    ("GitHub", "https://github.com/tailogs"),
+    ("Boosty", "https://boosty.to/tailogs"),
+    ("DonationAlerts", "https://www.donationalerts.com/r/tailogs_"),
+];
 
 /// Full-width elevated card used throughout the control panel tabs.
 fn elevated_card<R>(
@@ -203,6 +215,8 @@ pub struct OverlayApp {
     overlay_view: OverlayView,
     control: ControlUi,
     last_geometry: Option<(i32, i32, i32, i32)>,
+    last_root_visible_cmd: Option<bool>,
+    last_viewport_passthrough: Option<bool>,
     last_opacity: f32,
     last_click_through: bool,
     last_overlay_visible: bool,
@@ -245,9 +259,11 @@ impl OverlayApp {
             events: Mutex::new(events),
             overlay_view: OverlayView::new(),
             last_geometry: Some(geometry),
-            last_opacity: opacity,
-            last_click_through: overlay.click_through,
-            last_overlay_visible: overlay.overlay_visible,
+            last_root_visible_cmd: None,
+            last_viewport_passthrough: None,
+            last_opacity: -1.0,
+            last_click_through: !overlay.click_through,
+            last_overlay_visible: !overlay.overlay_visible,
             last_topmost_assert: Instant::now(),
             control_position_initialized,
             #[cfg(windows)]
@@ -431,8 +447,12 @@ impl OverlayApp {
         let click_through = self.handle.click_through.load(Ordering::Relaxed);
 
         // IMPORTANT: keep root viewport visible to avoid winit/eframe event-loop sleep on Windows.
-        // "Hidden" overlay is rendered as a tiny transparent offscreen passthrough window.
-        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+        // Send this command once only: egui's send_viewport_cmd_to ALWAYS requests a repaint,
+        // so repeating it every frame causes a permanent idle repaint loop (~30% CPU).
+        if self.last_root_visible_cmd != Some(true) {
+            self.last_root_visible_cmd = Some(true);
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
+        }
 
         // Window-level alpha stays 255 while visible: individual card backdrops
         // own their >=200 alpha so 0% global background never hides chat text.
@@ -464,11 +484,14 @@ impl OverlayApp {
             self.last_geometry = Some(applied_geometry);
         }
 
-        // Keep mouse passthrough in sync at egui viewport level.
-        ctx.send_viewport_cmd_to(
-            ViewportId::ROOT,
-            ViewportCommand::MousePassthrough(apply_passthrough),
-        );
+        // Keep mouse passthrough in sync at egui viewport level, only on change.
+        if self.last_viewport_passthrough != Some(apply_passthrough) {
+            self.last_viewport_passthrough = Some(apply_passthrough);
+            ctx.send_viewport_cmd_to(
+                ViewportId::ROOT,
+                ViewportCommand::MousePassthrough(apply_passthrough),
+            );
+        }
 
         if (self.last_opacity - apply_alpha).abs() > 0.001
             || self.last_click_through != apply_passthrough
@@ -484,14 +507,10 @@ impl OverlayApp {
             self.last_overlay_visible = overlay_visible;
         }
 
-        // Re-apply Win32 styles every frame while passthrough is active, and
-        // gently re-assert topmost every 2s so stubborn games cannot cover us.
+        // Gently re-assert topmost every 2s so stubborn games cannot cover us.
         // Uses only SetWindowPos (no hooks / OpenProcess): anti-cheat safe.
         #[cfg(windows)]
         if let Some(hwnd) = self.hwnd {
-            if apply_passthrough {
-                set_click_through(hwnd, true);
-            }
             if overlay_visible && self.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
                 self.last_topmost_assert = Instant::now();
                 assert_topmost(hwnd);
@@ -545,6 +564,16 @@ impl eframe::App for OverlayApp {
                 }
                 UiEvent::ClipPreview { .. } | UiEvent::LinkDownload { .. } => {
                     links::apply_ui_event(&self.handle, &event);
+                    if let UiEvent::ClipPreview {
+                        slug,
+                        thumbnail_bytes: Some(bytes),
+                        ..
+                    } = &event
+                    {
+                        if let Some(texture) = load_thumbnail(ctx, slug, bytes) {
+                            self.control.clip_thumbnails.insert(slug.clone(), texture);
+                        }
+                    }
                     self.overlay_view
                         .apply_event(ctx, event, max_messages, language, animation_mode);
                 }
@@ -599,12 +628,16 @@ impl eframe::App for OverlayApp {
                 } else {
                     if ctx.input(|input| input.viewport().close_requested()) {
                         handle.hide_control();
+                        control.about_open = false;
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                         return;
                     }
                     control.update(ctx, &handle, language);
                 }
             });
+            if self.control.about_open {
+                self.control.draw_about_window(ctx);
+            }
         }
 
         // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
@@ -663,6 +696,8 @@ struct ControlUi {
     synced_alert: Option<usize>,
     update_check: UpdateCheck,
     links_filter: LinksFilter,
+    clip_thumbnails: HashMap<String, TextureHandle>,
+    about_open: bool,
     last_auto_save: Instant,
     last_saved_signature: Option<String>,
     last_saved_overlay_visible: bool,
@@ -690,6 +725,8 @@ impl ControlUi {
             synced_alert: None,
             update_check: UpdateCheck::Idle,
             links_filter: LinksFilter::All,
+            clip_thumbnails: HashMap::new(),
+            about_open: false,
             last_auto_save: Instant::now(),
             last_saved_signature: Some(sig),
         }
@@ -757,6 +794,58 @@ impl ControlUi {
 
     fn set_status(&mut self, text: impl Into<String>) {
         self.status = Some((text.into(), Instant::now()));
+    }
+
+    /// Theme-styled internal "About author" window with links and BTC copy.
+    fn draw_about_window(&mut self, ctx: &Context) {
+        let theme = ThemePalette::new(self.draft.app.dark_theme);
+        theme.apply_to_ctx(ctx);
+        let mut open = self.about_open;
+        egui::Window::new(ABOUT_TITLE)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .default_width(286.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(theme.card_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                    .corner_radius(10.0)
+                    .inner_margin(egui::Margin::symmetric(18, 14)),
+            )
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.set_min_width(248.0);
+                for (label, url) in ABOUT_LINKS {
+                    let button = egui::Button::new(
+                        RichText::new(*label).size(12.5).color(theme.link).underline(),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE)
+                    .corner_radius(4.0);
+                    if ui.add(button).clicked() {
+                        links::open_url_in_browser(url);
+                    }
+                }
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(ABOUT_BTC)
+                        .size(10.5)
+                        .monospace()
+                        .color(theme.muted),
+                );
+                let copy = egui::Button::new(
+                    RichText::new(ABOUT_COPY_BTC).size(12.0).color(theme.link),
+                )
+                .fill(theme.button_inactive)
+                .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                .corner_radius(6.0);
+                if ui.add(copy).clicked() {
+                    ctx.copy_text(ABOUT_BTC.to_owned());
+                }
+            });
+        self.about_open = open;
     }
 
     fn update(&mut self, ctx: &Context, handle: &AppHandle, language: Lang) {
@@ -935,6 +1024,19 @@ impl ControlUi {
                 ui.label(RichText::new(text.clone()).color(theme.ok_fg));
             }
         }
+        // Unobtrusive bottom-right author footer.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let button = egui::Button::new(
+                RichText::new("Tailogs").size(10.5).color(theme.muted),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(4.0)
+            .min_size(egui::vec2(0.0, 18.0));
+            if ui.add(button).clicked() {
+                self.about_open = !self.about_open;
+            }
+        });
     }
 
     fn do_connect(&mut self, handle: &AppHandle, language: Lang) {
@@ -1104,11 +1206,32 @@ impl ControlUi {
                                 }
                             });
                             ui.add_space(3.0);
-                            let headline = link.title.as_deref().unwrap_or(&link.url);
-                            ui.label(RichText::new(headline).size(12.5).color(theme.text));
-                            if link.title.is_some() {
-                                ui.label(RichText::new(&link.url).small().color(theme.muted));
+                            if let Some(slug) = link.clip_slug.as_deref() {
+                                if !self.clip_thumbnails.contains_key(slug) {
+                                    if let Some(texture) = load_cached_clip_thumbnail(ui.ctx(), slug) {
+                                        self.clip_thumbnails.insert(slug.to_owned(), texture);
+                                    }
+                                }
                             }
+                            ui.horizontal_top(|ui| {
+                                if let Some(slug) = link.clip_slug.as_deref() {
+                                    if let Some(texture) = self.clip_thumbnails.get(slug) {
+                                        ui.add(
+                                            Image::new(SizedTexture::from_handle(texture))
+                                                .fit_to_exact_size(egui::vec2(128.0, 72.0)),
+                                        );
+                                    }
+                                }
+                                ui.vertical(|ui| {
+                                    let headline = link.title.as_deref().unwrap_or(&link.url);
+                                    ui.label(
+                                        RichText::new(headline).size(12.5).color(theme.text),
+                                    );
+                                    if link.title.is_some() {
+                                        ui.label(RichText::new(&link.url).small().color(theme.muted));
+                                    }
+                                });
+                            });
                             ui.add_space(4.0);
                             ui.horizontal_wrapped(|ui| {
                                 if ui.button(tr(language, "links_open")).clicked() {
@@ -1447,7 +1570,21 @@ impl ControlUi {
                 let img = ui.text_edit_singleline(&mut self.alert_image_input);
                 if img.changed() { self.alert_image_input = sanitize_ui_text(&self.alert_image_input, 512); }
                 if ui.button(tr(language, "browse")).clicked() {
-                    self.set_status(tr(language, "browse_hint"));
+                    if let Some(path) = crate::file_picker::pick_alert_image() {
+                        self.alert_image_input = path.clone();
+                        if let Some(index) = self.selected_alert {
+                            if let Some(alert) = self.draft.alerts.alerts.get_mut(index) {
+                                alert.image_url = path.clone();
+                                crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                                self.last_saved_signature = Some(config_signature(&self.draft));
+                                handle.send_command(ControlCommand::FetchAlert {
+                                    index,
+                                    url: path,
+                                });
+                            }
+                        }
+                        self.set_status(tr(language, "browse_hint"));
+                    }
                 }
                 ui.label(tr(language, "label"));
                 let lbl = ui.text_edit_singleline(&mut self.alert_label_input);
@@ -1507,10 +1644,17 @@ impl ControlUi {
             if ui.button(tr(language, "test_alert")).clicked() {
                 let index = self.selected_alert.unwrap_or(0);
                 handle.send_event(UiEvent::Alert { index, bytes: None });
+                if let Some(alert) = self.draft.alerts.alerts.get(index) {
+                    if !alert.image_url.is_empty() {
+                        handle.send_command(ControlCommand::FetchAlert {
+                            index,
+                            url: alert.image_url.clone(),
+                        });
+                    }
+                }
                 self.set_status(tr(language, "test_alert_hint"));
             }
         });
-        let _ = handle;
     }
 
     fn filters_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, _theme: ThemePalette) {

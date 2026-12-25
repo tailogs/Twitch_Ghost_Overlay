@@ -21,6 +21,7 @@ pub const LOG_FILE: &str = "app.log";
 pub const LOG_OLD_FILE: &str = "app.log.old";
 pub const STATS_DIR: &str = "chat_logs";
 pub const EMOTE_DIR: &str = "emote_cache";
+pub const CLIP_THUMB_DIR: &str = "clip_thumb_cache";
 pub const LINKS_HISTORY_FILE: &str = "links_history.jsonl";
 pub const CLIPS_DIR: &str = "clips";
 
@@ -38,6 +39,17 @@ pub fn app_dir() -> PathBuf {
 
 pub fn path_in_app_dir(name: &str) -> PathBuf {
     app_dir().join(name)
+}
+
+/// Filesystem cache path for a Twitch clip thumbnail, keyed by a safe slug.
+pub fn clip_thumbnail_path(slug: &str) -> Option<PathBuf> {
+    if slug.is_empty()
+        || slug.len() > 64
+        || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(path_in_app_dir(CLIP_THUMB_DIR).join(format!("{}.png", slug)))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

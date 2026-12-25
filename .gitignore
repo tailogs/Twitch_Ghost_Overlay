@@ -51,3 +51,6 @@ venv.bak/
 # Rust
 rust-app/target/
 target/
+
+# Local Obsidian notes (do not commit)
+obsidian_notes/

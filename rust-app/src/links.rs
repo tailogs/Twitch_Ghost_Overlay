@@ -105,10 +105,11 @@ pub fn append_link(link: &SavedLink) {
     }
 }
 
-/// Rewrite the bounded history (used when metadata such as a clip title changes).
+/// Rewrite the bounded history in chronological order (oldest line first,
+/// matching `append_link` and `load_recent_links`).
 pub fn save_all(links: &VecDeque<SavedLink>) {
     let mut content = String::new();
-    for link in links.iter().rev().take(MAX_LINKS) {
+    for link in links.iter().skip(links.len().saturating_sub(MAX_LINKS)) {
         let mut persisted = link.clone();
         if persisted.download_state == DownloadState::Downloading {
             persisted.download_state = DownloadState::Idle;
@@ -135,8 +136,8 @@ pub fn extract_urls(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i + 7 <= bytes.len() {
-        let starts_http = bytes[i..].starts_with(b"https://");
-        let starts_plain = bytes[i..].starts_with(b"http://");
+        let starts_http = bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://");
+        let starts_plain = bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://");
         if !starts_http && !starts_plain {
             i += 1;
             continue;
@@ -189,10 +190,13 @@ pub fn extract_urls(text: &str) -> Vec<String> {
 /// `twitch.tv/<channel>/clip/<slug>`, stripping any query parameters.
 pub fn parse_clip_slug(url: &str) -> Option<String> {
     let no_query = url.split(['?', '#']).next().unwrap_or(url);
-    let no_scheme = no_query
-        .strip_prefix("https://")
-        .or_else(|| no_query.strip_prefix("http://"))
-        .unwrap_or(no_query);
+    let no_scheme = if no_query.len() >= 8 && no_query[..8].eq_ignore_ascii_case("https://") {
+        &no_query[8..]
+    } else if no_query.len() >= 7 && no_query[..7].eq_ignore_ascii_case("http://") {
+        &no_query[7..]
+    } else {
+        no_query
+    };
     let no_scheme = no_scheme.trim_start_matches("www.").trim_start_matches("m.");
     let parts: Vec<&str> = no_scheme.split('/').filter(|part| !part.is_empty()).collect();
     let slug = if parts.first().is_some_and(|host| host.eq_ignore_ascii_case("clips.twitch.tv")) {
@@ -212,10 +216,6 @@ pub fn parse_clip_slug(url: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-pub fn clip_url(slug: &str) -> String {
-    format!("https://clips.twitch.tv/{}", slug)
 }
 
 /// Percent-encode a query component without adding dependencies.
@@ -242,49 +242,6 @@ pub fn sanitize_filename(value: &str) -> String {
     }
     let cleaned = out.trim_matches('_').to_owned();
     if cleaned.is_empty() { "clip".to_owned() } else { cleaned }
-}
-
-pub fn html_unescape(value: &str) -> String {
-    value
-        .replace("&amp;", "&")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&#x27;", "'")
-}
-
-pub fn parse_og_meta(html: &str) -> (Option<String>, Option<String>) {
-    let mut title = None;
-    let mut image = None;
-    for tag in html.split('<').filter(|part| part.starts_with("meta")) {
-        let lower = tag.to_ascii_lowercase();
-        let prop = if lower.contains("property=\"og:title\"") || lower.contains("property='og:title'") {
-            Some("title")
-        } else if lower.contains("property=\"og:image\"") || lower.contains("property='og:image'") {
-            Some("image")
-        } else {
-            None
-        };
-        let Some(kind) = prop else { continue };
-        let Some(content_start) = tag.find("content=") else { continue };
-        let rest = &tag[content_start + "content=".len()..];
-        let Some(quote) = rest.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-            continue;
-        };
-        let Some(end_rel) = rest[1..].find(quote) else { continue };
-        let value = html_unescape(&rest[1..1 + end_rel]).trim().to_owned();
-        if value.is_empty() {
-            continue;
-        }
-        match kind {
-            "title" if title.is_none() => title = Some(value),
-            "image" if image.is_none() => image = Some(value),
-            _ => {}
-        }
-    }
-    (title, image)
 }
 
 /// Persist every detected URL immediately and enqueue clip metadata fetches.

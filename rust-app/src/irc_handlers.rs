@@ -3,7 +3,7 @@
 use crate::irc_parse::IrcLine;
 use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemStyle, UiEvent};
 use crate::sanitize::{
-    censor_profanity, first_mention, format_duration, has_highlight,
+    censor_profanity, format_duration, has_highlight, mention_names,
     is_bot_message, is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
     sanitize_message, sanitize_username, valid_emote_id,
 };
@@ -80,6 +80,17 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         return;
     }
 
+    let fallback_color = color_for_user(&login);
+    let name_color = sanitize_color({
+        let color = line.tag("color");
+        if color.is_empty() { &fallback_color } else { color }
+    });
+
+    // Capture EVERY URL from raw IRC text before bot/user filters or empty-text
+    // checks can drop the PRIVMSG. Applies to bots and regular chat alike.
+    let timestamp = clock_string();
+    crate::links::record_urls(handle, &line.trailing, &display_name, &name_color, &timestamp);
+
     if is_user_ignored(
         &login,
         &state.filters.ignored_users,
@@ -88,12 +99,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         state.stats.filtered_messages = state.stats.filtered_messages.saturating_add(1);
         return;
     }
-
-    let fallback_color = color_for_user(&login);
-    let name_color = sanitize_color({
-        let color = line.tag("color");
-        if color.is_empty() { &fallback_color } else { color }
-    });
 
     let badge = if line.tag("badges").starts_with("broadcaster") {
         Some("[LIVE]".to_owned())
@@ -141,8 +146,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         || !line.tag("reply-parent-msg-id").is_empty();
     let first_msg = line.tag("first-msg") == "1";
 
-    // Prefer IRCv3 reply tags, otherwise resolve the first `@mention` against
-    // the ring buffer of the last 100 parsed messages.
+    // Prefer IRCv3 reply tags, otherwise resolve ANY `@mention` in the text
+    // against the ring buffer of the last 100 parsed messages.
     let reply_context = {
         let parent_body = line.tag("reply-parent-msg-body");
         let parent_name = line.tag("reply-parent-display-name");
@@ -161,23 +166,25 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
                     snippet: truncate_snippet(&snippet, 160),
                 })
             }
-        } else if let Some(mentioned) = first_mention(&line.trailing) {
-            let target = mentioned.to_ascii_lowercase();
-            state.recent_messages.iter().rev().find_map(|prev| {
-                let prev_login = prev.display_name.to_ascii_lowercase();
-                if prev_login == target {
-                    Some(ReplyContext {
-                        author: prev.display_name.clone(),
-                        snippet: truncate_snippet(&prev.text, 160),
-                    })
-                } else {
-                    None
-                }
-            })
         } else {
-            None
+            mention_names(&text).iter().find_map(|mentioned| {
+                let target = mentioned.to_ascii_lowercase();
+                state.recent_messages.iter().rev().find_map(|prev| {
+                    let prev_login = prev.display_name.to_ascii_lowercase();
+                    if prev_login == target {
+                        Some(ReplyContext {
+                            author: prev.display_name.clone(),
+                            snippet: truncate_snippet(&prev.text, 160),
+                        })
+                    } else {
+                        None
+                    }
+                })
+            })
         }
     };
+    // IRCv3 reply tags and resolved @mentions both use the thread indent.
+    let is_thread = is_reply || reply_context.is_some();
 
     state.stats.record_message(
         &login,
@@ -279,11 +286,9 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         format!("{}: {}", display_name, censored_text),
     );
 
-    let timestamp = clock_string();
     let clip_slug = crate::links::extract_urls(&line.trailing)
         .into_iter()
         .find_map(|url| crate::links::parse_clip_slug(&url));
-    crate::links::record_urls(handle, &line.trailing, &display_name, &name_color, &timestamp);
 
     let message = ChatMessage {
         id: line.tags.get("id").cloned(),
@@ -297,6 +302,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         command_response,
         censored: censored_ranges,
         reply_context,
+        is_thread,
         is_bot: is_bot_message(&login, &line.trailing),
         clip_slug,
         created_at: Instant::now(),
