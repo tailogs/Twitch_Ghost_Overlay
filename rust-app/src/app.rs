@@ -284,6 +284,10 @@ impl OverlayApp {
     }
 
     fn control_builder(&mut self, language: Lang) -> ViewportBuilder {
+        // Visibility is driven by the shared `control_visible` flag so a native
+        // `ShowWindow(SW_HIDE)` from the X button is never undone by the next
+        // frame re-asserting `with_visible(true)`.
+        let visible = self.handle.is_control_visible();
         let mut builder = ViewportBuilder::default()
             .with_title(tr(language, "app_title"))
             .with_inner_size(Vec2::new(580.0, 560.0))
@@ -291,7 +295,7 @@ impl OverlayApp {
             // The window is always created visible; actual hide/show to the
             // tray is done natively via ShowWindow on the retained HWND so the
             // viewport is never destroyed and reopening is instantaneous.
-            .with_visible(true)
+            .with_visible(visible)
             .with_resizable(true)
             .with_taskbar(true);
         // Center on the primary monitor once at startup, then let the window
@@ -383,6 +387,9 @@ impl OverlayApp {
                     self.control.draft.overlay.overlay_visible = visible;
                     self.control.last_saved_overlay_visible = visible;
                     self.control.last_saved_signature = Some(config_signature(&self.control.draft));
+                    // Wake the overlay viewport immediately so showing it (and its
+                    // backdrop, even with no messages) is visible without delay.
+                    ctx.request_repaint_of(ViewportId::ROOT);
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::ToggleClickThrough => {
@@ -414,14 +421,16 @@ impl OverlayApp {
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::ToggleTheme => {
+                    // Route through the exact same function as the Settings
+                    // Light/Dark buttons so both paths apply the same theme file
+                    // and refresh both viewports identically.
                     let dark_theme = {
-                        let mut state = self.handle.state();
-                        state.app.dark_theme = !state.app.dark_theme;
-                        state.app.dark_theme
+                        let state = self.handle.state();
+                        !state.app.dark_theme
                     };
                     self.control.draft.app.dark_theme = dark_theme;
-                    #[cfg(windows)]
-                    crate::tray::apply_windows_theme(dark_theme);
+                    self.control.draft.app.theme_name = theme::theme_name_for(dark_theme).to_owned();
+                    theme::apply_theme(&self.handle, dark_theme);
                     let (overlay, app, filters, alerts) = {
                         let st = self.handle.state();
                         (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
@@ -433,6 +442,10 @@ impl OverlayApp {
                         crate::config::save(ALERTS_CONFIG_FILE, &alerts);
                     });
                     self.control.last_saved_signature = Some(config_signature(&self.control.draft));
+                    // Force-refresh both viewports so the new palette is visible
+                    // immediately, even while the app is otherwise idle.
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                    ctx.request_repaint_of(control_viewport());
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::ClearChat => {
@@ -617,8 +630,14 @@ impl eframe::App for OverlayApp {
         let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
         let mut animate_emotes = false;
         let overlay_empty = self.overlay_view.is_empty();
+        // Even with no messages, an enabled backdrop must render so showing the
+        // overlay from the tray immediately reveals the tinted panel.
+        let backdrop_enabled = {
+            let state = self.handle.state();
+            state.overlay.bg_enabled && state.overlay.opacity > 0.0
+        };
         if overlay_visible {
-            if overlay_empty {
+            if overlay_empty && !backdrop_enabled {
                 // Nothing to render: keep framebuffer transparent and skip layout/repaint timers.
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -1077,10 +1096,10 @@ impl ControlUi {
                             .button(RichText::new(format!("{} {}", icon, theme_hint)).size(11.5))
                             .clicked()
                         {
-                            self.draft.app.dark_theme = !self.draft.app.dark_theme;
-                            self.draft.app.theme_name = if self.draft.app.dark_theme { "dark".to_owned() } else { "light".to_owned() };
-                            #[cfg(windows)]
-                            crate::tray::apply_windows_theme(self.draft.app.dark_theme);
+                            let next_dark = !self.draft.app.dark_theme;
+                            self.draft.app.dark_theme = next_dark;
+                            self.draft.app.theme_name = theme::theme_name_for(next_dark).to_owned();
+                            theme::apply_theme(handle, next_dark);
                         }
                     });
                 });
@@ -1469,9 +1488,9 @@ impl ControlUi {
                 .selectable_value(&mut self.draft.app.dark_theme, false, tr(language, "theme_light"))
                 .changed();
             if changed_dark || changed_light {
-                self.draft.app.theme_name = if self.draft.app.dark_theme { "dark".to_owned() } else { "light".to_owned() };
-                #[cfg(windows)]
-                crate::tray::apply_windows_theme(self.draft.app.dark_theme);
+                let dark = self.draft.app.dark_theme;
+                self.draft.app.theme_name = theme::theme_name_for(dark).to_owned();
+                theme::apply_theme(handle, dark);
             }
         });
         ui.horizontal(|ui| {
@@ -1488,14 +1507,33 @@ impl ControlUi {
                     for name in names {
                         let label = name.clone();
                         if ui.selectable_value(&mut self.draft.app.theme_name, name.clone(), label).clicked() {
-                            // Keep dark_theme roughly in sync for tray/menu heuristics.
+                            // Keep dark_theme roughly in sync for tray/menu heuristics,
+                            // and refresh both viewports so the new file applies instantly.
                             let loaded = theme::load_theme(&name);
                             self.draft.app.dark_theme = loaded.dark;
                             #[cfg(windows)]
                             crate::tray::apply_windows_theme(self.draft.app.dark_theme);
+                            theme::force_refresh_viewports(handle);
                         }
                     }
                 });
+        });
+        ui.separator();
+
+        // Subtle localized note: anonymous IRC only receives text Channel
+        // Points rewards; click-only rewards never reach IRC.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("\u{2139}")
+                    .size(12.5)
+                    .color(theme.link),
+            );
+            ui.label(
+                RichText::new(tr(language, "rewards_hint"))
+                    .size(11.5)
+                    .italics()
+                    .color(theme.muted),
+            );
         });
         ui.separator();
 

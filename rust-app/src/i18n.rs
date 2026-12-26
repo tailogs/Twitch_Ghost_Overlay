@@ -184,6 +184,8 @@ const EN: &[(&str, &str)] = &[
     ("notice_resub", "{} renewed the subscription ({} mo., streak {})"),
     ("notice_subgift", "{} gifted a subscription to {}!"),
     ("notice_raid", "Raid: {} viewers from {}!"),
+    ("reward_badge", "Channel Reward"),
+    ("rewards_hint", "Anonymous IRC mode shows only text-based Channel Points rewards. Click-only rewards (without text) are not sent by Twitch IRC."),
 ];
 
 const RU: &[(&str, &str)] = &[
@@ -353,6 +355,8 @@ const RU: &[(&str, &str)] = &[
     ("notice_resub", "{} \u{043F}\u{0440}\u{043E}\u{0434}\u{043B}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} ({} \u{043C}\u{0435}\u{0441}., \u{0441}\u{0435}\u{0440}\u{0438}\u{044F} {})"),
     ("notice_subgift", "{} \u{043F}\u{043E}\u{0434}\u{0430}\u{0440}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} {}!"),
     ("notice_raid", "\u{0420}\u{0435}\u{0439}\u{0434}: {} \u{0437}\u{0440}\u{0438}\u{0442}\u{0435}\u{043B}\u{0435}\u{0439} \u{043E}\u{0442} {}!"),
+    ("reward_badge", "\u{041D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{0430} \u{0437}\u{0430} \u{0431}\u{0430}\u{043B}\u{043B}\u{044B}"),
+    ("rewards_hint", "\u{0412} \u{0430}\u{043D}\u{043E}\u{043D}\u{0438}\u{043C}\u{043D}\u{043E}\u{043C} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{0435} IRC \u{043F}\u{043E}\u{043A}\u{0430}\u{0437}\u{044B}\u{0432}\u{0430}\u{044E}\u{0442}\u{0441}\u{044F} \u{0442}\u{043E}\u{043B}\u{044C}\u{043A}\u{043E} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{043E}\u{0432}\u{044B}\u{0435} \u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0437}\u{0430} \u{0431}\u{0430}\u{043B}\u{043B}\u{044B}: \u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0431}\u{0435}\u{0437} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{0430} (\u{0442}\u{043E}\u{043B}\u{044C}\u{043A}\u{043E} \u{043A}\u{043B}\u{0438}\u{043A}) Twitch \u{043D}\u{0435} \u{043E}\u{0442}\u{043F}\u{0440}\u{0430}\u{0432}\u{043B}\u{044F}\u{0435}\u{0442} \u{0432} IRC."),
 ];
 
 pub fn tr(language: Lang, key: &str) -> &'static str {

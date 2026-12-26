@@ -34,8 +34,13 @@ struct OverlayPalette {
     quote_author: Color32,
     accent: Color32,
     bot_accent: Color32,
+    reward_accent: Color32,
     tr_text: Color32,
     tr_bar: Color32,
+    /// Translucent veil behind the whole chat column (soft gray in light theme).
+    backdrop: Color32,
+    /// Maximum veil strength (0..=255), scaled by the configured opacity.
+    backdrop_alpha: u8,
 }
 
 impl OverlayPalette {
@@ -50,8 +55,11 @@ impl OverlayPalette {
             quote_author: parse_hex(&o.quote_author, Color32::from_rgb(167, 139, 250)),
             accent: parse_hex(&o.accent, Color32::from_rgb(139, 92, 246)),
             bot_accent: parse_hex(&o.bot_accent, Color32::from_rgb(245, 158, 11)),
+            reward_accent: parse_hex(&o.accent, Color32::from_rgb(139, 92, 246)),
             tr_text: parse_hex(&o.tr_text, Color32::from_rgb(224, 242, 254)),
             tr_bar: parse_hex(&o.tr_bar, Color32::from_rgb(56, 189, 248)),
+            backdrop: parse_hex(&o.backdrop, Color32::from_rgb(10, 10, 10)),
+            backdrop_alpha: o.backdrop_alpha,
         }
     }
 }
@@ -607,9 +615,32 @@ impl OverlayView {
         mode: AnimationMode,
     ) {
         let ctx = ui.ctx().clone();
+        let palette = OverlayPalette::from_theme(theme);
+        let ui_scale = config.ui_scale.clamp(0.75, 1.5);
+        let right_side = config.overlay_side == OverlaySide::Right;
+        let rect = ui.max_rect();
+        // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
+        // Floor at the full-card minimum (scaled) so a transient narrow viewport can
+        // never force 1-character line wraps or clip cards against x = 0. The floor
+        // is always held at `380.0 * ui_scale` logical points (never below it) so
+        // glyph coordinates and card geometry stay undistorted at every scale.
+        let scaled_card_min = (OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil();
+        let min_viewport = scaled_card_min.max(crate::config::MIN_OVERLAY_WIDTH as f32);
+        let effective_width = rect.width().max(min_viewport);
+        let effective_rect = egui::Rect::from_min_size(
+            rect.min,
+            egui::vec2(effective_width, rect.height()),
+        );
+        // The backdrop is drawn BEFORE the empty-state early return, so showing
+        // the overlay from the tray immediately reveals the tinted panel even
+        // when there are no messages yet (e.g. before chat arrives).
+        if config.bg_enabled && config.opacity > 0.0 {
+            let bg = backdrop_color(config, &palette);
+            ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
+        }
         if self.is_empty() {
-            // Safety net: empty overlay should be a no-op frame (no layout/repaint scheduling).
-            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::TRANSPARENT);
+            // No messages/alerts: keep the (optional) backdrop, skip all layout
+            // and repaint scheduling so the idle app stays at 0% CPU.
             return;
         }
         let high_quality = config.high_quality_emotes;
@@ -627,29 +658,6 @@ impl OverlayView {
                 }
                 ctx.request_repaint();
             }
-        }
-
-        let palette = OverlayPalette::from_theme(theme);
-        let ui_scale = config.ui_scale.clamp(0.75, 1.5);
-        let right_side = config.overlay_side == OverlaySide::Right;
-        let rect = ui.max_rect();
-        // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
-        // Floor at the full-card minimum (scaled) so a transient narrow viewport can
-        // never force 1-character line wraps or clip cards against x = 0. The floor
-        // is always held at `380.0 * ui_scale` logical points (never below it) so
-        // glyph coordinates and card geometry stay undistorted at every scale.
-        let scaled_card_min = (OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil();
-        let min_viewport = scaled_card_min.max(crate::config::MIN_OVERLAY_WIDTH as f32);
-        let effective_width = rect.width().max(min_viewport);
-        let effective_rect = egui::Rect::from_min_size(
-            rect.min,
-            egui::vec2(effective_width, rect.height()),
-        );
-        if config.bg_enabled && config.opacity > 0.0 {
-            let bg = hex_color(&config.bg_color, Color32::from_gray(10));
-            let alpha = (config.opacity.clamp(0.0, 1.0) * 220.0).round() as u8;
-            let bg = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha);
-            ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
         }
 
         let font = FontId::monospace((config.font_size.clamp(6, 72) as f32 * ui_scale).round());
@@ -823,9 +831,23 @@ impl OverlayView {
         ui_scale: f32,
         right_side: bool,
     ) -> f32 {
+        // Channel Points text rewards get a crisp accent border + subtle tint so
+        // they stand out from normal chat, Twitch-chat style.
+        let (frame_fill, frame_stroke) = if message.is_reward {
+            let tint = palette.reward_accent;
+            let fill = Color32::from_rgba_unmultiplied(
+                ((palette.card_bg.r() as u16 + tint.r() as u16 * 2) / 3) as u8,
+                ((palette.card_bg.g() as u16 + tint.g() as u16 * 2) / 3) as u8,
+                ((palette.card_bg.b() as u16 + tint.b() as u16 * 2) / 3) as u8,
+                palette.card_bg.a(),
+            );
+            (fill, egui::Stroke::new((1.6 * ui_scale).max(1.5), tint))
+        } else {
+            (palette.card_bg, egui::Stroke::new(1.0_f32, palette.card_border))
+        };
         let frame = egui::Frame::default()
-            .fill(palette.card_bg)
-            .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
+            .fill(frame_fill)
+            .stroke(frame_stroke)
             .corner_radius(8.0 * ui_scale)
             .inner_margin(egui::Margin {
                 left: (11.0 * ui_scale).round() as i8,
@@ -841,6 +863,34 @@ impl OverlayView {
                     egui::Layout::top_down(align).with_cross_justify(false),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0 * ui_scale;
+
+                        // Localized "Channel Reward" badge above the message text.
+                        if message.is_reward {
+                            let badge_font = bold_font((font.size * 0.82).max(9.0 * ui_scale));
+                            let label = tr(language, "reward_badge");
+                            let galley = ui.painter().layout_no_wrap(
+                                label.to_owned(),
+                                badge_font,
+                                palette.reward_accent,
+                            );
+                            let pad = egui::vec2(7.0 * ui_scale, 2.0 * ui_scale);
+                            let (badge_rect, _) =
+                                ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
+                            let tint = Color32::from_rgba_unmultiplied(
+                                palette.reward_accent.r(),
+                                palette.reward_accent.g(),
+                                palette.reward_accent.b(),
+                                28,
+                            );
+                            ui.painter().rect_filled(badge_rect, 4.0 * ui_scale, tint);
+                            ui.painter().rect_stroke(
+                                badge_rect,
+                                4.0 * ui_scale,
+                                egui::Stroke::new(1.0_f32, palette.reward_accent),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().galley(badge_rect.min + pad, galley, palette.reward_accent);
+                        }
 
                         // Wrapped 3-line reply quote box stays strictly inside this
                         // card's allocate_ui_with_layout container and clip rect.
@@ -994,8 +1044,9 @@ impl OverlayView {
                     },
                 );
             });
-        // Known chat bots / promo links get an amber accent bar.
-        if message.is_bot {
+        // Known chat bots / promo links get an amber accent bar; reward cards
+        // use the reward accent instead (bot styling wins if both apply).
+        if message.is_bot || message.is_reward {
             let rect = frame.response.rect;
             let bar_w = 3.5 * ui_scale;
             let bar_rect = if right_side {
@@ -1003,7 +1054,12 @@ impl OverlayView {
             } else {
                 egui::Rect::from_min_size(rect.min, egui::vec2(bar_w, rect.height()))
             };
-            ui.painter().rect_filled(bar_rect, 1.5 * ui_scale, palette.bot_accent);
+            let bar = if message.is_bot {
+                palette.bot_accent
+            } else {
+                palette.reward_accent
+            };
+            ui.painter().rect_filled(bar_rect, 1.5 * ui_scale, bar);
         }
         let _ = &message.censored;
         frame.response.rect.height()
@@ -1611,6 +1667,21 @@ fn role_badge(badge: &str) -> (&'static str, Color32) {
 
 pub fn hex_color(value: &str, fallback: Color32) -> Color32 {
     Color32::from_hex(value).unwrap_or_else(|_| fallback)
+}
+
+/// Tint behind the whole chat column. Dark themes honor the user's custom
+/// `bg_color`; the light theme uses the soft gray theme veil instead of a dark
+/// tint, so a light overlay never shows a harsh black box.
+fn backdrop_color(config: &OverlayConfig, palette: &OverlayPalette) -> Color32 {
+    let opacity = config.opacity.clamp(0.0, 1.0);
+    let max_alpha = palette.backdrop_alpha.max(1) as f32;
+    let alpha = (opacity * max_alpha).round().clamp(0.0, 255.0) as u8;
+    let bg = if palette.dark {
+        hex_color(&config.bg_color, palette.backdrop)
+    } else {
+        palette.backdrop
+    };
+    Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha)
 }
 
 /// Boost dark Twitch nick colors so they remain readable on dark overlays.

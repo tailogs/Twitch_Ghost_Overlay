@@ -83,6 +83,9 @@ pub struct ChatMessage {
     pub badge: Option<String>,
     pub emotes: Vec<(usize, usize, String)>,
     pub is_highlighted: bool,
+    /// True when the message was produced by a Channel Points text reward
+    /// (IRCv3 `custom-reward-id` tag). Rendered with an accent card + badge.
+    pub is_reward: bool,
     pub timestamp: String,
     pub command_response: Option<String>,
     pub censored: Vec<(usize, usize)>,
@@ -322,6 +325,12 @@ impl AppHandle {
 
     pub fn hide_control(&self) {
         self.control_visible.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether the Settings window should currently be shown. Used by the frame
+    /// loop to keep the hide/show flag authoritative.
+    pub fn is_control_visible(&self) -> bool {
+        self.control_visible.load(Ordering::Relaxed)
     }
 
     /// Instantly hide the native Settings window without touching egui state.

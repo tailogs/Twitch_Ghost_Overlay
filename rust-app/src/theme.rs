@@ -48,6 +48,12 @@ pub struct OverlayPaletteDef {
     pub bot_accent: String,
     pub tr_text: String,
     pub tr_bar: String,
+    /// Translucent tint behind the whole chat column. Dark themes use a near
+    /// black veil; the light theme uses a soft gray veil instead of a harsh
+    /// dark one, so it stays comfortable for the eyes.
+    pub backdrop: String,
+    /// Maximum tint strength (0..=255) multiplied by the configured opacity.
+    pub backdrop_alpha: u8,
 }
 
 impl Default for OverlayPaletteDef {
@@ -70,21 +76,27 @@ impl OverlayPaletteDef {
             bot_accent: "#F59E0B".to_owned(),
             tr_text: "#E0F2FE".to_owned(),
             tr_bar: "#38BDF8".to_owned(),
+            backdrop: "#0A0A0A".to_owned(),
+            backdrop_alpha: 220,
         }
     }
     pub fn light() -> Self {
+        // Soft slate palette: light gray cards on a gentle gray veil. Avoids
+        // pure white (#FFFFFF) surfaces that glare on bright monitors.
         Self {
-            card_bg: "#FFFFFF".to_owned(),
-            card_bg_alpha: 240,
-            card_border: "#D0D5DD".to_owned(),
+            card_bg: "#F5F7FA".to_owned(),
+            card_bg_alpha: 242,
+            card_border: "#CBD5E1".to_owned(),
             card_border_alpha: 255,
-            text: "#181A1F".to_owned(),
-            muted: "#5F6672".to_owned(),
-            quote_author: "#0369A1".to_owned(),
-            accent: "#8B5CF6".to_owned(),
-            bot_accent: "#F59E0B".to_owned(),
-            tr_text: "#0369A1".to_owned(),
+            text: "#1E293B".to_owned(),
+            muted: "#64748B".to_owned(),
+            quote_author: "#0F766E".to_owned(),
+            accent: "#7C3AED".to_owned(),
+            bot_accent: "#B45309".to_owned(),
+            tr_text: "#0F4C81".to_owned(),
             tr_bar: "#0284C7".to_owned(),
+            backdrop: "#E8ECF0".to_owned(),
+            backdrop_alpha: 150,
         }
     }
     pub fn clamp(&mut self) {
@@ -98,6 +110,7 @@ impl OverlayPaletteDef {
         self.bot_accent = hex_or(&self.bot_accent, &d.bot_accent);
         self.tr_text = hex_or(&self.tr_text, &d.tr_text);
         self.tr_bar = hex_or(&self.tr_bar, &d.tr_bar);
+        self.backdrop = hex_or(&self.backdrop, &d.backdrop);
     }
 }
 
@@ -155,25 +168,27 @@ impl UiPaletteDef {
         }
     }
     pub fn light() -> Self {
+        // Soft slate light palette: gray window, near-white cards, gentle
+        // borders and dark slate text. No harsh pure-white surfaces.
         Self {
-            window_bg: "#F3F4F6".to_owned(),
-            card_bg: "#FFFFFF".to_owned(),
-            card_border: "#DCE0E6".to_owned(),
-            tab_bg: "#F3F4F6".to_owned(),
-            button_inactive: "#EAEDF2".to_owned(),
-            button_hovered: "#DFE3EB".to_owned(),
-            button_active: "#D2D7E1".to_owned(),
+            window_bg: "#E8ECF0".to_owned(),
+            card_bg: "#F5F7FA".to_owned(),
+            card_border: "#CBD5E1".to_owned(),
+            tab_bg: "#E8ECF0".to_owned(),
+            button_inactive: "#E2E8F0".to_owned(),
+            button_hovered: "#D6DEE8".to_owned(),
+            button_active: "#C9D3DF".to_owned(),
             accent: "#7C3AED".to_owned(),
             accent_text: "#FFFFFF".to_owned(),
-            text: "#181A1F".to_owned(),
-            muted: "#5F6672".to_owned(),
+            text: "#1E293B".to_owned(),
+            muted: "#64748B".to_owned(),
             ok_bg: "#DCFCE7".to_owned(),
             ok_fg: "#166534".to_owned(),
             warn_bg: "#FEF9C3".to_owned(),
             warn_fg: "#A16207".to_owned(),
-            neutral_bg: "#EAEDF2".to_owned(),
-            neutral_fg: "#5F6672".to_owned(),
-            link: "#0369A1".to_owned(),
+            neutral_bg: "#E2E8F0".to_owned(),
+            neutral_fg: "#64748B".to_owned(),
+            link: "#1D4ED8".to_owned(),
         }
     }
     pub fn clamp(&mut self) {
@@ -256,7 +271,38 @@ pub fn ensure_default_themes() {
     let light_path = dir.join("light.json");
     if !light_path.exists() {
         let _ = write_theme(&light_path, &ThemeFile::light("light"));
+    } else {
+        migrate_light_theme(&light_path);
     }
+}
+
+/// Older builds shipped a harsh pure-white `light.json` (window `#F3F4F6`,
+/// card `#FFFFFF`, border `#DCE0E6`). Rewrite such files to the soft slate
+/// palette, but never touch a file the user has clearly customized.
+fn migrate_light_theme(path: &PathBuf) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(mut theme) = serde_json::from_str::<ThemeFile>(&raw) else {
+        return;
+    };
+    if theme.dark {
+        return;
+    }
+    let old_window = theme.ui.window_bg.eq_ignore_ascii_case("#F3F4F6");
+    let old_card = theme.ui.card_bg.eq_ignore_ascii_case("#FFFFFF");
+    let old_border = theme.ui.card_border.eq_ignore_ascii_case("#DCE0E6");
+    let old_overlay_card = theme.overlay.card_bg.eq_ignore_ascii_case("#FFFFFF");
+    let harsh_white = old_window || old_card || old_border || old_overlay_card;
+    if !harsh_white {
+        return;
+    }
+    let soft = ThemeFile::light("light");
+    theme.name = soft.name.clone();
+    theme.dark = false;
+    theme.ui = soft.ui;
+    theme.overlay = soft.overlay;
+    let _ = write_theme(path, &theme);
 }
 
 fn write_theme(path: &PathBuf, theme: &ThemeFile) -> std::io::Result<()> {
@@ -314,5 +360,46 @@ pub fn load_theme(name: &str) -> ThemeFile {
         ThemeFile::light("light")
     } else {
         ThemeFile::dark("dark")
+    }
+}
+
+/// Theme name that a given Dark/Light mode maps to. Used by both the Settings
+/// UI buttons and the tray menu so both paths pick the same file.
+pub fn theme_name_for(dark: bool) -> &'static str {
+    if dark { "dark" } else { "light" }
+}
+
+/// Single source of truth for switching the active theme.
+///
+/// Applies the change to shared state (so the overlay reads the new palette on
+/// its very next frame), updates the native Windows tray/menu theming, and
+/// requests an immediate repaint of BOTH viewports. Clicking Light/Dark inside
+/// Settings and the tray "Toggle theme" action both route through here, so the
+/// two paths can never diverge.
+pub fn apply_theme(handle: &crate::model::AppHandle, dark: bool) {
+    let name = theme_name_for(dark).to_owned();
+    if let Ok(mut state) = handle.state.lock() {
+        state.app.dark_theme = dark;
+        state.app.theme_name = name;
+    }
+    #[cfg(windows)]
+    crate::tray::apply_windows_theme(dark);
+    force_refresh_viewports(handle);
+}
+
+/// Request an immediate repaint of both the control panel and overlay
+/// viewports so a palette change is visible without waiting for new chat.
+pub fn force_refresh_viewports(handle: &crate::model::AppHandle) {
+    if let Ok(guard) = handle.ui_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+    if let Ok(guard) = handle.overlay_ctx.lock() {
+        if let Some(ctx) = guard.as_ref() {
+            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
     }
 }

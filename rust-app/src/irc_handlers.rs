@@ -165,14 +165,21 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         emotes.sort_by_key(|item| item.0);
     }
 
+    // IRCv3 `custom-reward-id` marks a Channel Points text reward. Only text
+    // rewards reach IRC: click-only rewards are never delivered to chat.
     let custom_reward = !line.tag("custom-reward-id").is_empty();
     let twitch_highlight = line.tag("msg-id") == "highlighted-message";
-    if custom_reward || twitch_highlight {
+    if custom_reward && text.is_empty() {
+        // Twitch normally omits these, but keep a readable marker just in case.
+        text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
+    } else if twitch_highlight {
         if text.is_empty() {
             text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
         } else {
-            text = format!("{} {}", if twitch_highlight { "*" } else { "\u{41F}\u{43E}\u{434}\u{430}\u{440}\u{43E}\u{43A}" }, text);
+            text = format!("* {}", text);
         }
+    }
+    if custom_reward || twitch_highlight {
         drop(state);
         if custom_reward {
             system(handle, format!("{} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43B} \u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{443}", display_name), SystemStyle::Reward);
@@ -347,6 +354,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         badge,
         emotes,
         is_highlighted,
+        is_reward: custom_reward,
         timestamp,
         command_response,
         censored: censored_ranges,
