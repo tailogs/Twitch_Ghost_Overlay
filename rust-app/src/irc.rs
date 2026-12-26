@@ -1,4 +1,10 @@
-//! Anonymous Twitch IRC client with reconnect, keep-alive and watchdog.
+//! Anonymous Twitch IRC client with reconnect and keep-alive.
+
+//! The session is kept alive by the standard IRC `PING`/`PONG` exchange: a
+//! quiet channel that produces no messages must never trigger a reconnect. An
+//! automatic reconnect fires ONLY when the underlying TCP connection actually
+//! drops or fails (read EOF / `Ok(0)`, socket I/O error, or a failed initial
+//! connect) and the user did not manually click the disconnect control.
 //!
 //! This task never touches the GUI directly. It only sends `UiEvent`s and
 //! receives `ControlCommand`s through bounded channels.
@@ -9,7 +15,7 @@ use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, SystemStyle, UiEvent};
 use crate::sanitize::validate_channel;
 use std::io;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::TcpStream;
@@ -19,7 +25,6 @@ const HOST: &str = "irc.chat.twitch.tv";
 const PORT: u16 = 6667;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const KEEPALIVE_EVERY: Duration = Duration::from_secs(30);
-const WATCHDOG_AFTER: Duration = Duration::from_secs(100);
 const MAX_RECONNECTS: u32 = 12;
 
 enum SessionEnd {
@@ -107,11 +112,27 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 tokio::select! {
                     command = commands.recv() => {
                         if let Some(command) = command {
-                            if let Some(next) = apply_idle_command(&handle, command) {
-                                target = Some(next);
-                                reconnect_attempt = 0;
-                            } else {
-                                target = None;
+                            match command {
+                                // Disconnect cancels the pending auto-reconnect
+                                // immediately and clears the connecting status.
+                                ControlCommand::Disconnect => {
+                                    log(&handle, Level::Info, "disconnect requested");
+                                    handle.send_event(UiEvent::Status {
+                                        connected: false,
+                                        connecting: false,
+                                        channel: None,
+                                    });
+                                    target = None;
+                                    reconnect_attempt = 0;
+                                }
+                                other => {
+                                    if let Some(next) = apply_idle_command(&handle, other) {
+                                        target = Some(next);
+                                        reconnect_attempt = 0;
+                                    } else {
+                                        target = None;
+                                    }
+                                }
                             }
                         } else {
                             break;
@@ -161,9 +182,12 @@ fn anonymous_nick() -> String {
 }
 
 fn backoff(attempt: u32) -> Duration {
-    let seconds = 1u64 << attempt.min(6);
-    let jitter = (attempt as u64 * 7 % 3).min(2);
-    Duration::from_secs(seconds.min(60) + jitter)
+    let seconds = match attempt {
+        0 => 3,
+        1 => 6,
+        _ => 15,
+    };
+    Duration::from_secs(seconds)
 }
 
 async fn connect_once(
@@ -212,7 +236,6 @@ async fn connect_once(
     let mut line = String::new();
     let mut keepalive = tokio::time::interval(KEEPALIVE_EVERY);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_activity = Instant::now();
     let mut recovered = false;
     let mut announced = false;
 
@@ -261,7 +284,6 @@ async fn connect_once(
                         }
                     }
                     Ok(_) => {
-                        last_activity = Instant::now();
                         let content = line.trim_end_matches(['\r', '\n']).to_owned();
                         if !content.is_empty() {
                             let parsed = parse(&content);
@@ -290,14 +312,6 @@ async fn connect_once(
                     Err(error) => {
                         return SessionEnd::Lost { reason: error.to_string(), recovered };
                     }
-                }
-            }
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                if last_activity.elapsed() > WATCHDOG_AFTER {
-                    return SessionEnd::Lost {
-                        reason: "watchdog timeout".to_owned(),
-                        recovered,
-                    };
                 }
             }
         }

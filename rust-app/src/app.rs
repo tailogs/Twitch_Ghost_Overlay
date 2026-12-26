@@ -157,6 +157,68 @@ fn control_viewport() -> ViewportId {
     ViewportId::from_hash_of("twitch_ghost_control")
 }
 
+/// Linear interpolation between two colors (used for animated hover fills).
+fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(from.r(), to.r()),
+        mix(from.g(), to.g()),
+        mix(from.b(), to.b()),
+        mix(from.a(), to.a()),
+    )
+}
+
+/// Advances a 0..1 value stored in egui temp memory toward `target` using
+/// wall-clock time, so hover/active transitions are frame-rate independent.
+fn animated_t(ui: &Ui, id: egui::Id, target: f32, secs: f32) -> f32 {
+    let current: f32 = ui.ctx().data(|data| data.get_temp(id).unwrap_or(0.0));
+    let dt = ui.ctx().input(|input| input.stable_dt).clamp(0.0, 0.05);
+    let step = if secs > 0.0 { dt / secs } else { 1.0 };
+    let next = if current < target {
+        (current + step).min(target)
+    } else if current > target {
+        (current - step).max(target)
+    } else {
+        current
+    };
+    if (next - current).abs() > 0.0005 {
+        ui.ctx().data_mut(|data| data.insert_temp(id, next));
+        ui.ctx().request_repaint();
+    }
+    next
+}
+
+/// Flat button with a smoothly animated background fill (~0.12 s) and no
+/// default hover stroke jump. Used inside the "About" modal.
+fn flat_button(ui: &mut Ui, id: &str, text: RichText, theme: ThemePalette) -> egui::Response {
+    let base = ui.id().with(id);
+    let hover_id = base.with("hover");
+    let active_id = base.with("active");
+    // Read the interaction state recorded on the previous frame so the fill
+    // can be computed *before* the button is laid out.
+    let hovered: bool = ui.ctx().data(|data| data.get_temp(hover_id).unwrap_or(false));
+    let pressed: bool = ui.ctx().data(|data| data.get_temp(active_id).unwrap_or(false));
+    let hover_t = animated_t(ui, base.with("hover_t"), if hovered { 1.0 } else { 0.0 }, 0.12);
+    let active_t = animated_t(ui, base.with("active_t"), if pressed { 1.0 } else { 0.0 }, 0.12);
+    let fill = lerp_color(
+        lerp_color(theme.button_inactive, theme.button_hovered, hover_t),
+        theme.button_active,
+        active_t,
+    );
+    let response = ui.add(
+        egui::Button::new(text)
+            .fill(fill)
+            .stroke(egui::Stroke::NONE)
+            .corner_radius(6.0),
+    );
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(hover_id, response.hovered());
+        data.insert_temp(active_id, response.is_pointer_button_down_on());
+    });
+    response
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Connection,
@@ -262,6 +324,10 @@ impl OverlayApp {
         if let Ok(mut guard) = handle.overlay_ctx.lock() {
             *guard = Some(cc.egui_ctx.clone());
         }
+
+        // Check for updates automatically, exactly once per launch (never on
+        // every Settings window reopen).
+        app_struct.control.trigger_update_check(&handle);
 
         #[cfg(windows)]
         {
@@ -682,6 +748,8 @@ impl eframe::App for OverlayApp {
                         // hide via egui so the swapchain stays valid.
                         handle.hide_control();
                         control.about_open = false;
+                        control.about_closing = false;
+                        control.about_visible = 0.0;
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                         // Skip drawing while hidden: glow must not render into a
@@ -719,8 +787,12 @@ impl eframe::App for OverlayApp {
         };
         let min_frame = Duration::from_millis(if fps_30 { 33 } else { 16 });
         let next_wake = if overlay_visible {
+            let side_gradient = {
+                let state = self.handle.state();
+                state.overlay.card_side_gradient
+            };
             self.overlay_view
-                .next_wake(animation_mode, animate_emotes, min_frame, Some(alert_duration_ms))
+                .next_wake(animation_mode, animate_emotes, min_frame, Some(alert_duration_ms), side_gradient)
         } else {
             None
         };
@@ -772,6 +844,12 @@ struct ControlUi {
     links_filter: LinksFilter,
     clip_thumbnails: HashMap<String, TextureHandle>,
     about_open: bool,
+    /// 0..1 progress of the About modal open/close animation.
+    about_visible: f32,
+    /// True while the reverse (closing) animation is running.
+    about_closing: bool,
+    /// Last position of the About modal (kept while the user drags it).
+    about_pos: Option<Pos2>,
     about_btc_copied_at: Option<Instant>,
     last_auto_save: Instant,
     last_saved_signature: Option<String>,
@@ -802,6 +880,9 @@ impl ControlUi {
             links_filter: LinksFilter::All,
             clip_thumbnails: HashMap::new(),
             about_open: false,
+            about_visible: 0.0,
+            about_closing: false,
+            about_pos: None,
             about_btc_copied_at: None,
             last_auto_save: Instant::now(),
             last_saved_signature: Some(sig),
@@ -872,15 +953,52 @@ impl ControlUi {
         self.status = Some((text.into(), Instant::now()));
     }
 
+    /// Opens the "About" modal and restarts its entrance animation.
+    fn open_about(&mut self) {
+        self.about_open = true;
+        self.about_closing = false;
+        self.about_visible = 0.0;
+        self.about_pos = None;
+    }
+
     /// Theme-styled movable "About" modal centered over the control window.
+    ///
+    /// Both directions are animated over ~140 ms: opening fades/scales the card
+    /// in, and the custom red `x` close button (or Esc) plays the mirrored
+    /// reverse animation before `about_open` is actually cleared.
     fn draw_about_window(&mut self, ctx: &Context) {
+        const FADE_SECS: f32 = 0.14;
+
+        // Advance the open/close animation (same duration both ways).
+        let target = if self.about_open && !self.about_closing { 1.0 } else { 0.0 };
+        let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.05);
+        let step = dt.max(0.001) / FADE_SECS;
+        if self.about_visible < target {
+            self.about_visible = (self.about_visible + step).min(1.0);
+        } else if self.about_visible > target {
+            self.about_visible = (self.about_visible - step).max(0.0);
+        }
+        if (self.about_visible - target).abs() > 0.0005 {
+            ctx.request_repaint();
+        }
+        if self.about_visible <= 0.0 {
+            // Reverse animation finished: now the modal is really hidden.
+            self.about_open = false;
+            self.about_closing = false;
+            return;
+        }
+
+        let progress = self.about_visible.clamp(0.0, 1.0);
+        // Smoothstep easing keeps both directions soft at the edges.
+        let eased = progress * progress * (3.0 - 2.0 * progress);
+
         let theme = ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name));
         theme.apply_to_ctx(ctx);
-        let mut open = self.about_open;
+        let mut close_clicked = false;
+        let mut drag_delta = Vec2::ZERO;
 
-        // Center over the control viewport whenever the modal is (re)opened.
-        // `default_pos` is only honored on first appearance, while `movable`
-        // keeps it draggable afterwards.
+        // Center over the control viewport on first appearance; afterwards the
+        // custom header keeps the card draggable.
         let screen = ctx.screen_rect();
         let width = screen.width().min(440.0).max(340.0);
         let height = screen.height().min(360.0).max(220.0);
@@ -888,29 +1006,100 @@ impl ControlUi {
             screen.center().x - width * 0.5,
             screen.center().y - height * 0.5,
         );
+        let pos = self.about_pos.unwrap_or(default_pos);
         let header = format!("{} v{}", ABOUT_HEADER, env!("CARGO_PKG_VERSION"));
-        egui::Window::new(ABOUT_TITLE)
-            .open(&mut open)
+
+        // Uniform, subtle, perfectly centered all-around shadow (no offset).
+        let shadow = egui::Shadow {
+            offset: [0, 0],
+            blur: 14,
+            spread: 0,
+            color: Color32::from_black_alpha((65.0 * eased) as u8),
+        };
+
+        let response = egui::Window::new(ABOUT_TITLE)
+            .title_bar(false)
             .resizable(false)
             .collapsible(false)
-            .movable(true)
+            // Dragging is handled by the custom header below so the position
+            // can be animated/scaled deterministically.
+            .movable(false)
             .constrain(true)
-            .default_pos(default_pos)
+            .current_pos(pos)
             .default_size(egui::vec2(width, height))
             .frame(
                 egui::Frame::window(&ctx.style())
-                    .fill(theme.card_bg)
-                    .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                    .fill(theme.card_bg.gamma_multiply(eased))
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        theme.card_border.gamma_multiply(eased),
+                    ))
+                    .shadow(shadow)
                     .corner_radius(10.0)
                     .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
+                // Fade the whole content in/out together with the frame.
+                ui.multiply_opacity(eased);
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.set_min_width((width - 40.0).max(320.0));
 
-                // The egui title bar (plus `.open()`) draws the localized
-                // title and the native close button in the top-right corner.
-                ui.label(RichText::new(&header).size(18.0).strong().color(theme.text));
+                // Custom header: title on the left (drag handle), red close
+                // button on the right. The default egui close button cannot
+                // animate its hover fill, so the modal draws its own.
+                let header_size = egui::vec2(ui.available_width(), 22.0);
+                let (header_rect, _) =
+                    ui.allocate_exact_size(header_size, egui::Sense::hover());
+                let drag_rect = egui::Rect::from_min_max(
+                    header_rect.min,
+                    Pos2::new(header_rect.right() - 30.0, header_rect.bottom()),
+                );
+                let drag = ui.interact(drag_rect, ui.id().with("about_drag"), egui::Sense::drag());
+                if drag.dragged() {
+                    drag_delta = drag.drag_delta();
+                }
+                if drag.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+                ui.painter().text(
+                    header_rect.left_center(),
+                    egui::Align2::LEFT_CENTER,
+                    &header,
+                    egui::FontId::proportional(18.0),
+                    theme.text.gamma_multiply(eased),
+                );
+
+                let btn_size = egui::vec2(22.0, 22.0);
+                let btn_rect = egui::Rect::from_center_size(
+                    Pos2::new(header_rect.right() - btn_size.x * 0.5, header_rect.center().y),
+                    btn_size,
+                );
+                let close_id = ui.id().with("about_close");
+                let hovered_prev: bool = ui
+                    .ctx()
+                    .data(|data| data.get_temp(close_id.with("h")).unwrap_or(false));
+                let close_t = animated_t(ui, close_id.with("t"), if hovered_prev { 1.0 } else { 0.0 }, 0.12);
+                let close_resp = ui.interact(btn_rect, close_id, egui::Sense::click());
+                let red = Color32::from_rgb(225, 29, 72);
+                if close_t > 0.001 {
+                    ui.painter().rect_filled(
+                        btn_rect,
+                        6.0,
+                        lerp_color(Color32::TRANSPARENT, red, close_t).gamma_multiply(eased),
+                    );
+                }
+                ui.painter().text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "\u{00D7}",
+                    egui::FontId::proportional(17.0),
+                    lerp_color(theme.muted, Color32::WHITE, close_t).gamma_multiply(eased),
+                );
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(close_id.with("h"), close_resp.hovered()));
+                if close_resp.clicked() {
+                    close_clicked = true;
+                }
 
                 ui.label(RichText::new(ABOUT_DESC).size(12.5).color(theme.muted));
                 ui.add_space(2.0);
@@ -923,11 +1112,13 @@ impl ControlUi {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                     for (label, url) in ABOUT_LINKS {
-                        let btn = egui::Button::new(RichText::new(*label).size(12.0).color(theme.link))
-                            .fill(theme.button_inactive)
-                            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-                            .corner_radius(6.0);
-                        if ui.add(btn).clicked() {
+                        let btn = flat_button(
+                            ui,
+                            label,
+                            RichText::new(*label).size(12.0).color(theme.link),
+                            theme,
+                        );
+                        if btn.clicked() {
                             links::open_url_in_browser(url);
                         }
                     }
@@ -944,7 +1135,6 @@ impl ControlUi {
                 ui.horizontal(|ui| {
                     egui::Frame::default()
                         .fill(theme.button_inactive)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
@@ -962,17 +1152,46 @@ impl ControlUi {
                         .about_btc_copied_at
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
                     let btc_label = if copied_recently { ABOUT_COPIED } else { ABOUT_COPY_BTC };
-                    let btc_btn = egui::Button::new(RichText::new(btc_label).size(12.0).color(theme.link))
-                        .fill(theme.button_inactive)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-                        .corner_radius(6.0);
-                    if ui.add(btc_btn).clicked() {
+                    let btc_btn = flat_button(
+                        ui,
+                        "about_btc_copy",
+                        RichText::new(btc_label).size(12.0).color(theme.link),
+                        theme,
+                    );
+                    if btc_btn.clicked() {
                         ctx.copy_text(ABOUT_BTC.to_owned());
                         self.about_btc_copied_at = Some(Instant::now());
                     }
                 });
             });
-        self.about_open = open;
+
+        if let Some(response) = &response {
+            // Scale the whole card (shadow included) around its own center for
+            // a soft pop-in / shrink-out that mirrors the opening animation.
+            let layer_id = response.response.layer_id;
+            let center = response.response.rect.center();
+            if eased < 0.999 {
+                let scale = 0.94 + 0.06 * eased;
+                let transform =
+                    egui::emath::TSTransform::new(center.to_vec2() * (1.0 - scale), scale);
+                ctx.set_transform_layer(layer_id, transform);
+            } else {
+                // Fully open: restore identity so no stale scale lingers.
+                ctx.set_transform_layer(layer_id, egui::emath::TSTransform::IDENTITY);
+            }
+        }
+
+        if drag_delta != Vec2::ZERO {
+            let base = self.about_pos.unwrap_or(pos);
+            self.about_pos = Some(base + drag_delta);
+            ctx.request_repaint();
+        }
+        if close_clicked || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            // Start the reverse animation; `about_open` is cleared only once it
+            // has fully played out.
+            self.about_closing = true;
+            ctx.request_repaint();
+        }
     }
 
     fn update(&mut self, ctx: &Context, handle: &AppHandle, language: Lang) {
@@ -1076,7 +1295,7 @@ impl ControlUi {
                             .stroke(egui::Stroke::NONE)
                             .corner_radius(4.0);
                         if ui.add(about_btn).clicked() {
-                            self.about_open = true;
+                            self.open_about();
                         }
                         ui.add_space(2.0);
                         let theme_hint = if self.draft.app.dark_theme {
@@ -1184,6 +1403,7 @@ impl ControlUi {
         ui.heading(tr(language, "conn_title"));
         ui.label(tr(language, "conn_hint"));
         ui.add_space(8.0);
+        // Automatic startup update check result (no manual button any more).
         self.update_check_ui(ui, handle, language, theme);
         ui.add_space(8.0);
 
@@ -1216,31 +1436,102 @@ impl ControlUi {
             connect_on_enter =
                 channel_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         });
-        ui.horizontal(|ui| {
-            if ui.button(tr(language, "connect")).clicked() || connect_on_enter {
-                self.do_connect(handle, language);
-            }
-            if ui.button(tr(language, "disconnect")).clicked() {
-                handle.send_command(ControlCommand::Disconnect);
-                self.set_status(tr(language, "log_disconnect_request"));
-            }
-        });
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            if ui.button(tr(language, "clear_log")).clicked() {
-                if let Ok(mut logs) = handle.logs.lock() {
-                    logs.clear();
+
+        // Symmetrical 2-column grid for the two paired actions, plus full-width
+        // rows below (Clear overlay / Exit), so nothing looks ragged and there
+        // is no empty gap left where "Clear log" used to live (it moved to Logs).
+        let gap = 8.0;
+        let row_height = 26.0;
+
+        ui.add_space(gap);
+        let (do_connect, do_disconnect, clear_overlay) = {
+            let mut do_connect = connect_on_enter;
+            let mut do_disconnect = false;
+            let mut clear_overlay = false;
+            // Row 1: Connect | Disconnect (equal halves, flush with card edges).
+            ui.columns(2, |columns| {
+                let w0 = columns[0].available_width();
+                let w1 = columns[1].available_width();
+                if columns[0]
+                    .add_sized(
+                        egui::vec2(w0, row_height),
+                        egui::Button::new(tr(language, "connect")),
+                    )
+                    .clicked()
+                {
+                    do_connect = true;
                 }
+                if columns[1]
+                    .add_sized(
+                        egui::vec2(w1, row_height),
+                        egui::Button::new(tr(language, "disconnect")),
+                    )
+                    .clicked()
+                {
+                    do_disconnect = true;
+                }
+            });
+            // Row 2: full-width Clear overlay.
+            ui.add_space(6.0);
+            if ui
+                .add_sized(
+                    egui::vec2(ui.available_width(), row_height),
+                    egui::Button::new(tr(language, "clear_overlay")),
+                )
+                .clicked()
+            {
+                clear_overlay = true;
             }
-            if ui.button(tr(language, "clear_overlay")).clicked() {
-                handle.send_event(UiEvent::Clear);
-            }
-        });
-        ui.add_space(20.0);
-        if ui.button(tr(language, "exit")).clicked() {
+            (do_connect, do_disconnect, clear_overlay)
+        };
+
+        if do_connect {
+            self.do_connect(handle, language);
+        }
+        if do_disconnect {
+            handle.send_command(ControlCommand::Disconnect);
+            self.set_status(tr(language, "log_disconnect_request"));
+        }
+        if clear_overlay {
+            handle.send_event(UiEvent::Clear);
+        }
+
+        // Bottom row (Row 3), cleanly separated from the action rows: one
+        // full-width button flush with the same left/right edges as the rows above.
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(12.0);
+        let exit_btn = egui::Button::new(
+            RichText::new(tr(language, "exit"))
+                .size(12.5)
+                .color(theme.muted),
+        )
+        .corner_radius(6.0);
+        if ui
+            .add_sized(egui::vec2(ui.available_width(), row_height), exit_btn)
+            .clicked()
+        {
             write_log(&handle.logs, Level::Info, "quit requested from control panel");
             handle.request_shutdown();
         }
+
+        // Compact note moved from Settings: anonymous IRC only receives text
+        // Channel Points rewards; click-only rewards never reach IRC.
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("\u{2139}")
+                    .size(12.5)
+                    .color(theme.link),
+            );
+            ui.label(
+                RichText::new(tr(language, "rewards_hint"))
+                    .size(11.5)
+                    .italics()
+                    .color(theme.muted),
+            );
+        });
     }
 
     fn links_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
@@ -1416,32 +1707,81 @@ impl ControlUi {
     fn logs_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
         ui.heading(tr(language, "tab_logs"));
         ui.separator();
+        // Header actions: clear the buffer or copy every log line to clipboard.
+        let mut do_clear = false;
+        let mut do_copy = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let clear_resp = flat_button(
+                ui,
+                "clear_log",
+                RichText::new(tr(language, "clear_log")).size(11.5),
+                theme,
+            );
+            if clear_resp.clicked() {
+                do_clear = true;
+            }
+            let copy_resp = flat_button(
+                ui,
+                "copy_log",
+                RichText::new(tr(language, "log_copy")).size(11.5),
+                theme,
+            );
+            if copy_resp.clicked() {
+                do_copy = true;
+            }
+        });
+        if do_clear {
+            if let Ok(mut logs) = handle.logs.lock() {
+                logs.clear();
+            }
+        }
+        ui.add_space(6.0);
+
         let logs: Vec<_> = match handle.logs.lock() {
             Ok(logs) => logs.iter().rev().take(300).cloned().collect(),
             Err(poisoned) => poisoned.into_inner().iter().rev().take(300).cloned().collect(),
         };
-        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+        if do_copy {
+            // Copy every buffered line (chronological order) as plain text.
+            let mut out = String::new();
             for line in logs.iter().rev() {
-                let color = match line.level {
-                    crate::log::Level::Warn => Color32::from_rgb(202, 138, 4),
-                    crate::log::Level::Error => Color32::from_rgb(220, 38, 38),
-                    crate::log::Level::Chat => theme.muted,
-                    crate::log::Level::Info => theme.text,
-                };
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&line.time).color(theme.muted));
-                    ui.label(RichText::new(&line.text).color(color));
-                });
+                out.push_str(&line.time);
+                out.push(' ');
+                out.push_str(&line.text);
+                out.push('\n');
             }
-        });
+            ui.ctx().copy_text(out);
+            self.set_status(tr(language, "saved_status"));
+        }
+        // Constrain the list to the card's inner width so long lines wrap
+        // inside the padded card instead of stretching it past the right edge.
+        ui.set_max_width(ui.available_width());
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                for line in logs.iter().rev() {
+                    let color = match line.level {
+                        crate::log::Level::Warn => Color32::from_rgb(202, 138, 4),
+                        crate::log::Level::Error => Color32::from_rgb(220, 38, 38),
+                        crate::log::Level::Chat => theme.muted,
+                        crate::log::Level::Info => theme.text,
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(&line.time).color(theme.muted));
+                        ui.add(egui::Label::new(RichText::new(&line.text).color(color)).wrap());
+                    });
+                }
+            });
     }
 
-    fn update_check_ui(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
+    fn update_check_ui(&mut self, ui: &mut Ui, _handle: &AppHandle, language: Lang, theme: ThemePalette) {
+        // The update check runs automatically once at startup, so this widget
+        // only reports its result (no redundant manual button).
         ui.horizontal_wrapped(|ui| {
-            let checking = matches!(self.update_check, UpdateCheck::Checking);
-            if ui.add_enabled(!checking, egui::Button::new(tr(language, "tray_check_updates"))).clicked() {
-                self.trigger_update_check(handle);
-            }
             match &self.update_check {
                 UpdateCheck::Idle => {}
                 UpdateCheck::Checking => {
@@ -1470,7 +1810,6 @@ impl ControlUi {
         ui.separator();
         self.update_check_ui(ui, handle, language, theme);
         ui.separator();
-
         // Theme selection from ./themes/*.json (also applied to overlay cards & Win32 tray menu).
         ui.horizontal(|ui| {
             ui.label(tr(language, "theme"));
@@ -1510,23 +1849,6 @@ impl ControlUi {
                         }
                     }
                 });
-        });
-        ui.separator();
-
-        // Subtle localized note: anonymous IRC only receives text Channel
-        // Points rewards; click-only rewards never reach IRC.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("\u{2139}")
-                    .size(12.5)
-                    .color(theme.link),
-            );
-            ui.label(
-                RichText::new(tr(language, "rewards_hint"))
-                    .size(11.5)
-                    .italics()
-                    .color(theme.muted),
-            );
         });
         ui.separator();
 
@@ -1607,6 +1929,14 @@ impl ControlUi {
                 &mut self.draft.overlay.animate_emotes,
                 tr(language, "animate_emotes"),
             );
+            ui.checkbox(
+                &mut self.draft.overlay.card_side_gradient,
+                tr(language, "card_side_gradient"),
+            );
+            ui.checkbox(
+                &mut self.draft.overlay.safe_emote_fallback,
+                tr(language, "safe_emote_fallback"),
+            );
             color_field(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color);
             color_field(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color);
             color_field(
@@ -1630,6 +1960,7 @@ impl ControlUi {
             ui.checkbox(&mut self.draft.app.censor_enabled, tr(language, "censor"));
             ui.checkbox(&mut self.draft.app.auto_translate, tr(language, "auto_translate"));
             ui.checkbox(&mut self.draft.overlay.viewer_media_enabled, tr(language, "viewer_media"));
+            ui.checkbox(&mut self.draft.overlay.twitch_builtin_gifs, tr(language, "twitch_builtin_gifs"));
         });
         ui.separator();
         ui.horizontal(|ui| {
@@ -1967,11 +2298,13 @@ fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
         norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
-        o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side
+        o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side,
+        o.viewer_media_enabled, o.card_side_gradient, o.twitch_builtin_gifs,
+        o.safe_emote_fallback
     ));
     let a = &draft.app;
     parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode, norm(&a.theme_name)));

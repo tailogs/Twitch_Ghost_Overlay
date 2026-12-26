@@ -190,6 +190,7 @@ fn run_network(
                 | ControlCommand::FetchEmote { .. }
                 | ControlCommand::FetchChannelEmotes { .. }
                 | ControlCommand::FetchViewerMedia { .. }
+                | ControlCommand::ResolveBuiltinGif { .. }
                 | ControlCommand::FetchAlert { .. }
                 | ControlCommand::FetchClipPreview { .. }
                 | ControlCommand::DownloadClip { .. }

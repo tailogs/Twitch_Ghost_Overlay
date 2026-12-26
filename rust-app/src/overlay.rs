@@ -21,6 +21,9 @@ pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
 /// by the monitor's pixels-per-point ratio to get physical pixels.
 pub(crate) const OVERLAY_MIN_VIEWPORT_WIDTH: f32 = 380.0;
 const EMOTE_BYTES_LIMIT: usize = 250;
+/// Duration (seconds) of the one-shot glass shimmer sweep that glides across a
+/// freshly-bred highlighted card before it settles into the static side glow.
+const SHIMMER_SWEEP_SECS: f32 = 0.85;
 
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
 /// theme's opaque readable backdrop, with accent bars carrying card identity.
@@ -46,22 +49,71 @@ struct OverlayPalette {
 impl OverlayPalette {
     fn from_theme(theme: &ThemeFile) -> Self {
         let o = &theme.overlay;
+        let dark = theme.dark;
+        // Light themes must never render pale washed-out text on bright cards:
+        // clamp the configured colors to dark, readable tones.
+        let clamp_light = |c: Color32, max_lum: f32| -> Color32 {
+            if dark {
+                c
+            } else {
+                darken_to_max_luminance(c, max_lum)
+            }
+        };
+        let muted_fallback = if dark {
+            Color32::from_rgb(154, 160, 172)
+        } else {
+            Color32::from_rgb(51, 65, 85)
+        };
+        let text_fallback = if dark {
+            Color32::from_rgb(241, 243, 245)
+        } else {
+            Color32::from_rgb(15, 23, 42)
+        };
         Self {
-            dark: theme.dark,
-            card_bg: parse_hex_a(&o.card_bg, o.card_bg_alpha, Color32::from_rgba_unmultiplied(20, 22, 28, 230)),
+            dark,
+            card_bg: if dark {
+                parse_hex_a(&o.card_bg, o.card_bg_alpha, Color32::from_rgba_unmultiplied(20, 22, 28, 230))
+            } else {
+                // Force a high-opacity soft surface so text always sits on a
+                // solid, readable background.
+                let c = parse_hex(&o.card_bg, Color32::from_rgb(237, 241, 246));
+                let alpha = o.card_bg_alpha.max(238);
+                Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+            },
             card_border: parse_hex_a(&o.card_border, o.card_border_alpha, Color32::from_rgba_unmultiplied(44, 48, 60, 230)),
-            text: parse_hex(&o.text, Color32::from_rgb(241, 243, 245)),
-            muted: parse_hex(&o.muted, Color32::from_rgb(154, 160, 172)),
-            quote_author: parse_hex(&o.quote_author, Color32::from_rgb(167, 139, 250)),
+            text: clamp_light(parse_hex(&o.text, text_fallback), 80.0),
+            muted: clamp_light(parse_hex(&o.muted, muted_fallback), 110.0),
+            quote_author: clamp_light(parse_hex(&o.quote_author, Color32::from_rgb(167, 139, 250)), 150.0),
             accent: parse_hex(&o.accent, Color32::from_rgb(139, 92, 246)),
             bot_accent: parse_hex(&o.bot_accent, Color32::from_rgb(245, 158, 11)),
             reward_accent: parse_hex(&o.accent, Color32::from_rgb(139, 92, 246)),
-            tr_text: parse_hex(&o.tr_text, Color32::from_rgb(224, 242, 254)),
+            tr_text: clamp_light(parse_hex(&o.tr_text, Color32::from_rgb(224, 242, 254)), 150.0),
             tr_bar: parse_hex(&o.tr_bar, Color32::from_rgb(56, 189, 248)),
             backdrop: parse_hex(&o.backdrop, Color32::from_rgb(10, 10, 10)),
             backdrop_alpha: o.backdrop_alpha,
         }
     }
+}
+
+/// Relative luminance (0..=255 scale) of an sRGB color.
+fn relative_luminance(color: Color32) -> f32 {
+    0.2126 * color.r() as f32 + 0.7152 * color.g() as f32 + 0.0722 * color.b() as f32
+}
+
+/// Darken `color` until its relative luminance is at most `max_lum`, so light
+/// themes never render pale gray / pastel text against a bright card.
+fn darken_to_max_luminance(color: Color32, max_lum: f32) -> Color32 {
+    let lum = relative_luminance(color);
+    if lum <= max_lum || lum <= 0.001 {
+        return color;
+    }
+    let scale = max_lum / lum;
+    Color32::from_rgba_unmultiplied(
+        (color.r() as f32 * scale).clamp(0.0, 255.0).round() as u8,
+        (color.g() as f32 * scale).clamp(0.0, 255.0).round() as u8,
+        (color.b() as f32 * scale).clamp(0.0, 255.0).round() as u8,
+        color.a(),
+    )
 }
 
 enum OverlayEntry {
@@ -87,6 +139,11 @@ impl OverlayEntry {
             Self::Chat { message, .. } => message.created_at,
             Self::System { created_at, .. } => *created_at,
         }
+    }
+
+    /// Seconds since this card first appeared on screen (0 as soon as entered).
+    fn age_secs(&self) -> f32 {
+        self.created_at().elapsed().as_secs_f32()
     }
 
     fn exiting_at(&self) -> Option<Instant> {
@@ -255,6 +312,13 @@ impl OverlayView {
                         }
                     }
                 }
+                if let Some(key) = &msg.builtin_gif {
+                    if let Some(anim) = self.media_cache.get(key) {
+                        if let Some(delay) = next_emote_delay(anim) {
+                            soonest = Some(soonest.map_or(delay, |cur| cur.min(delay)));
+                        }
+                    }
+                }
             }
             used += entry.height().max(48.0) + 6.0;
             if used > self.content_height + 48.0 {
@@ -262,6 +326,25 @@ impl OverlayView {
             }
         }
         soonest
+    }
+
+    /// True while any freshly-entered highlighted/accented card is still inside
+    /// its one-shot glass shimmer sweep window and therefore needs live repaints.
+    fn has_active_shimmer(&self, card_side_gradient: bool) -> bool {
+        if !card_side_gradient {
+            return false;
+        }
+        self.entries.iter().any(|entry| {
+            if entry.age_secs() >= SHIMMER_SWEEP_SECS {
+                return false;
+            }
+            match entry {
+                OverlayEntry::Chat { message, .. } => {
+                    message.is_reward || message.is_bot || message.is_highlighted
+                }
+                OverlayEntry::System { .. } => true,
+            }
+        })
     }
 
     /// True while a message is entering/leaving or an alert is on screen.
@@ -307,6 +390,11 @@ impl OverlayView {
                         return true;
                     }
                 }
+                if let Some(key) = &msg.builtin_gif {
+                    if self.media_cache.get(key).is_some_and(|anim| anim.frames.len() > 1) {
+                        return true;
+                    }
+                }
             }
             used += entry.height().max(48.0) + 6.0;
             if used > self.content_height + 48.0 {
@@ -321,13 +409,20 @@ impl OverlayView {
     /// with animated images, or visible multi-frame animated GIF/WebP emotes.
     /// Static messages/alerts schedule a single wake-up (e.g. alert expiry) instead
     /// of per-frame repaints. Empty overlay schedules no timer at all.
-    pub fn next_wake(&self, mode: AnimationMode, animate_emotes: bool, min_frame: Duration, alert_duration_ms: Option<u64>) -> Option<Duration> {
+    pub fn next_wake(&self, mode: AnimationMode, animate_emotes: bool, min_frame: Duration, alert_duration_ms: Option<u64>, card_side_gradient: bool) -> Option<Duration> {
         if self.entries.is_empty() && self.active_alert.is_none() {
             return None;
         }
 
         // Entrance/exit animations need continuous frame pacing.
         if mode != AnimationMode::None && self.entries.iter().any(|entry| entry.is_animating(mode)) {
+            return Some(min_frame);
+        }
+
+        // The one-shot glass shimmer sweep gliding across freshly-entered
+        // highlighted cards needs continuous frame pacing for its ~0.85s run,
+        // then it settles into the static glow and the app can sleep again.
+        if self.has_active_shimmer(card_side_gradient) {
             return Some(min_frame);
         }
 
@@ -763,7 +858,7 @@ impl OverlayView {
                                 .rect
                                 .height()
                             }
-                            OverlayEntry::System { text, style, .. } => {
+                            OverlayEntry::System { text, style, created_at, .. } => {
                                 let mut scaled_font = font.clone();
                                 scaled_font.size *= scale;
                                 let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
@@ -788,6 +883,8 @@ impl OverlayView {
                                                 palette,
                                                 ui_scale,
                                                 right_side,
+                                                config.card_side_gradient,
+                                                created_at.elapsed().as_secs_f32(),
                                             );
                                             if right_side && slide > 0.01 { ui.add_space(slide); }
                                         });
@@ -934,10 +1031,12 @@ impl OverlayView {
                                     &message.name_color,
                                     Color32::from_rgb(180, 140, 255),
                                 ));
+                                // Light themes: clamp the nick color so colored
+                                // usernames never blend into the bright card.
                                 let name_color = if palette.dark {
                                     name_color
                                 } else {
-                                    darken_for_light(name_color)
+                                    darken_to_max_luminance(name_color, 110.0)
                                 };
                                 if let Some(badge) = message.badge.as_deref() {
                                     let (label, color) = role_badge(badge);
@@ -950,7 +1049,11 @@ impl OverlayView {
                         // Message row: clean text with inline emotes aligned to center.
                         let body_color = if message.is_highlighted {
                             let color = hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71));
-                            if palette.dark { color } else { darken_for_light(color) }
+                            if palette.dark {
+                                color
+                            } else {
+                                darken_to_max_luminance(color, 110.0)
+                            }
                         } else {
                             palette.text
                         };
@@ -1033,6 +1136,27 @@ impl OverlayView {
                             }
                         }
 
+                        // Inline Twitch built-in picker GIF (role-gated, capped).
+                        if config.twitch_builtin_gifs {
+                            if let Some(key) = &message.builtin_gif {
+                                if let Some(anim) = self.media_cache.get(key) {
+                                    if let Some(texture) = current_emote_texture(anim, config.animate_emotes) {
+                                        let tex_size = texture.size_vec2();
+                                        let max_w = 140.0 * ui_scale;
+                                        let max_h = 90.0 * ui_scale;
+                                        let scale = (max_w / tex_size.x.max(1.0)).min(max_h / tex_size.y.max(1.0)).min(1.0);
+                                        let size = egui::vec2((tex_size.x * scale).max(1.0), (tex_size.y * scale).max(1.0));
+                                        ui.add_space(2.0 * ui_scale);
+                                        ui.add(
+                                            Image::new(SizedTexture::from_handle(texture))
+                                                .fit_to_exact_size(size)
+                                                .corner_radius(6.0 * ui_scale),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         // Translation sub-block: tinted pill with cyan bar.
                         if let Some(translated) = translation {
                             let trimmed = translated.trim();
@@ -1060,6 +1184,37 @@ impl OverlayView {
                 palette.reward_accent
             };
             ui.painter().rect_filled(bar_rect, 1.5 * ui_scale, bar);
+        }
+        // Soft horizontal accent gradient on highlighted/accented cards.
+        if config.card_side_gradient
+            && (message.is_reward || message.is_bot || message.is_highlighted)
+        {
+            let accent = if message.is_bot {
+                palette.bot_accent
+            } else if message.is_reward {
+                palette.reward_accent
+            } else {
+                let c = hex_color(
+                    &config.translation_color,
+                    Color32::from_rgb(253, 224, 71),
+                );
+                if palette.dark {
+                    c
+                } else {
+                    // Saturated but readable tint on bright cards so the glow
+                    // stays visible instead of a washed-out pale band.
+                    darken_to_max_luminance(c, 150.0)
+                }
+            };
+            draw_side_gradient(
+                ui.painter(),
+                frame.response.rect,
+                accent,
+                ui_scale,
+                right_side,
+                palette.dark,
+                message.created_at.elapsed().as_secs_f32(),
+            );
         }
         let _ = &message.censored;
         frame.response.rect.height()
@@ -1165,6 +1320,8 @@ impl OverlayView {
         palette: OverlayPalette,
         ui_scale: f32,
         right_side: bool,
+        card_side_gradient: bool,
+        age: f32,
     ) -> f32 {
         let is_bot = matches!(style, SystemStyle::Reward)
             && (text.to_ascii_lowercase().contains("https://")
@@ -1189,9 +1346,10 @@ impl OverlayView {
                         let (_, style_color, _) = style.visuals();
                         let base_color = if style.is_framed() || is_bot {
                             palette.text
+                        } else if palette.dark {
+                            hex_color(style_color, palette.text)
                         } else {
-                            let c = hex_color(style_color, palette.text);
-                            if palette.dark { c } else { darken_for_light(c) }
+                            light_system_text_color(style, style_color, palette.text)
                         };
                         ui.add(egui::Label::new(RichText::new(text).font(font.clone()).color(base_color)).wrap());
                     },
@@ -1205,6 +1363,17 @@ impl OverlayView {
             egui::Rect::from_min_size(rect.min, egui::vec2(bar_w, rect.height()))
         };
         ui.painter().rect_filled(bar_rect, 1.5 * ui_scale, bar);
+        if card_side_gradient {
+            draw_side_gradient(
+                ui.painter(),
+                rect,
+                bar,
+                ui_scale,
+                right_side,
+                palette.dark,
+                age,
+            );
+        }
         rect.height()
     }
 
@@ -1261,18 +1430,29 @@ impl OverlayView {
                     ui.label(RichText::new(fragment).font(font.clone()).color(color));
                 }
             }
-            if let Some(anim) = self.emotes.get(id) {
-                if let Some(texture) = current_emote_texture(anim, config.animate_emotes) {
-                    let image = Image::new(SizedTexture::from_handle(texture))
-                        .fit_to_exact_size(egui::Vec2::splat(size));
-                    ui.add(image);
-                } else {
-                    let fragment: String = chars[*start..*end].iter().collect();
-                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
-                }
+            // Safe fallback: a missing, failed-to-decode or blank/zero-sized
+            // emote renders the original plain-text word, never dashes or an
+            // empty animated placeholder.
+            let texture = self
+                .emotes
+                .get(id)
+                .and_then(|anim| current_emote_texture(anim, config.animate_emotes))
+                .filter(|tex| {
+                    if !config.safe_emote_fallback {
+                        return true;
+                    }
+                    let s = tex.size_vec2();
+                    s.x > 0.0 && s.y > 0.0
+                });
+            if let Some(texture) = texture {
+                let image = Image::new(SizedTexture::from_handle(texture))
+                    .fit_to_exact_size(egui::Vec2::splat(size));
+                ui.add(image);
             } else {
                 let fragment: String = chars[*start..*end].iter().collect();
-                ui.label(RichText::new(fragment).font(font.clone()).color(color));
+                if !fragment.is_empty() {
+                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
+                }
             }
             cursor = *end;
         }
@@ -1360,6 +1540,187 @@ impl OverlayView {
 
 fn bold_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name("overlay_bold".into()))
+}
+
+/// Soft horizontal accent gradient on a card's accent edge. Both layers are
+/// drawn as a SINGLE hardware-interpolated `egui::Mesh` spanning the card's full
+/// height (`rect.min.y..rect.max.y`) and clamped to `rect.min.x..rect.max.x`, so
+/// the fades are perfectly linear with zero vertical banding/striping.
+///
+/// * Static side glow: `alpha = 11` at the accent edge fading to `0` at `35%`
+///   of the card width on dark themes; `alpha = 30` fading across `42%` on light
+///   themes (so the tint stays visible on bright cards). Mirrored for right cards.
+/// * One-shot glass shimmer (`age < ~0.85s`): a diagonal (slanted) glass
+///   reflection, tinted 75% accent + 25% white on dark themes and pure saturated
+///   `accent` on light themes, built from a soft outer halo plus a crisp narrow
+///   inner core (peak `alpha = 14` dark / `36` light) that sweeps smoothly from
+///   `rect.min.x` to `rect.max.x`.
+#[allow(clippy::too_many_arguments)]
+fn draw_side_gradient(
+    painter: &egui::Painter,
+    card_rect: egui::Rect,
+    accent: Color32,
+    _ui_scale: f32,
+    right_side: bool,
+    dark: bool,
+    age: f32,
+) {
+    let card = card_rect;
+    if card.width() <= 0.0 || card.height() <= 0.0 {
+        return;
+    }
+    // Clip to the card itself so a swept band can never bleed outside it.
+    let painter = painter.with_clip_rect(card);
+    let left = card.min.x;
+    let right = card.max.x;
+    let top = card.min.y;
+    let bottom = card.max.y;
+
+    // Static side glow: accent at the outer edge, linear fade to 0 at 35% on
+    // dark themes. Light themes need a stronger, wider tint to read against a
+    // bright card surface: edge alpha 30 fading across 42% of the width.
+    let (glow_peak, glow_frac) = if dark { (11.0, 0.35) } else { (30.0, 0.42) };
+    let glow_peak = glow_peak / 255.0;
+    let glow_w = card.width() * glow_frac;
+    let (edge, fade_end) = if right_side {
+        (right, right - glow_w)
+    } else {
+        (left, left + glow_w)
+    };
+    let mut mesh = egui::Mesh::default();
+    push_h_gradient_quad(
+        &mut mesh,
+        top,
+        bottom,
+        accent,
+        &[(left, alpha_at_1d(left, edge, fade_end, glow_peak)), (right, alpha_at_1d(right, edge, fade_end, glow_peak))],
+    );
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 1, 3);
+    painter.add(egui::Shape::mesh(mesh));
+
+    // One-shot diagonal glass reflection sweeping across the card.
+    if age >= 0.0 && age < SHIMMER_SWEEP_SECS {
+        let t = (age / SHIMMER_SWEEP_SECS).clamp(0.0, 1.0);
+        // Smooth glide: ease-in/ease-out from the left edge to the right edge.
+        let eased = t * t * (3.0 - 2.0 * t);
+        let center = left + (right - left) * eased;
+        // Slanted reflection line (~25 degrees): the top edge is shifted right
+        // relative to the bottom edge, clamped inside the card bounds.
+        let slant = card.height() * 0.45;
+        let blend = |lo: u8, hi: u8| -> u8 {
+            // 75% accent + 25% white.
+            (((lo as u16) * 3 + (hi as u16)) / 4) as u8
+        };
+        // Light themes use the pure saturated accent so the colored sweep is
+        // clearly visible on bright cards; dark themes blend 25% white in.
+        let tint = if dark {
+            Color32::from_rgba_unmultiplied(
+                blend(accent.r(), 255),
+                blend(accent.g(), 255),
+                blend(accent.b(), 255),
+                255,
+            )
+        } else {
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 255)
+        };
+        let peak = (if dark { 14.0 } else { 36.0 }) as f32 / 255.0;
+        // Soft smoothstep falloff from the reflection center line.
+        let alpha_at = |x: f32, half: f32| -> u8 {
+            let d = (x - center).abs() / half.max(0.001);
+            let f = 1.0 - d.clamp(0.0, 1.0);
+            (peak * f * f * (3.0 - 2.0 * f) * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        // Build a slanted triangle-strip mesh from `(bottom_x, alpha)` stops.
+        let diag_mesh = |half: f32| -> egui::Mesh {
+            let lo = (center - half).max(left);
+            let hi = (center + half).min(right);
+            if hi <= lo {
+                return egui::Mesh::default();
+            }
+            let steps = 14usize;
+            let mut xs: Vec<f32> = Vec::with_capacity(steps + 2);
+            xs.push(left);
+            for i in 0..=steps {
+                let x = lo + (hi - lo) * i as f32 / steps as f32;
+                if x > left && x < right {
+                    xs.push(x);
+                }
+            }
+            xs.push(right);
+            let mut mesh = egui::Mesh::default();
+            for &xb in &xs {
+                let xt = (xb + slant).clamp(left, right);
+                let a = alpha_at(xb, half);
+                let color = Color32::from_rgba_unmultiplied(tint.r(), tint.g(), tint.b(), a);
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(xt, top),
+                    uv: egui::epaint::WHITE_UV,
+                    color,
+                });
+                mesh.vertices.push(egui::epaint::Vertex {
+                    pos: egui::pos2(xb, bottom),
+                    uv: egui::epaint::WHITE_UV,
+                    color,
+                });
+            }
+            for i in 0..mesh.vertices.len() / 2 - 1 {
+                let base = (i as u32) * 2;
+                mesh.add_triangle(base, base + 1, base + 2);
+                mesh.add_triangle(base + 2, base + 1, base + 3);
+            }
+            mesh
+        };
+        // Soft outer halo (wide, weak) behind the crisp narrow inner core.
+        let mut halo = diag_mesh(card.width() * 0.17);
+        for v in &mut halo.vertices {
+            let a = v.color.a() as u16;
+            v.color = Color32::from_rgba_unmultiplied(
+                tint.r(),
+                tint.g(),
+                tint.b(),
+                (a * 40 / 100) as u8,
+            );
+        }
+        painter.add(egui::Shape::mesh(halo));
+        painter.add(egui::Shape::mesh(diag_mesh(card.width() * 0.05)));
+    }
+}
+
+/// Alpha (0..=1 peak) for a linear fade from `edge` (peak) to `fade_end` (zero),
+/// clamped so anything outside the `edge..fade_end` span is the nearer endpoint.
+fn alpha_at_1d(x: f32, edge: f32, fade_end: f32, peak: f32) -> u8 {
+    let span = fade_end - edge;
+    let t = if span.abs() < f32::EPSILON {
+        0.0
+    } else {
+        ((x - edge) / span).clamp(0.0, 1.0)
+    };
+    ((1.0 - t) * peak * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Append one full-height quad to `mesh`, with one vertex pair per `(x, alpha)`
+/// stop so the GPU interpolates the horizontal fade between stops.
+fn push_h_gradient_quad(
+    mesh: &mut egui::Mesh,
+    top: f32,
+    bottom: f32,
+    rgb: Color32,
+    stops: &[(f32, u8)],
+) {
+    for &(x, a) in stops {
+        let color = Color32::from_rgba_unmultiplied(rgb.r(), rgb.g(), rgb.b(), a);
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(x, top),
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: egui::pos2(x, bottom),
+            uv: egui::epaint::WHITE_UV,
+            color,
+        });
+    }
 }
 
 fn truncate_two_lines(value: &str, max_chars: usize) -> String {
@@ -1654,6 +2015,36 @@ fn program_start() -> Instant {
     *START.get_or_init(Instant::now)
 }
 
+/// Readable system-message text color for light themes. Neutral status lines
+/// (`Info`, plain events) use the dark slate secondary tone, while colored
+/// statuses are mapped to deep, legible tones that never wash out on a bright
+/// card (e.g. `[OK]` connect green -> `#0F766E`, info gray -> `#334155`).
+fn light_system_text_color(
+    style: SystemStyle,
+    style_color: &str,
+    fallback: Color32,
+) -> Color32 {
+    let deep = match style {
+        SystemStyle::Info | SystemStyle::Clear => return fallback,
+        SystemStyle::Connect | SystemStyle::Sub => Color32::from_rgb(15, 118, 110),
+        SystemStyle::Event | SystemStyle::Announce => Color32::from_rgb(3, 105, 161),
+        SystemStyle::Warn | SystemStyle::Alert | SystemStyle::Highlight => {
+            Color32::from_rgb(161, 98, 7)
+        }
+        SystemStyle::Error | SystemStyle::Ban | SystemStyle::Delete => {
+            Color32::from_rgb(185, 28, 28)
+        }
+        SystemStyle::Timeout | SystemStyle::Raid => Color32::from_rgb(154, 52, 18),
+        SystemStyle::Whisper | SystemStyle::FirstMsg => Color32::from_rgb(190, 24, 93),
+        SystemStyle::GiftSub => Color32::from_rgb(113, 63, 18),
+        SystemStyle::Bits => Color32::from_rgb(107, 33, 168),
+        SystemStyle::Reward => Color32::from_rgb(51, 65, 85),
+    };
+    // Clamp the mapped tone as a safety net so no status can ever be pale.
+    let _ = style_color;
+    darken_to_max_luminance(deep, 150.0)
+}
+
 /// Map Twitch role badge strings to crisp colored role pills.
 fn role_badge(badge: &str) -> (&'static str, Color32) {
     match badge {
@@ -1701,16 +2092,5 @@ pub fn readable_name_color(color: Color32) -> Color32 {
 
 /// Keep bright accent colors readable on light-theme cards.
 pub fn darken_for_light(color: Color32) -> Color32 {
-    let [r, g, b, a] = color.to_array();
-    let lum = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
-    if lum <= 150.0 {
-        return color;
-    }
-    let scale = 150.0 / lum;
-    Color32::from_rgba_unmultiplied(
-        (r as f32 * scale).clamp(0.0, 255.0) as u8,
-        (g as f32 * scale).clamp(0.0, 255.0) as u8,
-        (b as f32 * scale).clamp(0.0, 255.0) as u8,
-        a,
-    )
+    darken_to_max_luminance(color, 150.0)
 }

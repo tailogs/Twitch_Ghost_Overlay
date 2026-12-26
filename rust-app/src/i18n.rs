@@ -36,6 +36,7 @@ const EN: &[(&str, &str)] = &[
     ("connect", "Connect"),
     ("disconnect", "Disconnect"),
     ("clear_log", "Clear log"),
+    ("log_copy", "Copy"),
     ("clear_overlay", "Clear overlay"),
     ("settings_title", "Overlay settings"),
     ("settings_hint", "Changes apply instantly. The overlay is click-through."),
@@ -60,6 +61,9 @@ const EN: &[(&str, &str)] = &[
     ("censor", "Enable profanity filter"),
     ("auto_translate", "Auto-translate messages"),
     ("viewer_media", "GIFs from subs / VIP"),
+    ("card_side_gradient", "Side gradient on highlighted cards"),
+    ("twitch_builtin_gifs", "Built-in Twitch picker GIFs"),
+    ("safe_emote_fallback", "Protect short words & fallback broken emotes to text"),
     ("show_overlay", "Show overlay"),
     ("click_through", "Click-through overlay (mouse clicks pass through)"),
     ("click_through_hint", "Use tray or this setting to disable click-through before moving the window."),
@@ -82,7 +86,7 @@ const EN: &[(&str, &str)] = &[
     ("tray_check_updates", "Check for updates"),
     ("tray_quit", "Quit"),
     ("about", "About"),
-    ("about_text", "Twitch Ghost Overlay v2.2.4\nDeveloped by Tailogs, 2026\n\nTransparent click-through Twitch chat overlay."),
+    ("about_text", "Twitch Ghost Overlay v2.2.5\nDeveloped by Tailogs, 2026\n\nTransparent click-through Twitch chat overlay."),
     ("update_checking", "Checking for updates..."),
     ("update_available", "Update available: v{} (current v{})"),
     ("update_latest", "You have the latest version (v{})."),
@@ -185,7 +189,7 @@ const EN: &[(&str, &str)] = &[
     ("notice_subgift", "{} gifted a subscription to {}!"),
     ("notice_raid", "Raid: {} viewers from {}!"),
     ("reward_badge", "Channel Reward"),
-    ("rewards_hint", "Anonymous IRC mode shows only text-based Channel Points rewards. Click-only rewards (without text) are not sent by Twitch IRC."),
+    ("rewards_hint", "Only text-based Channel Points rewards are shown (rewards without text are not displayed)."),
 ];
 
 const RU: &[(&str, &str)] = &[
@@ -207,6 +211,7 @@ const RU: &[(&str, &str)] = &[
     ("connect", "\u{041F}\u{043E}\u{0434}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{044C}\u{0441}\u{044F}"),
     ("disconnect", "\u{041E}\u{0442}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{044C}\u{0441}\u{044F}"),
     ("clear_log", "\u{041E}\u{0447}\u{0438}\u{0441}\u{0442}\u{0438}\u{0442}\u{044C} \u{043B}\u{043E}\u{0433}"),
+    ("log_copy", "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C}"),
     ("clear_overlay", "\u{041E}\u{0447}\u{0438}\u{0441}\u{0442}\u{0438}\u{0442}\u{044C} \u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439}"),
     ("settings_title", "\u{041D}\u{0430}\u{0441}\u{0442}\u{0440}\u{043E}\u{0439}\u{043A}\u{0438} \u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{044F}"),
     ("settings_hint", "\u{0418}\u{0437}\u{043C}\u{0435}\u{043D}\u{0435}\u{043D}\u{0438}\u{044F} \u{043F}\u{0440}\u{0438}\u{043C}\u{0435}\u{043D}\u{044F}\u{044E}\u{0442}\u{0441}\u{044F} \u{043C}\u{0433}\u{043D}\u{043E}\u{0432}\u{0435}\u{043D}\u{043D}\u{043E}. \u{041E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{043D}\u{0435} \u{043F}\u{0435}\u{0440}\u{0435}\u{0445}\u{0432}\u{0430}\u{0442}\u{044B}\u{0432}\u{0430}\u{0435}\u{0442} \u{043A}\u{043B}\u{0438}\u{043A}\u{0438}."),
@@ -231,6 +236,9 @@ const RU: &[(&str, &str)] = &[
     ("censor", "\u{0412}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{044C} \u{0446}\u{0435}\u{043D}\u{0437}\u{0443}\u{0440}\u{0443} \u{043C}\u{0430}\u{0442}\u{0430}"),
     ("auto_translate", "\u{0410}\u{0432}\u{0442}\u{043E}\u{043F}\u{0435}\u{0440}\u{0435}\u{0432}\u{043E}\u{0434} \u{0441}\u{043E}\u{043E}\u{0431}\u{0449}\u{0435}\u{043D}\u{0438}\u{0439}"),
     ("viewer_media", "\u{0413}\u{0438}\u{0444}\u{043A}\u{0438} \u{043E}\u{0442} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{0447}\u{0438}\u{043A}\u{043E}\u{0432} / VIP"),
+    ("card_side_gradient", "\u{0411}\u{043E}\u{043A}\u{043E}\u{0432}\u{043E}\u{0439} \u{0433}\u{0440}\u{0430}\u{0434}\u{0438}\u{0435}\u{043D}\u{0442} \u{0432}\u{044B}\u{0434}\u{0435}\u{043B}\u{0435}\u{043D}\u{043D}\u{044B}\u{0445} \u{043A}\u{0430}\u{0440}\u{0442}\u{043E}\u{0447}\u{0435}\u{043A}"),
+    ("twitch_builtin_gifs", "\u{0412}\u{0441}\u{0442}\u{0440}\u{043E}\u{0435}\u{043D}\u{043D}\u{044B}\u{0435} GIF \u{0438}\u{0437} \u{043F}\u{0438}\u{043A}\u{0435}\u{0440}\u{0430} Twitch"),
+    ("safe_emote_fallback", "\u{0417}\u{0430}\u{0449}\u{0438}\u{0442}\u{0430} \u{043A}\u{043E}\u{0440}\u{043E}\u{0442}\u{043A}\u{0438}\u{0445} \u{0441}\u{043B}\u{043E}\u{0432} \u{0438} \u{043E}\u{0442}\u{043A}\u{0430}\u{0442} \u{0431}\u{0438}\u{0442}\u{044B}\u{0445} \u{0441}\u{043C}\u{0430}\u{0439}\u{043B}\u{043E}\u{0432} \u{0432} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}"),
     ("show_overlay", "\u{041F}\u{043E}\u{043A}\u{0430}\u{0437}\u{044B}\u{0432}\u{0430}\u{0442}\u{044C} \u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439}"),
     ("click_through", "\u{0421}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0435} \u{043A}\u{043B}\u{0438}\u{043A}\u{0438} (\u{043A}\u{043B}\u{0438}\u{043A}\u{0438} \u{043F}\u{0440}\u{043E}\u{0445}\u{043E}\u{0434}\u{044F}\u{0442} \u{0447}\u{0435}\u{0440}\u{0435}\u{0437} \u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439})"),
     ("click_through_hint", "\u{041E}\u{0442}\u{043A}\u{043B}\u{044E}\u{0447}\u{0438}\u{0442}\u{0435} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0435} \u{043A}\u{043B}\u{0438}\u{043A}\u{0438} \u{0447}\u{0435}\u{0440}\u{0435}\u{0437} \u{0442}\u{0440}\u{0435}\u{0439} \u{0438}\u{043B}\u{0438} \u{044D}\u{0442}\u{0443} \u{043D}\u{0430}\u{0441}\u{0442}\u{0440}\u{043E}\u{0439}\u{043A}\u{0443}, \u{0447}\u{0442}\u{043E}\u{0431}\u{044B} \u{0443}\u{043F}\u{0440}\u{0430}\u{0432}\u{043B}\u{044F}\u{0442}\u{044C} \u{043E}\u{043A}\u{043D}\u{043E}\u{043C}."),
@@ -253,7 +261,7 @@ const RU: &[(&str, &str)] = &[
     ("tray_check_updates", "\u{041F}\u{0440}\u{043E}\u{0432}\u{0435}\u{0440}\u{0438}\u{0442}\u{044C} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{044F}"),
     ("tray_quit", "\u{0412}\u{044B}\u{0445}\u{043E}\u{0434}"),
     ("about", "\u{041E} \u{043F}\u{0440}\u{043E}\u{0433}\u{0440}\u{0430}\u{043C}\u{043C}\u{0435}"),
-    ("about_text", "Twitch Ghost Overlay v2.2.4\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch \u{0441} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{043E}\u{043C} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0445} \u{043A}\u{043B}\u{0438}\u{043A}\u{043E}\u{0432}."),
+    ("about_text", "Twitch Ghost Overlay v2.2.5\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch \u{0441} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{043E}\u{043C} \u{0441}\u{043A}\u{0432}\u{043E}\u{0437}\u{043D}\u{044B}\u{0445} \u{043A}\u{043B}\u{0438}\u{043A}\u{043E}\u{0432}."),
     ("update_checking", "\u{041F}\u{0440}\u{043E}\u{0432}\u{0435}\u{0440}\u{043A}\u{0430} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{0439}..."),
     ("update_available", "\u{0414}\u{043E}\u{0441}\u{0442}\u{0443}\u{043F}\u{043D}\u{043E} \u{043E}\u{0431}\u{043D}\u{043E}\u{0432}\u{043B}\u{0435}\u{043D}\u{0438}\u{0435}: v{} (\u{0442}\u{0435}\u{043A}\u{0443}\u{0449}\u{0430}\u{044F} v{})"),
     ("update_latest", "\u{0423} \u{0432}\u{0430}\u{0441} \u{043F}\u{043E}\u{0441}\u{043B}\u{0435}\u{0434}\u{043D}\u{044F}\u{044F} \u{0432}\u{0435}\u{0440}\u{0441}\u{0438}\u{044F} (v{})."),
@@ -356,7 +364,7 @@ const RU: &[(&str, &str)] = &[
     ("notice_subgift", "{} \u{043F}\u{043E}\u{0434}\u{0430}\u{0440}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} {}!"),
     ("notice_raid", "\u{0420}\u{0435}\u{0439}\u{0434}: {} \u{0437}\u{0440}\u{0438}\u{0442}\u{0435}\u{043B}\u{0435}\u{0439} \u{043E}\u{0442} {}!"),
     ("reward_badge", "\u{041D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{0430} \u{0437}\u{0430} \u{0431}\u{0430}\u{043B}\u{043B}\u{044B}"),
-    ("rewards_hint", "\u{0412} \u{0430}\u{043D}\u{043E}\u{043D}\u{0438}\u{043C}\u{043D}\u{043E}\u{043C} \u{0440}\u{0435}\u{0436}\u{0438}\u{043C}\u{0435} IRC \u{043F}\u{043E}\u{043A}\u{0430}\u{0437}\u{044B}\u{0432}\u{0430}\u{044E}\u{0442}\u{0441}\u{044F} \u{0442}\u{043E}\u{043B}\u{044C}\u{043A}\u{043E} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{043E}\u{0432}\u{044B}\u{0435} \u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0437}\u{0430} \u{0431}\u{0430}\u{043B}\u{043B}\u{044B}: \u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0431}\u{0435}\u{0437} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{0430} (\u{0442}\u{043E}\u{043B}\u{044C}\u{043A}\u{043E} \u{043A}\u{043B}\u{0438}\u{043A}) Twitch \u{043D}\u{0435} \u{043E}\u{0442}\u{043F}\u{0440}\u{0430}\u{0432}\u{043B}\u{044F}\u{0435}\u{0442} \u{0432} IRC."),
+    ("rewards_hint", "\u{041E}\u{0442}\u{043E}\u{0431}\u{0440}\u{0430}\u{0436}\u{0430}\u{044E}\u{0442}\u{0441}\u{044F} \u{0442}\u{043E}\u{043B}\u{044C}\u{043A}\u{043E} \u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0437}\u{0430} \u{0431}\u{0430}\u{043B}\u{043B}\u{044B} \u{0441} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{043E}\u{043C} (\u{043D}\u{0430}\u{0433}\u{0440}\u{0430}\u{0434}\u{044B} \u{0431}\u{0435}\u{0437} \u{0442}\u{0435}\u{043A}\u{0441}\u{0442}\u{0430} \u{043D}\u{0435} \u{0432}\u{044B}\u{0432}\u{043E}\u{0434}\u{044F}\u{0442}\u{0441}\u{044F})."),
 ];
 
 pub fn tr(language: Lang, key: &str) -> &'static str {

@@ -324,13 +324,42 @@ pub fn has_highlight(message: &str, enabled: bool, keywords: &[String]) -> bool 
     })
 }
 
+/// Map every UTF-8 byte offset of `message` to the corresponding Unicode
+/// scalar value (char) index, so Twitch `emotes` byte offsets can be handed to
+/// `chars()` slicing without corrupting Cyrillic text. `map[len]` is the total
+/// char count; continuation bytes map to the index of the char they belong to.
+fn byte_to_char_index(message: &str) -> Vec<usize> {
+    let mut map = vec![usize::MAX; message.len() + 1];
+    let mut idx = 0usize;
+    for (byte, _ch) in message.char_indices() {
+        map[byte] = idx;
+        idx += 1;
+    }
+    map[message.len()] = idx;
+    let mut running = 0usize;
+    for entry in map.iter_mut() {
+        if *entry == usize::MAX {
+            *entry = running;
+        } else {
+            running = *entry;
+        }
+    }
+    map
+}
+
 /// Parse the IRC `emotes` tag into (start, end_exclusive, id) triples.
-/// Indices are character offsets (Twitch uses UTF-16-ish byte offsets but
-/// chat is overwhelmingly ASCII; we clamp out-of-range values safely).
+///
+/// Twitch reports positions as UTF-8 byte offsets of the original message, so
+/// we convert them to Unicode scalar value (char) indices here. Downstream code
+/// slices the message with `chars()`, so storing char indices keeps Cyrillic
+/// and other multi-byte text intact (previously byte offsets were treated as
+/// char indices, corrupting short words like `\u{434}\u{430}` into garbage).
 pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)> {
     if raw.is_empty() {
         return Vec::new();
     }
+    let byte_to_char = byte_to_char_index(message);
+    let byte_len = message.len();
     let msg_len = message.chars().count();
     let mut result = Vec::new();
     for block in raw.split('/') {
@@ -340,9 +369,14 @@ pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)>
         }
         for pos in positions.split(',') {
             let Some((start_s, end_s)) = pos.split_once('-') else { continue };
-            let Ok(start) = start_s.trim().parse::<usize>() else { continue };
-            let Ok(end_inclusive) = end_s.trim().parse::<usize>() else { continue };
-            let end = end_inclusive.saturating_add(1);
+            let Ok(start_byte) = start_s.trim().parse::<usize>() else { continue };
+            let Ok(end_inclusive_byte) = end_s.trim().parse::<usize>() else { continue };
+            if start_byte >= byte_len {
+                continue;
+            }
+            let end_byte_exclusive = end_inclusive_byte.saturating_add(1).min(byte_len);
+            let start = byte_to_char[start_byte];
+            let end = byte_to_char[end_byte_exclusive];
             if start >= msg_len || end <= start || end > msg_len || result.len() >= MAX_EMOTES_COUNT {
                 continue;
             }

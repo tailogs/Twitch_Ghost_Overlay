@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.2.4";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.2.5";
 const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -24,6 +24,11 @@ const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
 const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+/// Giphy public API key used to resolve Twitch's built-in GIF picker messages.
+/// Resolution is best-effort: any failure falls back to plain chat text.
+const GIPHY_TRANSLATE_URL: &str = "https://api.giphy.com/v1/gifs/translate";
+const GIPHY_API_KEY: &str = "dc6zaTOxFJmzC";
+const GIPHY_MEDIA_BASE: &str = "https://media.giphy.com/media/";
 const CLIP_METADATA_QUERY: &str =
     "query Clip($slug: ID!) { clip(slug: $slug) { title thumbnailURL } }";
 const VIDEO_ACCESS_TOKEN_HASH: &str =
@@ -172,8 +177,14 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 }
             }
             ControlCommand::CheckUpdates => {
-                let status = check_updates(&client).await;
-                handle.send_event(status);
+                // Spawn so the startup check never stalls IRC/HTTP handling
+                // (e.g. when the app starts fully offline).
+                let client = client.clone();
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    let status = check_updates(&client).await;
+                    handle.send_event(status);
+                });
             }
             ControlCommand::FetchClipPreview { slug } => {
                 let client = client.clone();
@@ -200,6 +211,32 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                         }
                     };
                     handle.send_event(UiEvent::LinkDownload { id, state });
+                });
+            }
+            ControlCommand::ResolveBuiltinGif { key, title } => {
+                // Best-effort Giphy resolution; on any failure the message stays
+                // plain text (no empty/blank animated placeholder is ever shown).
+                if emote_cache.contains_key(&key) {
+                    continue;
+                }
+                if emote_cache.len() >= 256 {
+                    emote_cache.clear();
+                }
+                // Mark in-flight to deduplicate repeated identical titles.
+                emote_cache.insert(key.clone(), Vec::new());
+                let client = client.clone();
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    let resolved = resolve_builtin_gif(&client, &title).await;
+                    match resolved {
+                        Some(bytes) => {
+                            handle.send_event(UiEvent::ViewerMedia {
+                                url: key,
+                                bytes,
+                            });
+                        }
+                        None => {}
+                    }
                 });
             }
             ControlCommand::Connect(_) | ControlCommand::Disconnect => {}
@@ -287,6 +324,39 @@ fn valid_image(bytes: &[u8]) -> bool {
         return false;
     }
     image::guess_format(bytes).is_ok()
+}
+
+/// Resolve a Twitch built-in GIF picker title to a Giphy animation and return
+/// decoded bytes (or `None` so the chat falls back to plain text). Giphy's
+/// public translate endpoint maps a free-text title to the closest GIF; we
+/// then fetch the canonical `.gif` from the media CDN.
+async fn resolve_builtin_gif(client: &reqwest::Client, title: &str) -> Option<Vec<u8>> {
+    let query = format!(
+        "{}?api_key={}&s={}&rating=g",
+        GIPHY_TRANSLATE_URL,
+        GIPHY_API_KEY,
+        links::url_encode(title)
+    );
+    let work = async {
+        let response = client.get(&query).send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let body = response.bytes().await.ok()?;
+        if body.len() > 512 * 1024 {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
+        let id = value["data"]["id"].as_str().filter(|s| !s.is_empty())?;
+        // A canonical Giphy GIF path ends in `.gif`, which `download` accepts
+        // and `load_media_anim` decodes as an animated GIF.
+        let media_url = format!("{}{}/giphy.gif", GIPHY_MEDIA_BASE, id);
+        download(client, &media_url).await
+    };
+    tokio::time::timeout(Duration::from_secs(12), work)
+        .await
+        .ok()
+        .flatten()
 }
 
 async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {

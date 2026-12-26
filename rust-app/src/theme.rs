@@ -81,15 +81,16 @@ impl OverlayPaletteDef {
         }
     }
     pub fn light() -> Self {
-        // Soft slate palette: light gray cards on a gentle gray veil. Avoids
-        // pure white (#FFFFFF) surfaces that glare on bright monitors.
+        // Soft slate palette: high-opacity near-white cards on a gentle gray
+        // veil. Avoids pure white (#FFFFFF) surfaces that glare, while keeping
+        // text dark enough for strong contrast on bright cards.
         Self {
-            card_bg: "#F5F7FA".to_owned(),
+            card_bg: "#EDF1F6".to_owned(),
             card_bg_alpha: 242,
             card_border: "#CBD5E1".to_owned(),
             card_border_alpha: 255,
-            text: "#1E293B".to_owned(),
-            muted: "#64748B".to_owned(),
+            text: "#0F172A".to_owned(),
+            muted: "#334155".to_owned(),
             quote_author: "#0F766E".to_owned(),
             accent: "#7C3AED".to_owned(),
             bot_accent: "#B45309".to_owned(),
@@ -169,7 +170,8 @@ impl UiPaletteDef {
     }
     pub fn light() -> Self {
         // Soft slate light palette: gray window, near-white cards, gentle
-        // borders and dark slate text. No harsh pure-white surfaces.
+        // borders and dark slate text. Muted tones stay dark enough to read
+        // clearly instead of washing out into pale gray.
         Self {
             window_bg: "#E8ECF0".to_owned(),
             card_bg: "#F5F7FA".to_owned(),
@@ -180,14 +182,14 @@ impl UiPaletteDef {
             button_active: "#C9D3DF".to_owned(),
             accent: "#7C3AED".to_owned(),
             accent_text: "#FFFFFF".to_owned(),
-            text: "#1E293B".to_owned(),
-            muted: "#64748B".to_owned(),
+            text: "#0F172A".to_owned(),
+            muted: "#334155".to_owned(),
             ok_bg: "#DCFCE7".to_owned(),
             ok_fg: "#166534".to_owned(),
             warn_bg: "#FEF9C3".to_owned(),
             warn_fg: "#A16207".to_owned(),
             neutral_bg: "#E2E8F0".to_owned(),
-            neutral_fg: "#64748B".to_owned(),
+            neutral_fg: "#334155".to_owned(),
             link: "#1D4ED8".to_owned(),
         }
     }
@@ -277,8 +279,9 @@ pub fn ensure_default_themes() {
 }
 
 /// Older builds shipped a harsh pure-white `light.json` (window `#F3F4F6`,
-/// card `#FFFFFF`, border `#DCE0E6`). Rewrite such files to the soft slate
-/// palette, but never touch a file the user has clearly customized.
+/// card `#FFFFFF`, border `#DCE0E6`) or a washed-out `#F5F7FA` card with pale
+/// `#64748B` muted text. Rewrite such files to the current soft slate palette,
+/// but never touch a file the user has clearly customized.
 fn migrate_light_theme(path: &PathBuf) {
     let Ok(raw) = fs::read_to_string(path) else {
         return;
@@ -293,7 +296,15 @@ fn migrate_light_theme(path: &PathBuf) {
     let old_card = theme.ui.card_bg.eq_ignore_ascii_case("#FFFFFF");
     let old_border = theme.ui.card_border.eq_ignore_ascii_case("#DCE0E6");
     let old_overlay_card = theme.overlay.card_bg.eq_ignore_ascii_case("#FFFFFF");
-    let harsh_white = old_window || old_card || old_border || old_overlay_card;
+    let washed_overlay_card = theme.overlay.card_bg.eq_ignore_ascii_case("#F5F7FA");
+    let pale_muted = theme.overlay.muted.eq_ignore_ascii_case("#94A3B8")
+        || theme.overlay.muted.eq_ignore_ascii_case("#64748B");
+    let harsh_white = old_window
+        || old_card
+        || old_border
+        || old_overlay_card
+        || washed_overlay_card
+        || pale_muted;
     if !harsh_white {
         return;
     }

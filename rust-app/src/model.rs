@@ -98,6 +98,9 @@ pub struct ChatMessage {
     pub clip_slug: Option<String>,
     /// Direct GIF/WebP viewer media URL (role-gated), rendered inline when enabled.
     pub media_url: Option<String>,
+    /// Twitch built-in GIF picker key (`giphy:<title>`), resolved asynchronously
+    /// into the media cache. Rendered inline when `twitch_builtin_gifs` is on.
+    pub builtin_gif: Option<String>,
     /// Creation time used for the selectable entry animation.
     pub created_at: Instant,
     /// Set when a message starts its exit animation.
@@ -180,6 +183,11 @@ pub enum ControlCommand {
     /// Download and decode a viewer media image (GIF/WebP/PNG/JPG) from a direct URL.
     FetchViewerMedia {
         url: String,
+    },
+    /// Resolve a Twitch built-in GIF picker message by title via Giphy.
+    ResolveBuiltinGif {
+        key: String,
+        title: String,
     },
     FetchAlert {
         index: usize,

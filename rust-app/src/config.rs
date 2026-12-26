@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 
 /// Minimum usable overlay width (prevents narrow configs from turning into tall pillars).
 pub const MIN_OVERLAY_WIDTH: i32 = 320;
+
+/// Serde default for newly added boolean toggles that must be enabled out of
+/// the box even when loading an older `overlay_config.json` that predates them.
+pub fn default_true() -> bool {
+    true
+}
 pub const DEFAULT_OVERLAY_WIDTH: i32 = 380;
 
 pub const OVERLAY_CONFIG_FILE: &str = "overlay_config.json";
@@ -90,6 +96,15 @@ pub struct OverlayConfig {
     pub overlay_side: OverlaySide,
     /// Allow GIF/WebP media links from subscriber/VIP/mod messages to render inline.
     pub viewer_media_enabled: bool,
+    /// Subtle horizontal accent gradient on highlighted/accented message cards.
+    #[serde(default = "default_true")]
+    pub card_side_gradient: bool,
+    /// Resolve and render Twitch's built-in GIF picker messages (role-gated).
+    #[serde(default = "default_true")]
+    pub twitch_builtin_gifs: bool,
+    /// Protect short words & fall back broken emotes to plain text.
+    #[serde(default = "default_true")]
+    pub safe_emote_fallback: bool,
 }
 
 impl Default for OverlayConfig {
@@ -117,6 +132,9 @@ impl Default for OverlayConfig {
             ui_scale: 1.0,
             overlay_side: OverlaySide::Left,
             viewer_media_enabled: true,
+            card_side_gradient: true,
+            twitch_builtin_gifs: true,
+            safe_emote_fallback: true,
         }
     }
 }

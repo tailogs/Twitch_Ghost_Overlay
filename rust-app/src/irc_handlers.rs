@@ -116,6 +116,10 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         || line.tag("vip") == "1"
         || line.tag("subscriber") == "1"
         || line.tag("badges").contains("broadcaster");
+    // Early captures: the 7TV and builtin-GIF blocks below run before the
+    // generic settings snapshot further down in this function.
+    let safe_emote_fallback = state.overlay.safe_emote_fallback;
+    let twitch_builtin_gifs = state.overlay.twitch_builtin_gifs;
 
     const MSG_LIMIT: usize = 500;
     let mut text: String = line.trailing.chars().take(MSG_LIMIT * 2).collect();
@@ -136,22 +140,27 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
                 covered[i] = true;
             }
         }
+        // Exact case-sensitive whole-word boundaries when fallback protection is
+        // enabled: short Cyrillic/ASCII words like `\u{434}\u{430}` must never
+        // collide with emote names that embed punctuation. The legacy looser
+        // class (allowing `! : -`) is kept behind the toggle for backwards parity.
+        let is_word_char = |c: char| -> bool {
+            if safe_emote_fallback {
+                c.is_alphanumeric() || c == '_'
+            } else {
+                c.is_alphanumeric() || c == '_' || c == '!' || c == ':' || c == '-'
+            }
+        };
         let mut i = 0usize;
         while i < chars.len() {
             let c = chars[i];
-            let is_word = c.is_alphanumeric() || c == '_' || c == '!' || c == ':' || c == '-';
-            if !is_word {
+            if !is_word_char(c) {
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < chars.len() {
-                let c2 = chars[i];
-                if c2.is_alphanumeric() || c2 == '_' || c2 == '!' || c2 == ':' || c2 == '-' {
-                    i += 1;
-                } else {
-                    break;
-                }
+            while i < chars.len() && is_word_char(chars[i]) {
+                i += 1;
             }
             let end = i;
             if start < covered.len() && covered[start] { continue; }
@@ -164,6 +173,15 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         }
         emotes.sort_by_key(|item| item.0);
     }
+
+    // Twitch built-in GIF picker: `[<Title> GIF by <Author>]` resolves to a
+    // Giphy animation. Role-gated exactly like direct GIF links and gated by
+    // the `twitch_builtin_gifs` toggle; falls back to plain text otherwise.
+    let builtin_gif = if twitch_builtin_gifs && is_privileged {
+        builtin_gif_title(line.trailing.as_str()).map(|title| format!("giphy:{}", title))
+    } else {
+        None
+    };
 
     // IRCv3 `custom-reward-id` marks a Channel Points text reward. Only text
     // rewards reach IRC: click-only rewards are never delivered to chat.
@@ -362,11 +380,20 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         is_bot: is_bot_message(&login, &line.trailing),
         clip_slug,
         media_url: media_url.clone(),
+        builtin_gif: builtin_gif.clone(),
         created_at: Instant::now(),
         exiting_at: None,
     };
     if let Some(url) = media_url {
         handle.send_command(ControlCommand::FetchViewerMedia { url });
+    }
+    if let Some(key) = builtin_gif {
+        if let Some(title) = key.strip_prefix("giphy:") {
+            handle.send_command(ControlCommand::ResolveBuiltinGif {
+                key: key.clone(),
+                title: title.to_owned(),
+            });
+        }
     }
     if let Ok(mut state) = handle.state.lock() {
         state.recent_messages.push_back(message.clone());
@@ -550,6 +577,27 @@ pub fn clearmsg(handle: &AppHandle, line: &IrcLine) {
 fn is_media_url(url: &str) -> bool {
     let lower = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
     lower.ends_with(".gif") || lower.ends_with(".webp")
+}
+
+/// Extract the title from Twitch's built-in GIF picker format:
+/// `[<Title> GIF by <Author>]`. Returns `None` when the message is not a
+/// single built-in GIF token. Matching is case-insensitive on the `" GIF by "`
+/// marker while preserving the original title characters for the lookup.
+fn builtin_gif_title(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let lower = inner.to_lowercase();
+    let marker = " gif by ";
+    let pos = lower.find(marker)?;
+    if pos == 0 {
+        return None;
+    }
+    let title: String = inner[..pos].trim().chars().take(100).collect();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
 }
 
 pub fn roomstate(handle: &AppHandle, line: &IrcLine) {
