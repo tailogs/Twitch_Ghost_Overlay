@@ -71,7 +71,6 @@ fn main() -> eframe::Result<()> {
         logs: Arc::new(Mutex::new(log::LogBuffer::new())),
         ui_ctx: Arc::new(Mutex::new(None)),
         overlay_ctx: Arc::new(Mutex::new(None)),
-        control_hwnd: Arc::new(Mutex::new(None)),
     };
 
     log::log(&handle.logs, log::Level::Info, "program started");

@@ -204,12 +204,12 @@ pub struct OverlayApp {
     last_overlay_visible: bool,
     last_topmost_assert: Instant,
     control_position_initialized: bool,
+    /// True on the frame the Settings viewport was reopened from the tray, so a
+    /// stale `close_requested()` from the previous X press is never re-processed
+    /// (which would instantly re-hide the freshly shown window).
+    control_just_opened: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
-    /// Native HWND of the Settings viewport, reused across hide/show so the
-    /// window is never re-created (hide/show becomes a `ShowWindow` call).
-    #[cfg(windows)]
-    control_hwnd: Option<isize>,
 }
 
 impl OverlayApp {
@@ -249,10 +249,9 @@ impl OverlayApp {
             last_topmost_assert: Instant::now(),
             // Always center once at startup, regardless of persisted position.
             control_position_initialized: false,
+            control_just_opened: false,
             #[cfg(windows)]
             hwnd: None,
-            #[cfg(windows)]
-            control_hwnd: None,
         };
 
         configure_fonts(&cc.egui_ctx);
@@ -284,17 +283,18 @@ impl OverlayApp {
     }
 
     fn control_builder(&mut self, language: Lang) -> ViewportBuilder {
-        // Visibility is driven by the shared `control_visible` flag so a native
-        // `ShowWindow(SW_HIDE)` from the X button is never undone by the next
-        // frame re-asserting `with_visible(true)`.
+        // Visibility is driven purely by egui viewport commands
+        // (`ViewportCommand::Visible`) so winit/eframe and the glow swapchain stay
+        // in sync. Raw Win32 `ShowWindow(SW_HIDE)` desynchronises them and makes
+        // the Settings window freeze black on the second close.
         let visible = self.handle.is_control_visible();
         let mut builder = ViewportBuilder::default()
             .with_title(tr(language, "app_title"))
             .with_inner_size(Vec2::new(580.0, 560.0))
             .with_min_inner_size(Vec2::new(480.0, 420.0))
-            // The window is always created visible; actual hide/show to the
-            // tray is done natively via ShowWindow on the retained HWND so the
-            // viewport is never destroyed and reopening is instantaneous.
+            // The viewport itself is kept alive for the whole process lifetime;
+            // showing/hiding goes through `ViewportCommand::Visible`, and this
+            // flag keeps the builder consistent with that state.
             .with_visible(visible)
             .with_resizable(true)
             .with_taskbar(true);
@@ -310,27 +310,6 @@ impl OverlayApp {
         builder
     }
 
-    /// Returns (and memoizes) the native HWND for the Settings viewport from a
-    /// cached app-level slot; otherwise discovers it once via EnumWindows.
-    #[cfg(windows)]
-    fn cached_control_hwnd(&mut self) -> Option<isize> {
-        if self.control_hwnd.is_some() {
-            return self.control_hwnd;
-        }
-        if let Ok(mut guard) = self.handle.control_hwnd.lock() {
-            if let Some(hwnd) = *guard {
-                self.control_hwnd = Some(hwnd);
-                return Some(hwnd);
-            }
-            if let Some(found) = find_control_hwnd() {
-                *guard = Some(found);
-                self.control_hwnd = Some(found);
-                return Some(found);
-            }
-        }
-        None
-    }
-
     fn process_tray_actions(&mut self, ctx: &Context) {
         // Drain tray actions on UI thread to avoid tray/UI deadlocks.
         let mut actions = Vec::new();
@@ -343,23 +322,18 @@ impl OverlayApp {
             match action {
                 crate::model::TrayAction::OpenControl => {
                     self.handle.show_control();
-                    #[cfg(windows)]
-                    {
-                        // Restore and focus the Settings window via its native
-                        // HWND. This runs on the UI thread so `SetForegroundWindow`
-                        // is allowed, and it is instantaneous (0ms) because we
-                        // never destroy or recreate the window.
-                        let hwnd = self.cached_control_hwnd();
-                        if let Some(hwnd) = hwnd {
-                            crate::tray::show_window(hwnd, crate::tray::SW_RESTORE, true);
-                            crate::tray::show_window(hwnd, crate::tray::SW_SHOW, true);
-                        }
-                    }
-                    // Keep egui's own viewport state in sync as a fallback path.
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
+                    // Purely egui-driven restore: the Settings viewport is never
+                    // destroyed, so `Visible(true)` + `Minimized(false)` + `Focus`
+                    // re-shows it instantly without touching the glow swapchain.
+                    let control_id = control_viewport();
+                    ctx.send_viewport_cmd_to(control_id, ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(control_id, ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(control_id, ViewportCommand::Focus);
+                    ctx.request_repaint_of(control_id);
                     ctx.request_repaint();
+                    // Suppress the stale `close_requested()` left over from the
+                    // previous X press so the window is not re-hidden this frame.
+                    self.control_just_opened = true;
                 }
                 crate::model::TrayAction::ToggleOverlay => {
                     let visible = self.handle.toggle_overlay_visible();
@@ -670,16 +644,22 @@ impl eframe::App for OverlayApp {
                 .show(ctx, |_ui| {});
         }
 
-        // The Settings viewport is shown on EVERY frame (even while ``hidden'')
+        // The Settings viewport is shown on EVERY frame (even while "hidden")
         // so that its native window is created once and never destroyed by the
         // idle-sleeper or by egui pruning. Pressing X never closes it: the close
-        // request is intercepted below and turned into an instantaneous native
-        // hide (``ShowWindow(SW_HIDE)'') plus a state flag flip.
+        // request is intercepted below, cancelled and turned into a clean
+        // `ViewportCommand::Visible(false)` so winit/eframe and the glow
+        // swapchain stay in sync (a raw `ShowWindow(SW_HIDE)` desynchronises
+        // them and freezes the window black on the second close).
         {
             let builder = self.control_builder(language);
             let control = &mut self.control;
             let handle = self.handle.clone();
-            ctx.show_viewport_immediate(control_viewport(), builder, move |ctx, class| {
+            // Consume the one-shot "just reopened" flag so a stale close request
+            // from the previous X press cannot immediately hide the window again.
+            let just_opened = self.control_just_opened;
+            self.control_just_opened = false;
+            ctx.show_viewport_immediate(control_viewport(), builder, |ctx, class| {
                 if class == ViewportClass::Embedded {
                     egui::Window::new(tr(language, "app_title"))
                         .resizable(true)
@@ -691,12 +671,25 @@ impl eframe::App for OverlayApp {
                     }
                 } else {
                     if ctx.input(|input| input.viewport().close_requested()) {
+                        if just_opened || !handle.is_control_visible() {
+                            // Stale close request from the previous X press:
+                            // swallow it instead of hiding the reopened window.
+                            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                            return;
+                        }
                         // Pressing X must NOT destroy the Settings viewport or
-                        // tear down its graphics context. Hide natively instead.
+                        // tear down its graphics context. Cancel the close and
+                        // hide via egui so the swapchain stays valid.
                         handle.hide_control();
-                        handle.hide_control_window();
                         control.about_open = false;
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                        // Skip drawing while hidden: glow must not render into a
+                        // hidden window, which is what caused the black freeze.
+                        return;
+                    }
+                    if !handle.is_control_visible() {
+                        // Hidden: keep the viewport alive but render nothing.
                         return;
                     }
                     control.update(ctx, &handle, language);
@@ -2190,70 +2183,6 @@ fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
 #[cfg(not(windows))]
 fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
-}
-
-/// Slot populated by [`find_control_hwnd`]'s `EnumWindows` callback.
-#[cfg(windows)]
-static CONTROL_HWND_SLOT: std::sync::atomic::AtomicIsize =
-    std::sync::atomic::AtomicIsize::new(0);
-
-/// `EnumWindows` callback: match the titled, captioned Settings window owned by
-/// this process. The overlay root window is borderless (no `WS_CAPTION`) and a
-/// tool window, so requiring a caption disambiguates it from the Settings window.
-#[cfg(windows)]
-unsafe extern "system" fn enum_control_window(
-    hwnd: windows_sys::Win32::Foundation::HWND,
-    _lparam: windows_sys::Win32::Foundation::LPARAM,
-) -> i32 {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        GWL_STYLE, WS_CAPTION,
-    };
-    let len = GetWindowTextLengthW(hwnd);
-    if len <= 0 {
-        return 1; // keep enumerating
-    }
-    let mut buf = vec![0u16; (len + 1) as usize];
-    let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
-    if written <= 0 {
-        return 1;
-    }
-    buf.truncate(written as usize);
-    let title = String::from_utf16_lossy(&buf);
-    if title != "Twitch Ghost Overlay" {
-        return 1;
-    }
-    // The Settings window has a title bar; the overlay root is borderless.
-    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-    if style & WS_CAPTION == 0 {
-        return 1;
-    }
-    let mut window_pid = 0u32;
-    GetWindowThreadProcessId(hwnd, &mut window_pid);
-    if window_pid == std::process::id() {
-        CONTROL_HWND_SLOT.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
-        return 0; // found: stop enumeration
-    }
-    1
-}
-
-/// Discover the native HWND of the Settings (control) viewport by window title +
-/// owning process. The overlay root window is borderless/title-less, so matching
-/// a titled, same-process top-level window unambiguously selects the Settings
-/// window. Result is memoized app-wide so this runs at most once per frame burst.
-#[cfg(windows)]
-fn find_control_hwnd() -> Option<isize> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
-    CONTROL_HWND_SLOT.store(0, std::sync::atomic::Ordering::Relaxed);
-    unsafe {
-        EnumWindows(Some(enum_control_window), 0);
-    }
-    let found = CONTROL_HWND_SLOT.load(std::sync::atomic::Ordering::Relaxed);
-    if found != 0 {
-        Some(found)
-    } else {
-        None
-    }
 }
 
 #[cfg(windows)]

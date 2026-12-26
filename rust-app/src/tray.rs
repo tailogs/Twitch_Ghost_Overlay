@@ -15,32 +15,6 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 
 const ICON_BYTES: &[u8] = include_bytes!("../icon.ico");
 
-/// `SW_HIDE` / `SW_SHOW` / `SW_RESTORE` command codes for `ShowWindow`.
-#[cfg(windows)]
-pub const SW_HIDE: i32 = 0;
-#[cfg(windows)]
-pub const SW_SHOW: i32 = 5;
-#[cfg(windows)]
-pub const SW_RESTORE: i32 = 9;
-
-/// Native Win32 show/hide of a top-level window by HWND. Instant (0ms) and does
-/// not tear down the graphics context, egui viewport, or any deferred state.
-/// When restoring, focus the window so it immediately reacts to input.
-#[cfg(windows)]
-pub fn show_window(hwnd: isize, command: i32, foreground: bool) {
-    use windows_sys::Win32::Foundation::HWND;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow};
-    unsafe {
-        ShowWindow(hwnd as HWND, command as i32);
-        if foreground {
-            SetForegroundWindow(hwnd as HWND);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn show_window(_hwnd: isize, _command: i32, _foreground: bool) {}
-
 pub fn spawn(handle: AppHandle) {
     let _ = thread::Builder::new()
         .name("tray".to_owned())
