@@ -88,6 +88,8 @@ pub struct OverlayConfig {
     pub ui_scale: f32,
     /// Which side of the screen the overlay cards anchor to.
     pub overlay_side: OverlaySide,
+    /// Allow GIF/WebP media links from subscriber/VIP/mod messages to render inline.
+    pub viewer_media_enabled: bool,
 }
 
 impl Default for OverlayConfig {
@@ -114,6 +116,7 @@ impl Default for OverlayConfig {
             high_quality_emotes: false,
             ui_scale: 1.0,
             overlay_side: OverlaySide::Left,
+            viewer_media_enabled: true,
         }
     }
 }

@@ -1518,6 +1518,7 @@ impl ControlUi {
             ui.checkbox(&mut self.draft.app.show_events, tr(language, "show_events"));
             ui.checkbox(&mut self.draft.app.censor_enabled, tr(language, "censor"));
             ui.checkbox(&mut self.draft.app.auto_translate, tr(language, "auto_translate"));
+            ui.checkbox(&mut self.draft.overlay.viewer_media_enabled, tr(language, "viewer_media"));
         });
         ui.separator();
         ui.horizontal(|ui| {

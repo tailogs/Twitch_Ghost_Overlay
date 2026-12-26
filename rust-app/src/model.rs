@@ -95,6 +95,8 @@ pub struct ChatMessage {
     pub is_bot: bool,
     /// Clean Twitch clip slug if the message contains a clip URL.
     pub clip_slug: Option<String>,
+    /// Direct GIF/WebP viewer media URL (role-gated), rendered inline when enabled.
+    pub media_url: Option<String>,
     /// Creation time used for the selectable entry animation.
     pub created_at: Instant,
     /// Set when a message starts its exit animation.
@@ -148,6 +150,11 @@ pub enum UiEvent {
         id: u64,
         state: DownloadState,
     },
+    /// Decoded viewer GIF/WebP media image bytes (already bounded).
+    ViewerMedia {
+        url: String,
+        bytes: Vec<u8>,
+    },
     /// A fatal network condition that needs the UI to react (rare).
     Fatal(String),
 }
@@ -164,6 +171,14 @@ pub enum ControlCommand {
     },
     FetchEmote {
         id: String,
+    },
+    /// Resolve 7TV channel emotes for a Twitch room-id (numeric).
+    FetchChannelEmotes {
+        room_id: String,
+    },
+    /// Download and decode a viewer media image (GIF/WebP/PNG/JPG) from a direct URL.
+    FetchViewerMedia {
+        url: String,
     },
     FetchAlert {
         index: usize,
@@ -196,6 +211,7 @@ pub struct ConnectionState {
     pub connected: bool,
     pub connecting: bool,
     pub channel: Option<String>,
+    pub room_id: Option<String>,
     pub last_activity_epoch: u64,
 }
 
@@ -216,6 +232,10 @@ pub struct SharedState {
     pub links: VecDeque<SavedLink>,
     /// Monotonic id assigned to each saved link.
     pub next_link_id: u64,
+    /// 7TV channel emotes: emote name -> synthetic emote id (id = "7tv:<emote_id>").
+    pub seventv_emotes: std::collections::HashMap<String, String>,
+    /// Room id the 7TV emote map belongs to.
+    pub seventv_room_id: Option<String>,
 }
 
 impl SharedState {
@@ -239,6 +259,8 @@ impl SharedState {
             recent_messages: VecDeque::with_capacity(100),
             links,
             next_link_id,
+            seventv_emotes: std::collections::HashMap::new(),
+            seventv_room_id: None,
         }
     }
 

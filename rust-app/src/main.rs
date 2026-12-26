@@ -186,6 +186,8 @@ fn run_network(
                 }
                 ControlCommand::Translate { .. }
                 | ControlCommand::FetchEmote { .. }
+                | ControlCommand::FetchChannelEmotes { .. }
+                | ControlCommand::FetchViewerMedia { .. }
                 | ControlCommand::FetchAlert { .. }
                 | ControlCommand::FetchClipPreview { .. }
                 | ControlCommand::DownloadClip { .. }

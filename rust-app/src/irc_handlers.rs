@@ -112,15 +112,58 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         None
     };
 
+    let is_privileged = line.tag("mod") == "1"
+        || line.tag("vip") == "1"
+        || line.tag("subscriber") == "1"
+        || line.tag("badges").contains("broadcaster");
+
     const MSG_LIMIT: usize = 500;
     let mut text: String = line.trailing.chars().take(MSG_LIMIT * 2).collect();
     let emotes_raw = line.tag("emotes");
-    let emotes = if emotes_raw.is_empty() {
+    let mut emotes = if emotes_raw.is_empty() {
         Vec::new()
     } else {
         parse_emotes_tag(emotes_raw, &text)
     };
     text = sanitize_message(&text, !emotes.is_empty());
+    // 7TV channel emotes: match whole words not already covered by a Twitch emote.
+    let seventv_map = state.seventv_emotes.clone();
+    if !seventv_map.is_empty() {
+        let chars: Vec<char> = text.chars().collect();
+        let mut covered = vec![false; chars.len()];
+        for (s, e, _) in &emotes {
+            for i in (*s).min(covered.len())..(*e).min(covered.len()) {
+                covered[i] = true;
+            }
+        }
+        let mut i = 0usize;
+        while i < chars.len() {
+            let c = chars[i];
+            let is_word = c.is_alphanumeric() || c == '_' || c == '!' || c == ':' || c == '-';
+            if !is_word {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < chars.len() {
+                let c2 = chars[i];
+                if c2.is_alphanumeric() || c2 == '_' || c2 == '!' || c2 == ':' || c2 == '-' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let end = i;
+            if start < covered.len() && covered[start] { continue; }
+            let word: String = chars[start..end].iter().collect();
+            if let Some(id) = seventv_map.get(&word) {
+                if emotes.len() < 60 {
+                    emotes.push((start, end, id.clone()));
+                }
+            }
+        }
+        emotes.sort_by_key(|item| item.0);
+    }
 
     let custom_reward = !line.tag("custom-reward-id").is_empty();
     let twitch_highlight = line.tag("msg-id") == "highlighted-message";
@@ -204,6 +247,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let auto_translate = state.app.auto_translate;
     let language_ru = state.app.language == "ru";
 
+    let viewer_media_enabled = state.overlay.viewer_media_enabled;
     let (censored_text, censored_ranges) = if emotes.is_empty() && censor_enabled {
         censor_profanity(&text)
     } else {
@@ -289,6 +333,13 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let clip_slug = crate::links::extract_urls(&line.trailing)
         .into_iter()
         .find_map(|url| crate::links::parse_clip_slug(&url));
+    let media_url = if is_privileged && viewer_media_enabled {
+        crate::links::extract_urls(&line.trailing)
+            .into_iter()
+            .find(|url| is_media_url(url))
+    } else {
+        None
+    };
 
     let message = ChatMessage {
         id: line.tags.get("id").cloned(),
@@ -305,9 +356,13 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         is_thread,
         is_bot: is_bot_message(&login, &line.trailing),
         clip_slug,
+        media_url: media_url.clone(),
         created_at: Instant::now(),
         exiting_at: None,
     };
+    if let Some(url) = media_url {
+        handle.send_command(ControlCommand::FetchViewerMedia { url });
+    }
     if let Ok(mut state) = handle.state.lock() {
         state.recent_messages.push_back(message.clone());
         while state.recent_messages.len() > 100 {
@@ -436,7 +491,27 @@ pub fn clearmsg(handle: &AppHandle, line: &IrcLine) {
     system(handle, text, SystemStyle::Delete);
 }
 
+fn is_media_url(url: &str) -> bool {
+    let lower = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    lower.ends_with(".gif") || lower.ends_with(".webp")
+}
+
 pub fn roomstate(handle: &AppHandle, line: &IrcLine) {
+    let room_id = line.tag("room-id").trim().to_owned();
+    let mut request_room: Option<String> = None;
+    {
+        let mut state = handle.state();
+        if !room_id.is_empty() && state.connection.room_id.as_deref() != Some(room_id.as_str()) {
+            state.connection.room_id = Some(room_id.clone());
+            state.seventv_emotes.clear();
+            state.seventv_room_id = None;
+            request_room = Some(room_id.clone());
+        }
+    }
+    if let Some(room_id) = request_room {
+        handle.send_command(ControlCommand::FetchChannelEmotes { room_id });
+    }
+
     let state = handle.state();
     if !state.app.show_events {
         return;

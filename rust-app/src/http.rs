@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
 const USER_AGENT: &str = "TwitchGhostOverlay/2.2.2";
+const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
+const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const GITHUB_RELEASES_PAGE: &str =
@@ -68,10 +70,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 let bytes = match cached_path.as_ref().and_then(|path| fs::read(path).ok()) {
                     Some(bytes) if valid_image(&bytes) => Some(bytes),
                     _ => {
-                        let url = format!(
-                            "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/1.0",
-                            id
-                        );
+                        let url = emote_url_for_id(&id);
                         download(&client, &url).await
                     }
                 };
@@ -85,6 +84,56 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     emote_cache.insert(id.clone(), bytes.clone());
                     handle.send_event(UiEvent::Emote { id, bytes });
                 }
+            }
+            ControlCommand::FetchChannelEmotes { room_id } => {
+                let room_id_trim = room_id.trim().to_owned();
+                if room_id_trim.is_empty() || !room_id_trim.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                // Avoid refetching if we already have this room's map.
+                let already = {
+                    let st = handle.state();
+                    st.seventv_room_id.as_deref() == Some(room_id_trim.as_str()) && !st.seventv_emotes.is_empty()
+                };
+                if already {
+                    continue;
+                }
+                let client = client.clone();
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    if let Some(map) = fetch_7tv_channel_emotes(&client, &room_id_trim).await {
+                        let mut st = handle.state();
+                        // Only apply if still same room.
+                        if st.connection.room_id.as_deref() == Some(room_id_trim.as_str())
+                            || st.seventv_room_id.is_none()
+                        {
+                            st.seventv_room_id = Some(room_id_trim.clone());
+                            st.seventv_emotes = map;
+                        }
+                    }
+                });
+            }
+            ControlCommand::FetchViewerMedia { url } => {
+                let key = format!("media:{}", url);
+                if emote_cache.contains_key(&key) {
+                    continue;
+                }
+                if !is_safe_media_url(&url) {
+                    continue;
+                }
+                // Mark as in-flight/seen to avoid duplicate downloads.
+                if emote_cache.len() >= 256 {
+                    emote_cache.clear();
+                }
+                emote_cache.insert(key, Vec::new());
+                let client = client.clone();
+                let handle = handle.clone();
+                let url_clone = url.clone();
+                tokio::spawn(async move {
+                    if let Some(bytes) = download(&client, &url_clone).await {
+                        handle.send_event(UiEvent::ViewerMedia { url: url_clone, bytes });
+                    }
+                });
             }
             ControlCommand::FetchAlert { index, url } => {
                 let bytes = if url.is_empty() {
@@ -155,13 +204,76 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
 }
 
 fn safe_cache_path(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
-    if id.is_empty()
-        || id.len() > 64
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
+    if id.is_empty() || id.len() > 96 {
         return None;
     }
-    Some(dir.join(format!("{}.img", id)))
+    // Allow 7TV synthetic ids like "7tv:<id>" by hashing to a safe filename.
+    let safe: String = id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    if safe.is_empty() {
+        return None;
+    }
+    Some(dir.join(format!("{}.img", safe)))
+}
+
+fn emote_url_for_id(id: &str) -> String {
+    if let Some(rest) = id.strip_prefix("7tv:") {
+        // 7TV CDN: 1x.webp (small, fits overlay). 
+        return format!("{}{}{}", SEVENTV_CDN, rest, "/1x.webp");
+    }
+    format!(
+        "https://static-cdn.jtvnw.net/emoticons/v2/{}/default/dark/1.0",
+        id
+    )
+}
+
+fn is_safe_media_url(url: &str) -> bool {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return false;
+    }
+    let lower = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    lower.ends_with(".gif") || lower.ends_with(".webp") || lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".jpeg")
+}
+
+async fn fetch_7tv_channel_emotes(
+    client: &reqwest::Client,
+    room_id: &str,
+) -> Option<HashMap<String, String>> {
+    let url = format!("{}{}", SEVENTV_USER_URL, room_id);
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.bytes().await.ok()?;
+    if body.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let emotes = v
+        .get("emote_set")
+        .and_then(|s| s.get("emotes"))
+        .and_then(|e| e.as_array())?;
+    let mut out: HashMap<String, String> = HashMap::new();
+    for item in emotes {
+        let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+        let id = item.get("id").and_then(|n| n.as_str()).unwrap_or("");
+        if name.is_empty() || id.is_empty() {
+            continue;
+        }
+        // Keep name as-is (7TV is case-sensitive in practice); store synthetic id.
+        out.insert(name.to_owned(), format!("7tv:{}", id));
+        if out.len() >= 800 {
+            break;
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn valid_image(bytes: &[u8]) -> bool {

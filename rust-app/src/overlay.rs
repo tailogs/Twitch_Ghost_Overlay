@@ -17,7 +17,7 @@ const ENTER_SLIDE_MS: u64 = 220;
 const ENTER_POP_MS: u64 = 200;
 pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
 const REPLY_INDENT: f32 = 16.0;
-const EMOTE_BYTES_LIMIT: usize = 300;
+const EMOTE_BYTES_LIMIT: usize = 250;
 
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
 /// theme's opaque readable backdrop, with accent bars carrying card identity.
@@ -189,6 +189,8 @@ pub struct OverlayView {
     last_high_quality: Option<bool>,
     alert_anims: HashMap<usize, EmoteAnim>,
     clip_thumbnails: HashMap<String, TextureHandle>,
+    /// Cache for viewer media (GIF/WebP) keyed by URL.
+    media_cache: HashMap<String, EmoteAnim>,
     active_alert: Option<(usize, Instant)>,
     content_height: f32,
 }
@@ -202,6 +204,7 @@ impl OverlayView {
             last_high_quality: None,
             alert_anims: HashMap::new(),
             clip_thumbnails: HashMap::new(),
+            media_cache: HashMap::new(),
             active_alert: None,
             content_height: 0.0,
         }
@@ -229,6 +232,13 @@ impl OverlayView {
             if let OverlayEntry::Chat { message: msg, .. } = entry {
                 for (_, _, id) in &msg.emotes {
                     if let Some(anim) = self.emotes.get(id) {
+                        if let Some(delay) = next_emote_delay(anim) {
+                            soonest = Some(soonest.map_or(delay, |cur| cur.min(delay)));
+                        }
+                    }
+                }
+                if let Some(url) = &msg.media_url {
+                    if let Some(anim) = self.media_cache.get(url) {
                         if let Some(delay) = next_emote_delay(anim) {
                             soonest = Some(soonest.map_or(delay, |cur| cur.min(delay)));
                         }
@@ -278,6 +288,11 @@ impl OverlayView {
             if let OverlayEntry::Chat { message: msg, .. } = entry {
                 for (_, _, id) in &msg.emotes {
                     if self.emotes.get(id).is_some_and(|anim| anim.frames.len() > 1) {
+                        return true;
+                    }
+                }
+                if let Some(url) = &msg.media_url {
+                    if self.media_cache.get(url).is_some_and(|anim| anim.frames.len() > 1) {
                         return true;
                     }
                 }
@@ -428,10 +443,22 @@ impl OverlayView {
                     if let Some(anim) =
                         load_emote_anim(ctx, &format!("emote_{}", id), &bytes, high_quality)
                     {
-                        self.emotes.insert(id.clone(), anim);
-                        if self.emote_bytes.len() < EMOTE_BYTES_LIMIT {
-                            self.emote_bytes.insert(id, bytes);
+                        let total = self.emotes.len() + self.media_cache.len();
+                        if total >= EMOTE_BYTES_LIMIT {
+                            if let Some(first) = self.media_cache.keys().next().cloned() {
+                                self.media_cache.remove(&first);
+                            } else if let Some(first) = self.emotes.keys().next().cloned() {
+                                self.emotes.remove(&first);
+                                self.emote_bytes.remove(&first);
+                            }
                         }
+                        self.emotes.insert(id.clone(), anim);
+                        if self.emote_bytes.len() >= EMOTE_BYTES_LIMIT {
+                            if let Some(first) = self.emote_bytes.keys().next().cloned() {
+                                self.emote_bytes.remove(&first);
+                            }
+                        }
+                        self.emote_bytes.insert(id, bytes);
                     }
                 }
             }
@@ -461,6 +488,28 @@ impl OverlayView {
                     }
                 }
                 ctx.request_repaint();
+            }
+            UiEvent::ViewerMedia { url, bytes } => {
+                if !self.media_cache.contains_key(&url) {
+                    // Store in bounded texture cache by sharing the emote cache budget.
+                    // We key as "media:<hashless url>" to avoid collisions with emote ids.
+                    let cache_key = format!("media:{}", url);
+                    if let Some(anim) = load_media_anim(ctx, &cache_key, &bytes) {
+                        // Enforce overall texture cache bound (250 total across emotes+media).
+                        let total = self.emotes.len() + self.media_cache.len();
+                        if total >= 250 {
+                            // Drop an arbitrary media entry first to make room.
+                            if let Some(first) = self.media_cache.keys().next().cloned() {
+                                self.media_cache.remove(&first);
+                            } else if let Some(first) = self.emotes.keys().next().cloned() {
+                                self.emotes.remove(&first);
+                                self.emote_bytes.remove(&first);
+                            }
+                        }
+                        self.media_cache.insert(url, anim);
+                        ctx.request_repaint();
+                    }
+                }
             }
             UiEvent::LinkDownload { .. } => {}
             UiEvent::Status { connected, connecting, channel } => {
@@ -905,6 +954,27 @@ impl OverlayView {
                             }
                         }
 
+                        // Inline viewer GIF/WebP (role-gated, capped).
+                        if config.viewer_media_enabled {
+                            if let Some(media_url) = &message.media_url {
+                                if let Some(anim) = self.media_cache.get(media_url) {
+                                    if let Some(texture) = current_emote_texture(anim, config.animate_emotes) {
+                                        let tex_size = texture.size_vec2();
+                                        let max_w = 140.0 * ui_scale;
+                                        let max_h = 90.0 * ui_scale;
+                                        let scale = (max_w / tex_size.x.max(1.0)).min(max_h / tex_size.y.max(1.0)).min(1.0);
+                                        let size = egui::vec2((tex_size.x * scale).max(1.0), (tex_size.y * scale).max(1.0));
+                                        ui.add_space(2.0 * ui_scale);
+                                        ui.add(
+                                            Image::new(SizedTexture::from_handle(texture))
+                                                .fit_to_exact_size(size)
+                                                .corner_radius(6.0 * ui_scale),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         // Translation sub-block: tinted pill with cyan bar.
                         if let Some(translated) = translation {
                             let trimmed = translated.trim();
@@ -1258,6 +1328,58 @@ fn has_webp_anim_chunks(bytes: &[u8]) -> bool {
         i = next;
     }
     false
+}
+
+/// Decode a viewer media image (GIF/WebP/PNG/JPG) for inline chat display.
+/// Capped to 140x90px (overlay will also scale by ui_scale at draw time).
+fn load_media_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim> {
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let mut frames: Vec<EmoteFrame> = Vec::new();
+    let push_frame = |frames: &mut Vec<EmoteFrame>, index: usize, img: image::DynamicImage, delay_ms: u64| {
+        let img = img.thumbnail(280, 180);
+        let (w, h) = img.dimensions();
+        if w == 0 || h == 0 {
+            return;
+        }
+        let rgba = img.to_rgba8();
+        let color_image = egui::ColorImage::from_rgba_unmultiplied(
+            [w as usize, h as usize],
+            rgba.as_raw(),
+        );
+        let texture = ctx.load_texture(
+            format!("{}_{}", name, index),
+            color_image,
+            TextureOptions::LINEAR,
+        );
+        frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
+    };
+    if is_gif {
+        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
+            for (i, frame) in decoder.into_frames().take(90).enumerate() {
+                let Ok(frame) = frame else { break; };
+                let delay_ms = frame_delay_ms(frame.delay());
+                push_frame(&mut frames, i, image::DynamicImage::ImageRgba8(frame.into_buffer()), delay_ms);
+            }
+        }
+    } else if is_webp && has_webp_anim_chunks(bytes) {
+        if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
+            for (i, frame) in decoder.into_frames().take(90).enumerate() {
+                let Ok(frame) = frame else { break; };
+                let delay_ms = frame_delay_ms(frame.delay());
+                push_frame(&mut frames, i, image::DynamicImage::ImageRgba8(frame.into_buffer()), delay_ms);
+            }
+        }
+    }
+    if frames.is_empty() {
+        let img = image::load_from_memory(bytes).ok()?;
+        push_frame(&mut frames, 0, img, 100);
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let total_ms = frames.iter().map(|f| f.delay.as_millis() as u64).sum::<u64>().max(20);
+    Some(EmoteAnim { frames, total: Duration::from_millis(total_ms) })
 }
 
 /// Decode an alert image/GIF/WebP at display resolution (up to 320x240),

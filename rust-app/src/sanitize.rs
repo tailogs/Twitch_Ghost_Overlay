@@ -355,8 +355,10 @@ pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)>
 
 pub fn valid_emote_id(id: &str) -> bool {
     !id.is_empty()
-        && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && id.len() <= 96
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b':')
 }
 
 /// Chat commands: returns (possibly modified message, optional response).
