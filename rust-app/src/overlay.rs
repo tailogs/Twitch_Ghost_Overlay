@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 const ENTER_SLIDE_MS: u64 = 220;
 const ENTER_POP_MS: u64 = 200;
-const CARD_MAX_WIDTH: f32 = 340.0;
+pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
 const REPLY_INDENT: f32 = 16.0;
 const EMOTE_BYTES_LIMIT: usize = 300;
 
@@ -555,6 +555,11 @@ impl OverlayView {
         mode: AnimationMode,
     ) {
         let ctx = ui.ctx().clone();
+        if self.is_empty() {
+            // Safety net: empty overlay should be a no-op frame (no layout/repaint scheduling).
+            ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::TRANSPARENT);
+            return;
+        }
         let high_quality = config.high_quality_emotes;
         // Re-upload cached emote frames if the quality setting was toggled.
         if self.last_high_quality != Some(high_quality) {

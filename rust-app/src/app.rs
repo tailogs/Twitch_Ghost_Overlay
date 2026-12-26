@@ -453,14 +453,8 @@ impl OverlayApp {
         // Window-level alpha stays 255 while visible: individual card backdrops
         // own their >=200 alpha so 0% global background never hides chat text.
         let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
-            (
-                config.x,
-                config.y,
-                config.width.max(crate::config::MIN_OVERLAY_WIDTH),
-                config.height.max(100),
-                1.0,
-                click_through,
-            )
+            let (x, y, w, h) = compact_overlay_geometry(&config);
+            (x, y, w, h, 1.0, click_through)
         } else {
             // Offscreen + transparent + passthrough keeps the app responsive and non-intrusive.
             (-32_000, -32_000, 1, 1, 0.0, true)
@@ -592,26 +586,34 @@ impl eframe::App for OverlayApp {
 
         let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
         let mut animate_emotes = false;
+        let overlay_empty = self.overlay_view.is_empty();
         if overlay_visible {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ctx, |ui| {
-                    // Overlay is display-only: never capture/select text with mouse.
-                    ui.style_mut().interaction.selectable_labels = false;
-                    let (config, alerts) = {
-                        let state = self.handle.state();
-                        (state.overlay.clone(), state.alerts.clone())
-                    };
-                    animate_emotes = config.animate_emotes;
-                    self.overlay_view.ui(
-                        ui,
-                        &config,
-                        &alerts,
-                        &active_theme,
-                        language,
-                        animation_mode,
-                    );
-                });
+            if overlay_empty {
+                // Nothing to render: keep framebuffer transparent and skip layout/repaint timers.
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |_ui| {});
+            } else {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        // Overlay is display-only: never capture/select text with mouse.
+                        ui.style_mut().interaction.selectable_labels = false;
+                        let (config, alerts) = {
+                            let state = self.handle.state();
+                            (state.overlay.clone(), state.alerts.clone())
+                        };
+                        animate_emotes = config.animate_emotes;
+                        self.overlay_view.ui(
+                            ui,
+                            &config,
+                            &alerts,
+                            &active_theme,
+                            language,
+                            animation_mode,
+                        );
+                    });
+            }
         } else {
             // Keep a tiny transparent frame alive so the event loop stays active.
             egui::CentralPanel::default()
@@ -1997,12 +1999,59 @@ fn read_windows_font(path: &str) -> Vec<u8> {
 fn initial_control_position(overlay: &OverlayConfig) -> (i32, i32) {
     // On first launch place control panel to the right of overlay so both are visible.
     // Use a conservative offset that works on common laptop/desktop resolutions.
-    let x = overlay.x.saturating_add(overlay.width).saturating_add(30);
-    let y = overlay.y.saturating_add(20);
+    let (ox, oy, ow, _oh) = compact_overlay_geometry(overlay);
+    let x = ox.saturating_add(ow).saturating_add(30);
+    let y = oy.saturating_add(20);
     // Keep on-screen for small displays.
     let x = if x > 1200 { 520 } else { x.max(40) };
     let y = y.clamp(20, 800);
     (x, y)
+}
+
+fn compact_overlay_geometry(config: &OverlayConfig) -> (i32, i32, i32, i32) {
+    let ui_scale = if config.ui_scale.is_finite() {
+        config.ui_scale.clamp(0.75, 1.5)
+    } else {
+        1.0
+    };
+    // Chat column: max card width + horizontal margins (8px each side) + small safety padding.
+    let content_w = (crate::overlay::CARD_MAX_WIDTH * ui_scale) + (16.0 * ui_scale) + (8.0 * ui_scale);
+    let width = (content_w.ceil() as i32).clamp(crate::config::MIN_OVERLAY_WIDTH, 8000);
+    let height = config.height.max(100);
+
+    let (screen_x, screen_y, screen_w, _screen_h) = overlay_screen_bounds();
+    let edge_margin = 12_i32;
+    let x = match config.overlay_side {
+        OverlaySide::Left => screen_x + edge_margin,
+        OverlaySide::Right => (screen_x + screen_w - width - edge_margin).max(screen_x),
+    };
+    let y = if config.y <= -30_000 || config.y >= 30_000 {
+        screen_y + 20
+    } else {
+        config.y
+    };
+    (x, y, width, height)
+}
+
+#[cfg(windows)]
+fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if w > 0 && h > 0 {
+            (x, y, w, h)
+        } else {
+            (0, 0, 1920, 1080)
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
+    (0, 0, 1920, 1080)
 }
 
 
