@@ -207,20 +207,7 @@ pub fn apply_windows_theme(dark_theme: bool) {
 #[cfg(not(windows))]
 pub fn apply_windows_theme(_dark_theme: bool) {}
 
-#[cfg(windows)]
-pub(crate) fn show_about_dialog() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
-    let title: Vec<u16> = "Twitch Ghost Overlay\0".encode_utf16().collect();
-    let text: Vec<u16> = "Twitch Ghost Overlay v2.2.2\n\n\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs, 2026\n\u{041F}\u{0440}\u{043E}\u{0437}\u{0440}\u{0430}\u{0447}\u{043D}\u{044B}\u{0439} \u{0447}\u{0430}\u{0442}-\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439} \u{0434}\u{043B}\u{044F} Twitch.\0"
-        .encode_utf16()
-        .collect();
-    unsafe {
-        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
-    }
-}
 
-#[cfg(not(windows))]
-pub(crate) fn show_about_dialog() {}
 
 #[cfg(windows)]
 fn pump_messages() -> bool {

@@ -1,7 +1,7 @@
 //! eframe application: transparent overlay viewport plus control panel viewport.
 
 use crate::config::{
-    AlertConfig, AlertsConfig, AnimationMode, AppState, FiltersConfig, OverlayConfig,
+    AlertConfig, AlertsConfig, AnimationMode, AppState, FiltersConfig, OverlayConfig, OverlaySide,
     APP_STATE_FILE, ALERTS_CONFIG_FILE, FILTERS_CONFIG_FILE, OVERLAY_CONFIG_FILE,
 };
 use crate::i18n::{fmt, tr, Lang};
@@ -9,8 +9,8 @@ use crate::links::{self, DownloadState, SavedLink};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
 use crate::overlay::{hex_color, load_cached_clip_thumbnail, load_thumbnail, OverlayView};
-use crate::tray::show_about_dialog;
 use crate::stats;
+use crate::theme::{self, ThemeFile};
 use egui::{
     load::SizedTexture, Color32, Context, Image, Pos2, RichText, TextureHandle, Ui, Vec2,
     ViewportBuilder, ViewportClass, ViewportCommand, ViewportId,
@@ -47,51 +47,28 @@ struct ThemePalette {
 }
 
 impl ThemePalette {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                dark,
-                window_bg: Color32::from_rgb(18, 20, 25),       // #121419
-                card_bg: Color32::from_rgb(27, 30, 38),         // #1B1E26
-                card_border: Color32::from_rgb(44, 48, 60),     // #2C303C
-                tab_bg: Color32::from_rgb(18, 20, 25),
-                button_inactive: Color32::from_rgb(37, 41, 51),
-                button_hovered: Color32::from_rgb(48, 53, 66),
-                button_active: Color32::from_rgb(60, 66, 82),
-                accent: Color32::from_rgb(139, 92, 246),        // #8B5CF6
-                accent_text: Color32::WHITE,
-                text: Color32::from_rgb(241, 243, 245),
-                muted: Color32::from_rgb(154, 160, 172),
-                ok_bg: Color32::from_rgba_unmultiplied(20, 83, 45, 230),
-                ok_fg: Color32::from_rgb(74, 222, 128),
-                warn_bg: Color32::from_rgba_unmultiplied(92, 68, 12, 230),
-                warn_fg: Color32::from_rgb(250, 204, 21),
-                neutral_bg: Color32::from_rgba_unmultiplied(44, 48, 60, 230),
-                neutral_fg: Color32::from_rgb(154, 160, 172),
-                link: Color32::from_rgb(167, 139, 250),
-            }
-        } else {
-            Self {
-                dark,
-                window_bg: Color32::from_rgb(243, 244, 246),   // #F3F4F6
-                card_bg: Color32::from_rgb(255, 255, 255),     // #FFFFFF
-                card_border: Color32::from_rgb(220, 224, 230), // #DCE0E6
-                tab_bg: Color32::from_rgb(243, 244, 246),
-                button_inactive: Color32::from_rgb(234, 237, 242),
-                button_hovered: Color32::from_rgb(223, 227, 235),
-                button_active: Color32::from_rgb(210, 215, 225),
-                accent: Color32::from_rgb(124, 58, 237),       // #7C3AED
-                accent_text: Color32::WHITE,
-                text: Color32::from_rgb(24, 26, 31),
-                muted: Color32::from_rgb(95, 102, 114),
-                ok_bg: Color32::from_rgb(220, 252, 231),
-                ok_fg: Color32::from_rgb(22, 101, 52),
-                warn_bg: Color32::from_rgb(254, 249, 195),
-                warn_fg: Color32::from_rgb(161, 98, 7),
-                neutral_bg: Color32::from_rgb(234, 237, 242),
-                neutral_fg: Color32::from_rgb(95, 102, 114),
-                link: Color32::from_rgb(3, 105, 161),       // #0369A1
-            }
+    fn from_theme(theme: &ThemeFile) -> Self {
+        let u = &theme.ui;
+        Self {
+            dark: theme.dark,
+            window_bg: hex_color(&u.window_bg, Color32::from_rgb(18, 20, 25)),
+            card_bg: hex_color(&u.card_bg, Color32::from_rgb(27, 30, 38)),
+            card_border: hex_color(&u.card_border, Color32::from_rgb(44, 48, 60)),
+            tab_bg: hex_color(&u.tab_bg, Color32::from_rgb(18, 20, 25)),
+            button_inactive: hex_color(&u.button_inactive, Color32::from_rgb(37, 41, 51)),
+            button_hovered: hex_color(&u.button_hovered, Color32::from_rgb(48, 53, 66)),
+            button_active: hex_color(&u.button_active, Color32::from_rgb(60, 66, 82)),
+            accent: hex_color(&u.accent, Color32::from_rgb(139, 92, 246)),
+            accent_text: hex_color(&u.accent_text, Color32::WHITE),
+            text: hex_color(&u.text, Color32::from_rgb(241, 243, 245)),
+            muted: hex_color(&u.muted, Color32::from_rgb(154, 160, 172)),
+            ok_bg: hex_color(&u.ok_bg, Color32::from_rgb(20, 83, 45)),
+            ok_fg: hex_color(&u.ok_fg, Color32::from_rgb(74, 222, 128)),
+            warn_bg: hex_color(&u.warn_bg, Color32::from_rgb(92, 68, 12)),
+            warn_fg: hex_color(&u.warn_fg, Color32::from_rgb(250, 204, 21)),
+            neutral_bg: hex_color(&u.neutral_bg, Color32::from_rgb(44, 48, 60)),
+            neutral_fg: hex_color(&u.neutral_fg, Color32::from_rgb(154, 160, 172)),
+            link: hex_color(&u.link, Color32::from_rgb(167, 139, 250)),
         }
     }
 
@@ -141,15 +118,20 @@ impl ThemePalette {
     }
 }
 
-const ABOUT_TITLE: &str = "\u{041E}\u{0431} \u{0430}\u{0432}\u{0442}\u{043E}\u{0440}\u{0435}";
-const ABOUT_COPY_BTC: &str = "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C} BTC";
+const ABOUT_TITLE: &str = "\u{041E}\u{0020}\u{043F}\u{0440}\u{043E}\u{0433}\u{0440}\u{0430}\u{043C}\u{043C}\u{0435}";
+const ABOUT_HEADER: &str = "Twitch Ghost Overlay";
+const ABOUT_DESC: &str = "\u{041B}\u{0451}\u{0433}\u{043A}\u{0438}\u{0439}\u{0020}\u{043D}\u{0430}\u{0442}\u{0438}\u{0432}\u{043D}\u{044B}\u{0439}\u{0020}\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439}\u{0020}\u{0447}\u{0430}\u{0442}\u{0430}\u{0020}\u{043F}\u{043E}\u{0432}\u{0435}\u{0440}\u{0445}\u{0020}\u{0438}\u{0433}\u{0440}\u{0020}\u{0434}\u{043B}\u{044F}\u{0020}Windows\u{0020}\u{0431}\u{0435}\u{0437}\u{0020}\u{0431}\u{0440}\u{0430}\u{0443}\u{0437}\u{0435}\u{0440}\u{043D}\u{044B}\u{0445}\u{0020}\u{0434}\u{0432}\u{0438}\u{0436}\u{043A}\u{043E}\u{0432}.\u{0020}\u{041F}\u{043E}\u{0434}\u{0434}\u{0435}\u{0440}\u{0436}\u{043A}\u{0430}\u{0020}\u{0430}\u{0432}\u{0442}\u{043E}\u{043F}\u{0435}\u{0440}\u{0435}\u{0432}\u{043E}\u{0434}\u{0430},\u{0020}\u{0430}\u{043B}\u{0435}\u{0440}\u{0442}\u{043E}\u{0432}\u{0020}\u{0438}\u{0020}\u{0441}\u{043A}\u{0430}\u{0447}\u{0438}\u{0432}\u{0430}\u{043D}\u{0438}\u{044F}\u{0020}\u{043A}\u{043B}\u{0438}\u{043F}\u{043E}\u{0432}.";
+const ABOUT_AUTHOR: &str = "\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs \u{2014} \u{0441}\u{043E}\u{0437}\u{0434}\u{0430}\u{043D}\u{0438}\u{0435}\u{0020}\u{043B}\u{0451}\u{0433}\u{043A}\u{0438}\u{0445}\u{0020}\u{0443}\u{0442}\u{0438}\u{043B}\u{0438}\u{0442}\u{0020}\u{0438}\u{0020}\u{0438}\u{0433}\u{0440}.";
+const ABOUT_COPY_BTC: &str = "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C}\u{0020}BTC";
+const ABOUT_COPIED: &str = "\u{0421}\u{043A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{043D}\u{043E}!";
 const ABOUT_BTC: &str = "bc1qd8ptc4vjq9m4f553ehul4p33akdg55kgklrxmd";
+const ABOUT_SITE_LABEL: &str = "\u{0421}\u{0430}\u{0439}\u{0442}\u{0020}(\u{0432}\u{0441}\u{0435}\u{0020}\u{0441}\u{043E}\u{0446}\u{0441}\u{0435}\u{0442}\u{0438})";
 const ABOUT_LINKS: &[(&str, &str)] = &[
-    ("Website", "https://tailogs.github.io/"),
-    ("Telegram", "https://t.me/tailogs"),
-    ("GitHub", "https://github.com/tailogs"),
-    ("Boosty", "https://boosty.to/tailogs"),
-    ("DonationAlerts", "https://www.donationalerts.com/r/tailogs_"),
+    (ABOUT_SITE_LABEL, "https://github.io"),
+    ("Telegram", "https://t.me"),
+    ("GitHub", "https://github.com"),
+    ("Boosty", "https://boosty.to"),
+    ("DonationAlerts", "https://donationalerts.com_"),
 ];
 
 /// Full-width elevated card used throughout the control panel tabs.
@@ -426,7 +408,12 @@ impl OverlayApp {
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::About => {
-                    show_about_dialog();
+                    self.handle.show_control();
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
+                    self.control.about_open = true;
+                    ctx.request_repaint();
                 }
                 crate::model::TrayAction::Quit => {
                     crate::log::log(
@@ -530,15 +517,17 @@ impl eframe::App for OverlayApp {
         }
         self.process_tray_actions(ctx);
 
-        let (language, max_messages, dark_theme, animation_mode) = {
+        let (language, max_messages, _dark_theme, animation_mode, theme_name) = {
             let state = self.handle.state();
             (
                 Lang::from_str(&state.app.language),
                 state.overlay.max_messages,
                 state.app.dark_theme,
                 state.app.animation_mode,
+                state.app.theme_name.clone(),
             )
         };
+        let active_theme = theme::load_theme(&theme_name);
 
         let events = match self.events.lock() {
             Ok(mut receiver) => {
@@ -602,7 +591,7 @@ impl eframe::App for OverlayApp {
                         ui,
                         &config,
                         &alerts,
-                        dark_theme,
+                        &active_theme,
                         language,
                         animation_mode,
                     );
@@ -641,28 +630,40 @@ impl eframe::App for OverlayApp {
         }
 
         // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
-        // during transitions and visible animated emotes, and zero timer
-        // repaints when the overlay is hidden, empty or static.
-        let fps_30 = {
+        // only while entrance/exit animations run, an alert banner is visible
+        // with an animated image, or a visible message contains a multi-frame
+        // animated GIF/WebP emote. Static messages/alerts schedule a single
+        // wake-up (alert expiry) instead of per-frame repaints, and an empty
+        // overlay schedules no timer at all.
+        let (fps_30, alert_duration_ms) = {
             let state = self.handle.state();
-            state.overlay.fps_30
+            let duration = self
+                .overlay_view
+                .active_alert_index()
+                .and_then(|idx| state.alerts.alerts.get(idx).map(|a| a.duration))
+                .unwrap_or(4000);
+            (state.overlay.fps_30, duration)
         };
         let min_frame = Duration::from_millis(if fps_30 { 33 } else { 16 });
-        let active = overlay_visible && !self.overlay_view.is_empty();
-        let transitioning = active && self.overlay_view.is_animating(animation_mode);
-        let emote_wait = if active && animate_emotes {
-            self.overlay_view.next_emote_repaint()
+        let next_wake = if overlay_visible {
+            self.overlay_view
+                .next_wake(animation_mode, animate_emotes, min_frame, Some(alert_duration_ms))
         } else {
             None
         };
-        self.handle.animation_ticker.store(
-            transitioning || emote_wait.is_some(),
-            Ordering::Relaxed,
-        );
-        if transitioning {
-            ctx.request_repaint_after(min_frame);
-        } else if let Some(wait) = emote_wait {
-            ctx.request_repaint_after(wait.max(min_frame));
+        let animating_entries = overlay_visible
+            && !self.overlay_view.is_empty()
+            && self.overlay_view.has_active_entry_animation(animation_mode);
+        let animating_alert = overlay_visible
+            && self.overlay_view.has_animated_alert(animate_emotes);
+        let animating_emotes = overlay_visible
+            && animate_emotes
+            && self.overlay_view.has_visible_animated_emote();
+        self.handle
+            .animation_ticker
+            .store(animating_entries || animating_alert || animating_emotes, Ordering::Relaxed);
+        if let Some(wait) = next_wake {
+            ctx.request_repaint_after(wait);
         }
     }
 
@@ -698,6 +699,7 @@ struct ControlUi {
     links_filter: LinksFilter,
     clip_thumbnails: HashMap<String, TextureHandle>,
     about_open: bool,
+    about_btc_copied_at: Option<Instant>,
     last_auto_save: Instant,
     last_saved_signature: Option<String>,
     last_saved_overlay_visible: bool,
@@ -727,6 +729,7 @@ impl ControlUi {
             links_filter: LinksFilter::All,
             clip_thumbnails: HashMap::new(),
             about_open: false,
+            about_btc_copied_at: None,
             last_auto_save: Instant::now(),
             last_saved_signature: Some(sig),
         }
@@ -796,17 +799,20 @@ impl ControlUi {
         self.status = Some((text.into(), Instant::now()));
     }
 
-    /// Theme-styled internal "About author" window with links and BTC copy.
+    /// Theme-styled movable "About" modal centered over the main window.
     fn draw_about_window(&mut self, ctx: &Context) {
-        let theme = ThemePalette::new(self.draft.app.dark_theme);
+        let theme = ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name));
         theme.apply_to_ctx(ctx);
         let mut open = self.about_open;
+        let screen = ctx.screen_rect();
+        let default_pos = screen.center() - egui::vec2(220.0, 170.0);
         egui::Window::new(ABOUT_TITLE)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
-            .default_width(286.0)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .movable(true)
+            .default_pos(default_pos)
+            .default_width(440.0)
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(theme.card_bg)
@@ -815,45 +821,56 @@ impl ControlUi {
                     .inner_margin(egui::Margin::symmetric(18, 14)),
             )
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                ui.set_min_width(248.0);
-                for (label, url) in ABOUT_LINKS {
-                    let button = egui::Button::new(
-                        RichText::new(*label).size(12.5).color(theme.link).underline(),
-                    )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::NONE)
-                    .corner_radius(4.0);
-                    if ui.add(button).clicked() {
-                        links::open_url_in_browser(url);
-                    }
-                }
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.set_min_width(400.0);
+                ui.label(RichText::new(ABOUT_HEADER).size(18.0).strong().color(theme.text));
+                ui.label(RichText::new(ABOUT_DESC).size(12.5).color(theme.muted));
                 ui.add_space(2.0);
+                ui.label(RichText::new(ABOUT_AUTHOR).size(12.5).color(theme.text));
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                    for (label, url) in ABOUT_LINKS {
+                        let btn = egui::Button::new(RichText::new(*label).size(12.0).color(theme.link))
+                            .fill(theme.button_inactive)
+                            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                            .corner_radius(6.0);
+                        if ui.add(btn).clicked() {
+                            links::open_url_in_browser(url);
+                        }
+                    }
+                    let copied_recently = self
+                        .about_btc_copied_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let btc_label = if copied_recently { ABOUT_COPIED } else { ABOUT_COPY_BTC };
+                    let btc_btn = egui::Button::new(RichText::new(btc_label).size(12.0).color(theme.link))
+                        .fill(theme.button_inactive)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                        .corner_radius(6.0);
+                    if ui.add(btc_btn).clicked() {
+                        ctx.copy_text(ABOUT_BTC.to_owned());
+                        self.about_btc_copied_at = Some(Instant::now());
+                    }
+                });
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(ABOUT_BTC)
                         .size(10.5)
                         .monospace()
                         .color(theme.muted),
                 );
-                let copy = egui::Button::new(
-                    RichText::new(ABOUT_COPY_BTC).size(12.0).color(theme.link),
-                )
-                .fill(theme.button_inactive)
-                .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-                .corner_radius(6.0);
-                if ui.add(copy).clicked() {
-                    ctx.copy_text(ABOUT_BTC.to_owned());
-                }
             });
         self.about_open = open;
     }
 
     fn update(&mut self, ctx: &Context, handle: &AppHandle, language: Lang) {
-        ThemePalette::new(self.draft.app.dark_theme).apply_to_ctx(ctx);
+        ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name)).apply_to_ctx(ctx);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::default()
-                    .fill(ThemePalette::new(self.draft.app.dark_theme).window_bg)
+                    .fill(ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name)).window_bg)
                     .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| self.render(ui, handle, language));
@@ -878,7 +895,7 @@ impl ControlUi {
         self.sync_alert_fields();
         self.maybe_auto_save(handle);
 
-        let theme = ThemePalette::new(self.draft.app.dark_theme);
+        let theme = ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name));
         theme.apply_to_ctx(ui.ctx());
 
         // Clean typographic header: title + version/developer on the left,
@@ -943,6 +960,15 @@ impl ControlUi {
                                         .color(status_fg),
                                 );
                             });
+                        ui.add_space(6.0);
+                        let about_btn = egui::Button::new(RichText::new(tr(language, "about_open")).size(11.5).color(theme.link))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(4.0);
+                        if ui.add(about_btn).clicked() {
+                            self.about_open = true;
+                        }
+                        ui.add_space(2.0);
                         let theme_hint = if self.draft.app.dark_theme {
                             tr(language, "theme_dark")
                         } else {
@@ -954,6 +980,7 @@ impl ControlUi {
                             .clicked()
                         {
                             self.draft.app.dark_theme = !self.draft.app.dark_theme;
+                            self.draft.app.theme_name = if self.draft.app.dark_theme { "dark".to_owned() } else { "light".to_owned() };
                             #[cfg(windows)]
                             crate::tray::apply_windows_theme(self.draft.app.dark_theme);
                         }
@@ -1024,19 +1051,6 @@ impl ControlUi {
                 ui.label(RichText::new(text.clone()).color(theme.ok_fg));
             }
         }
-        // Unobtrusive bottom-right author footer.
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = egui::Button::new(
-                RichText::new("Tailogs").size(10.5).color(theme.muted),
-            )
-            .fill(Color32::TRANSPARENT)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(4.0)
-            .min_size(egui::vec2(0.0, 18.0));
-            if ui.add(button).clicked() {
-                self.about_open = !self.about_open;
-            }
-        });
     }
 
     fn do_connect(&mut self, handle: &AppHandle, language: Lang) {
@@ -1347,7 +1361,7 @@ impl ControlUi {
         self.update_check_ui(ui, handle, language, theme);
         ui.separator();
 
-        // Persistent Dark/Light theme (also applied to overlay cards & Win32 tray menu).
+        // Theme selection from ./themes/*.json (also applied to overlay cards & Win32 tray menu).
         ui.horizontal(|ui| {
             ui.label(tr(language, "theme"));
             let changed_dark = ui
@@ -1357,9 +1371,33 @@ impl ControlUi {
                 .selectable_value(&mut self.draft.app.dark_theme, false, tr(language, "theme_light"))
                 .changed();
             if changed_dark || changed_light {
+                self.draft.app.theme_name = if self.draft.app.dark_theme { "dark".to_owned() } else { "light".to_owned() };
                 #[cfg(windows)]
                 crate::tray::apply_windows_theme(self.draft.app.dark_theme);
             }
+        });
+        ui.horizontal(|ui| {
+            ui.label(tr(language, "theme_file"));
+            let mut names = theme::list_theme_names();
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&self.draft.app.theme_name)) {
+                names.push(self.draft.app.theme_name.clone());
+                names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+            }
+            let selected = self.draft.app.theme_name.clone();
+            egui::ComboBox::from_id_salt("theme_file_combo")
+                .selected_text(selected.clone())
+                .show_ui(ui, |ui| {
+                    for name in names {
+                        let label = name.clone();
+                        if ui.selectable_value(&mut self.draft.app.theme_name, name.clone(), label).clicked() {
+                            // Keep dark_theme roughly in sync for tray/menu heuristics.
+                            let loaded = theme::load_theme(&name);
+                            self.draft.app.dark_theme = loaded.dark;
+                            #[cfg(windows)]
+                            crate::tray::apply_windows_theme(self.draft.app.dark_theme);
+                        }
+                    }
+                });
         });
         ui.separator();
 
@@ -1415,6 +1453,15 @@ impl ControlUi {
                 egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0)
                     .text(tr(language, "opacity")),
             );
+            ui.add(
+                egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50)
+                    .text(tr(language, "overlay_scale")),
+            );
+            ui.horizontal(|ui| {
+                ui.label(tr(language, "overlay_side"));
+                ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Left, tr(language, "side_left"));
+                ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Right, tr(language, "side_right"));
+            });
             ui.add(
                 egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72)
                     .text(tr(language, "font_size")),
@@ -1790,14 +1837,14 @@ fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
         norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
-        o.fps_30, o.high_quality_emotes
+        o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side
     ));
     let a = &draft.app;
-    parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode));
+    parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode, norm(&a.theme_name)));
     let f = &draft.filters;
     parts.push(format!("f:{}:{}:{}:{}", f.auto_filter_bots, norm(&f.highlight_color), f.highlight_enabled, f.highlight_keywords.join("|")));
     parts.push(format!("iu:{}", f.ignored_users.join("|")));

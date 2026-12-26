@@ -52,6 +52,14 @@ pub fn clip_thumbnail_path(slug: &str) -> Option<PathBuf> {
     Some(path_in_app_dir(CLIP_THUMB_DIR).join(format!("{}.png", slug)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlaySide {
+    #[default]
+    Left,
+    Right,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -76,6 +84,10 @@ pub struct OverlayConfig {
     pub fps_30: bool,
     /// Off by default: downscale emote textures to <=24px / 75% to cut GPU fill-rate.
     pub high_quality_emotes: bool,
+    /// Unified overlay scale (0.75 .. 1.5). Scales fonts, emotes, padding and card width.
+    pub ui_scale: f32,
+    /// Which side of the screen the overlay cards anchor to.
+    pub overlay_side: OverlaySide,
 }
 
 impl Default for OverlayConfig {
@@ -100,6 +112,8 @@ impl Default for OverlayConfig {
             animate_emotes: true,
             fps_30: true,
             high_quality_emotes: false,
+            ui_scale: 1.0,
+            overlay_side: OverlaySide::Left,
         }
     }
 }
@@ -120,6 +134,10 @@ impl OverlayConfig {
         self.font_size = self.font_size.clamp(6, 72);
         self.max_messages = self.max_messages.clamp(10, 500);
         self.emote_size = self.emote_size.clamp(14, 48);
+        if !self.ui_scale.is_finite() {
+            self.ui_scale = 1.0;
+        }
+        self.ui_scale = self.ui_scale.clamp(0.75, 1.5);
         if !is_hex_color(&self.text_color) {
             self.text_color = "#FFFFFF".to_owned();
         }
@@ -153,6 +171,8 @@ pub struct AppState {
     pub censor_enabled: bool,
     /// Persistent Dark/Light theme for control panel and overlay cards.
     pub dark_theme: bool,
+    /// Selected theme name from ./themes/<name>.json
+    pub theme_name: String,
     /// Selectable message entry/exit animation style.
     pub animation_mode: AnimationMode,
     /// Set after first successful layout/save so we don't re-apply default side-by-side placement.
@@ -168,6 +188,7 @@ impl Default for AppState {
             auto_translate: true,
             censor_enabled: true,
             dark_theme: true,
+            theme_name: "dark".to_owned(),
             animation_mode: AnimationMode::default(),
             control_position_set: false,
         }
@@ -180,6 +201,27 @@ impl AppState {
             self.language = "ru".to_owned();
         }
         self.last_channel.truncate(25);
+        if self.theme_name.trim().is_empty() {
+            self.theme_name = if self.dark_theme {
+                "dark".to_owned()
+            } else {
+                "light".to_owned()
+            };
+        }
+        // Keep a sane filename-like name.
+        let mut cleaned = String::new();
+        for ch in self.theme_name.chars() {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                cleaned.push(ch);
+            }
+            if cleaned.len() >= 40 {
+                break;
+            }
+        }
+        if cleaned.is_empty() {
+            cleaned = if self.dark_theme { "dark".to_owned() } else { "light".to_owned() };
+        }
+        self.theme_name = cleaned;
     }
 }
 
@@ -334,4 +376,5 @@ pub fn is_hex_color(value: &str) -> bool {
 pub fn ensure_dirs() {
     let _ = fs::create_dir_all(path_in_app_dir(STATS_DIR));
     let _ = fs::create_dir_all(path_in_app_dir(EMOTE_DIR));
+    crate::theme::ensure_default_themes();
 }

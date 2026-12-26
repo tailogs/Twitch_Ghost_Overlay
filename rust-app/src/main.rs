@@ -22,6 +22,7 @@ mod model;
 mod overlay;
 mod sanitize;
 mod stats;
+mod theme;
 mod tray;
 
 use eframe::egui::ViewportBuilder;
