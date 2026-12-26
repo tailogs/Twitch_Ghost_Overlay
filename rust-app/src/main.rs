@@ -95,15 +95,17 @@ fn main() -> eframe::Result<()> {
         .spawn(move || run_event_batcher(batch_handle));
 
     let mut viewport = ViewportBuilder::default()
-        .with_title("Twitch Ghost Overlay")
-        .with_inner_size(egui::vec2(
-            overlay_config.width as f32,
-            overlay_config.height as f32,
-        ))
-        .with_position(egui::pos2(
-            overlay_config.x as f32,
-            overlay_config.y as f32,
-        ))
+        .with_title("Twitch Ghost Overlay");
+    // Seed the overlay viewport with the exact first-frame geometry produced by
+    // `compact_overlay_geometry()`, so the secondary transparent viewport and
+    // its font atlas are sized correctly from the very first rendered frame.
+    {
+        let (x, y, w, h) = app::compact_overlay_geometry(&overlay_config, 1.0);
+        viewport = viewport
+            .with_inner_size(egui::vec2(w.max(1) as f32, h.max(1) as f32))
+            .with_position(egui::pos2(x as f32, y as f32));
+    }
+    viewport = viewport
         .with_transparent(true)
         .with_decorations(false)
         .with_taskbar(false)

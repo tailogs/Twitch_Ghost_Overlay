@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 const ENTER_SLIDE_MS: u64 = 220;
 const ENTER_POP_MS: u64 = 200;
 pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
+/// Minimum viewport width (logical points) that fits a full-width card plus its
+/// side margins without clipping. Kept in logical points: the backend multiplies
+/// by the monitor's pixels-per-point ratio to get physical pixels.
+pub(crate) const OVERLAY_MIN_VIEWPORT_WIDTH: f32 = 380.0;
 const REPLY_INDENT: f32 = 16.0;
 const EMOTE_BYTES_LIMIT: usize = 250;
 
@@ -631,7 +635,13 @@ impl OverlayView {
         let right_side = config.overlay_side == OverlaySide::Right;
         let rect = ui.max_rect();
         // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
-        let effective_width = rect.width().max(crate::config::MIN_OVERLAY_WIDTH as f32);
+        // Floor at the full-card minimum (scaled) so a transient narrow viewport can
+        // never force 1-character line wraps or clip cards against x = 0. The floor
+        // is always held at `380.0 * ui_scale` logical points (never below it) so
+        // glyph coordinates and card geometry stay undistorted at every scale.
+        let scaled_card_min = (OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil();
+        let min_viewport = scaled_card_min.max(crate::config::MIN_OVERLAY_WIDTH as f32);
+        let effective_width = rect.width().max(min_viewport);
         let effective_rect = egui::Rect::from_min_size(
             rect.min,
             egui::vec2(effective_width, rect.height()),

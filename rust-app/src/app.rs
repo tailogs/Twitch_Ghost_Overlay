@@ -122,7 +122,7 @@ const ABOUT_TITLE: &str = "\u{041E}\u{0020}\u{043F}\u{0440}\u{043E}\u{0433}\u{04
 const ABOUT_HEADER: &str = "Twitch Ghost Overlay";
 const ABOUT_DESC: &str = "\u{041B}\u{0451}\u{0433}\u{043A}\u{0438}\u{0439}\u{0020}\u{043D}\u{0430}\u{0442}\u{0438}\u{0432}\u{043D}\u{044B}\u{0439}\u{0020}\u{043E}\u{0432}\u{0435}\u{0440}\u{043B}\u{0435}\u{0439}\u{0020}\u{0447}\u{0430}\u{0442}\u{0430}\u{0020}\u{043F}\u{043E}\u{0432}\u{0435}\u{0440}\u{0445}\u{0020}\u{0438}\u{0433}\u{0440}\u{0020}\u{0434}\u{043B}\u{044F}\u{0020}Windows\u{0020}\u{0431}\u{0435}\u{0437}\u{0020}\u{0431}\u{0440}\u{0430}\u{0443}\u{0437}\u{0435}\u{0440}\u{043D}\u{044B}\u{0445}\u{0020}\u{0434}\u{0432}\u{0438}\u{0436}\u{043A}\u{043E}\u{0432}.\u{0020}\u{041F}\u{043E}\u{0434}\u{0434}\u{0435}\u{0440}\u{0436}\u{043A}\u{0430}\u{0020}\u{0430}\u{0432}\u{0442}\u{043E}\u{043F}\u{0435}\u{0440}\u{0435}\u{0432}\u{043E}\u{0434}\u{0430},\u{0020}\u{0430}\u{043B}\u{0435}\u{0440}\u{0442}\u{043E}\u{0432}\u{0020}\u{0438}\u{0020}\u{0441}\u{043A}\u{0430}\u{0447}\u{0438}\u{0432}\u{0430}\u{043D}\u{0438}\u{044F}\u{0020}\u{043A}\u{043B}\u{0438}\u{043F}\u{043E}\u{0432}.";
 const ABOUT_AUTHOR: &str = "\u{0420}\u{0430}\u{0437}\u{0440}\u{0430}\u{0431}\u{043E}\u{0442}\u{0447}\u{0438}\u{043A}: Tailogs \u{2014} \u{0441}\u{043E}\u{0437}\u{0434}\u{0430}\u{043D}\u{0438}\u{0435}\u{0020}\u{043B}\u{0451}\u{0433}\u{043A}\u{0438}\u{0445}\u{0020}\u{0443}\u{0442}\u{0438}\u{043B}\u{0438}\u{0442}\u{0020}\u{0438}\u{0020}\u{0438}\u{0433}\u{0440}.";
-const ABOUT_COPY_BTC: &str = "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C}\u{0020}BTC";
+const ABOUT_COPY_BTC: &str = "\u{041A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C}";
 const ABOUT_COPIED: &str = "\u{0421}\u{043A}\u{043E}\u{043F}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{043D}\u{043E}!";
 const ABOUT_BTC: &str = "bc1qd8ptc4vjq9m4f553ehul4p33akdg55kgklrxmd";
 const ABOUT_SITE_LABEL: &str = "\u{0421}\u{0430}\u{0439}\u{0442}\u{0020}(\u{0432}\u{0441}\u{0435}\u{0020}\u{0441}\u{043E}\u{0446}\u{0441}\u{0435}\u{0442}\u{0438})";
@@ -226,10 +226,6 @@ impl OverlayApp {
         let opacity = overlay.opacity;
         let geometry = (overlay.x, overlay.y, overlay.width, overlay.height);
 
-        let control_position_initialized = {
-            let state = handle.state();
-            state.app.control_position_set
-        };
         let mut app_struct = Self {
             control: ControlUi::new(Draft {
                 overlay: overlay.clone(),
@@ -247,21 +243,13 @@ impl OverlayApp {
             last_click_through: !overlay.click_through,
             last_overlay_visible: !overlay.overlay_visible,
             last_topmost_assert: Instant::now(),
-            control_position_initialized,
+            // Always center once at startup, regardless of persisted position.
+            control_position_initialized: false,
             #[cfg(windows)]
             hwnd: None,
         };
 
         configure_fonts(&cc.egui_ctx);
-        // Cap texture atlas side to avoid oversized GPU allocations on integrated GPUs.
-        // In egui 0.31 this is carried on RawInput; eframe may override from backend,
-        // so also enforce during updates.
-        cc.egui_ctx.input_mut(|input| {
-            let cap = 2048_usize;
-            if input.max_texture_side > cap {
-                input.max_texture_side = cap;
-            }
-        });
 
         if let Ok(mut guard) = handle.ui_ctx.lock() {
             *guard = Some(cc.egui_ctx.clone());
@@ -290,7 +278,6 @@ impl OverlayApp {
     }
 
     fn control_builder(&mut self, language: Lang) -> ViewportBuilder {
-        let (x, y) = initial_control_position(&self.handle.state().overlay);
         let mut builder = ViewportBuilder::default()
             .with_title(tr(language, "app_title"))
             .with_inner_size(Vec2::new(580.0, 560.0))
@@ -298,9 +285,10 @@ impl OverlayApp {
             .with_visible(self.handle.control_visible.load(Ordering::Relaxed))
             .with_resizable(true)
             .with_taskbar(true);
-        // Place control panel next to overlay on first launch (no saved position).
+        // Center on the primary monitor once at startup, then let the window
+        // manager remember where the user moves it on subsequent re-opens.
         if !self.control_position_initialized {
-            builder = builder.with_position(Pos2::new(x as f32, y as f32));
+            builder = builder.with_position(initial_control_position());
             self.control_position_initialized = true;
             if let Ok(mut state) = self.handle.state.lock() {
                 state.app.control_position_set = true;
@@ -453,7 +441,7 @@ impl OverlayApp {
         // Window-level alpha stays 255 while visible: individual card backdrops
         // own their >=200 alpha so 0% global background never hides chat text.
         let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
-            let (x, y, w, h) = compact_overlay_geometry(&config);
+            let (x, y, w, h) = compact_overlay_geometry(&config, ctx.pixels_per_point());
             (x, y, w, h, 1.0, click_through)
         } else {
             // Offscreen + transparent + passthrough keeps the app responsive and non-intrusive.
@@ -472,6 +460,9 @@ impl OverlayApp {
             );
             // Store real geometry as "last requested" marker only when visible; when hidden we still track applied.
             self.last_geometry = Some(applied_geometry);
+            // Re-render at the new size/position so the overlay's font atlas is
+            // never left frozen at an uninitialized first-frame size.
+            ctx.request_repaint_of(ViewportId::ROOT);
         }
 
         // Keep mouse passthrough in sync at egui viewport level, only on change.
@@ -518,13 +509,6 @@ impl eframe::App for OverlayApp {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return;
         }
-        // Cap texture atlas side to avoid oversized GPU allocations on integrated GPUs.
-        ctx.input_mut(|input| {
-            let cap = 2048_usize;
-            if input.max_texture_side > cap {
-                input.max_texture_side = cap;
-            }
-        });
         self.process_tray_actions(ctx);
 
         let (language, max_messages, _dark_theme, animation_mode, theme_name) = {
@@ -557,6 +541,22 @@ impl eframe::App for OverlayApp {
             }
         };
         for event in events {
+            // Any overlay-visible event (chat, system, translation, alert,
+            // emote, media) must wake the secondary viewport so its font atlas
+            // is never left stale on an uninitialized first frame.
+            let repaint_overlay = matches!(
+                event,
+                UiEvent::Chat(_)
+                    | UiEvent::System { .. }
+                    | UiEvent::Translation { .. }
+                    | UiEvent::Clear
+                    | UiEvent::Delete { .. }
+                    | UiEvent::Alert { .. }
+                    | UiEvent::Emote { .. }
+                    | UiEvent::ViewerMedia { .. }
+                    | UiEvent::Fatal(_)
+                    | UiEvent::Status { .. }
+            );
             match &event {
                 UiEvent::UpdateStatus { latest, url, newer, error } => {
                     self.control.apply_update_status(latest.clone(), url.clone(), *newer, error.clone());
@@ -580,6 +580,9 @@ impl eframe::App for OverlayApp {
                     self.overlay_view
                         .apply_event(ctx, event, max_messages, language, animation_mode);
                 }
+            }
+            if repaint_overlay {
+                ctx.request_repaint_of(ViewportId::ROOT);
             }
         }
         self.apply_geometry(ctx);
@@ -632,6 +635,11 @@ impl eframe::App for OverlayApp {
                     egui::Window::new(tr(language, "app_title"))
                         .resizable(true)
                         .show(ctx, |ui| control.render(ui, &handle, language));
+                    // Draw the modal inside the control window so it is never
+                    // rendered into the tiny transparent overlay viewport.
+                    if control.about_open {
+                        control.draw_about_window(ctx);
+                    }
                 } else {
                     if ctx.input(|input| input.viewport().close_requested()) {
                         handle.hide_control();
@@ -640,11 +648,13 @@ impl eframe::App for OverlayApp {
                         return;
                     }
                     control.update(ctx, &handle, language);
+                    // Draw the modal inside the control window so it is never
+                    // rendered into the tiny transparent overlay viewport.
+                    if control.about_open {
+                        control.draw_about_window(ctx);
+                    }
                 }
             });
-            if self.control.about_open {
-                self.control.draw_about_window(ctx);
-            }
         }
 
         // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
@@ -817,20 +827,31 @@ impl ControlUi {
         self.status = Some((text.into(), Instant::now()));
     }
 
-    /// Theme-styled movable "About" modal centered over the main window.
+    /// Theme-styled movable "About" modal centered over the control window.
     fn draw_about_window(&mut self, ctx: &Context) {
         let theme = ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name));
         theme.apply_to_ctx(ctx);
         let mut open = self.about_open;
+
+        // Center over the control viewport whenever the modal is (re)opened.
+        // `default_pos` is only honored on first appearance, while `movable`
+        // keeps it draggable afterwards.
         let screen = ctx.screen_rect();
-        let default_pos = screen.center() - egui::vec2(220.0, 170.0);
+        let width = screen.width().min(440.0).max(340.0);
+        let height = screen.height().min(360.0).max(220.0);
+        let default_pos = Pos2::new(
+            screen.center().x - width * 0.5,
+            screen.center().y - height * 0.5,
+        );
+        let header = format!("{} v{}", ABOUT_HEADER, env!("CARGO_PKG_VERSION"));
         egui::Window::new(ABOUT_TITLE)
             .open(&mut open)
             .resizable(false)
             .collapsible(false)
             .movable(true)
+            .constrain(true)
             .default_pos(default_pos)
-            .default_width(440.0)
+            .default_size(egui::vec2(width, height))
             .frame(
                 egui::Frame::window(&ctx.style())
                     .fill(theme.card_bg)
@@ -840,14 +861,20 @@ impl ControlUi {
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                ui.set_min_width(400.0);
-                ui.label(RichText::new(ABOUT_HEADER).size(18.0).strong().color(theme.text));
+                ui.set_min_width((width - 40.0).max(320.0));
+
+                // The egui title bar (plus `.open()`) draws the "О программе"
+                // title and the native `×` close button in the top-right corner.
+                ui.label(RichText::new(&header).size(18.0).strong().color(theme.text));
+
                 ui.label(RichText::new(ABOUT_DESC).size(12.5).color(theme.muted));
                 ui.add_space(2.0);
                 ui.label(RichText::new(ABOUT_AUTHOR).size(12.5).color(theme.text));
                 ui.add_space(4.0);
                 ui.separator();
                 ui.add_space(2.0);
+
+                // Wrapped row: ONLY the five profile links (no BTC button here).
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                     for (label, url) in ABOUT_LINKS {
@@ -859,6 +886,33 @@ impl ControlUi {
                             links::open_url_in_browser(url);
                         }
                     }
+                });
+                ui.add_space(6.0);
+
+                // Dedicated crypto row: selectable monospace address + copy button.
+                ui.label(
+                    RichText::new("\u{0421}\u{043F}\u{0430}\u{0441}\u{0438}\u{0431}\u{043E} \u{0437}\u{0430} \u{043F}\u{043E}\u{0434}\u{0434}\u{0435}\u{0440}\u{0436}\u{043A}\u{0443}:")
+                        .size(11.0)
+                        .strong()
+                        .color(theme.muted),
+                );
+                ui.horizontal(|ui| {
+                    egui::Frame::default()
+                        .fill(theme.button_inactive)
+                        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                        .corner_radius(6.0)
+                        .inner_margin(egui::Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(ABOUT_BTC)
+                                        .size(11.0)
+                                        .monospace()
+                                        .color(theme.text),
+                                )
+                                .selectable(true),
+                            );
+                        });
                     let copied_recently = self
                         .about_btc_copied_at
                         .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
@@ -872,13 +926,6 @@ impl ControlUi {
                         self.about_btc_copied_at = Some(Instant::now());
                     }
                 });
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(ABOUT_BTC)
-                        .size(10.5)
-                        .monospace()
-                        .color(theme.muted),
-                );
             });
         self.about_open = open;
     }
@@ -1997,30 +2044,49 @@ fn read_windows_font(path: &str) -> Vec<u8> {
     std::fs::read(path).unwrap_or_default()
 }
 
-fn initial_control_position(overlay: &OverlayConfig) -> (i32, i32) {
-    // On first launch place control panel to the right of overlay so both are visible.
-    // Use a conservative offset that works on common laptop/desktop resolutions.
-    let (ox, oy, ow, _oh) = compact_overlay_geometry(overlay);
-    let x = ox.saturating_add(ow).saturating_add(30);
-    let y = oy.saturating_add(20);
-    // Keep on-screen for small displays.
-    let x = if x > 1200 { 520 } else { x.max(40) };
-    let y = y.clamp(20, 800);
-    (x, y)
+fn initial_control_position() -> Pos2 {
+    // Center the control panel on the primary monitor at startup, so it never
+    // lands in an off-screen corner. Screen bounds come from the virtual screen
+    // (physical pixels); at 100% DPI scaling physical == logical points, which
+    // is the correct denomination for `ViewportBuilder::with_position`. The OS
+    // additionally clamps the window into the visible work area, so centering
+    // remains correct even at non-integer DPI scales.
+    let (phys_x, phys_y, phys_w, phys_h) = overlay_screen_bounds();
+    let x = phys_x.saturating_add((phys_w.saturating_sub(580) / 2).max(0));
+    let y = phys_y.saturating_add((phys_h.saturating_sub(560) / 2).max(0));
+    Pos2::new((x.max(phys_x)) as f32, (y.max(phys_y)) as f32)
 }
 
-fn compact_overlay_geometry(config: &OverlayConfig) -> (i32, i32, i32, i32) {
+pub(crate) fn compact_overlay_geometry(config: &OverlayConfig, pixels_per_point: f32) -> (i32, i32, i32, i32) {
     let ui_scale = if config.ui_scale.is_finite() {
         config.ui_scale.clamp(0.75, 1.5)
     } else {
         1.0
     };
-    // Chat column: max card width + horizontal margins (8px each side) + small safety padding.
-    let content_w = (crate::overlay::CARD_MAX_WIDTH * ui_scale) + (16.0 * ui_scale) + (8.0 * ui_scale);
-    let width = (content_w.ceil() as i32).clamp(crate::config::MIN_OVERLAY_WIDTH, 8000);
+    // `ViewportCommand::{InnerSize,OuterPosition}` and `with_inner_size` are all
+    // denominated in egui *logical points*, while `GetSystemMetrics` below returns
+    // *physical* pixels. Normalise screen geometry with the device pixel ratio and
+    // keep the width floor in logical points — the backend scales physical pixels
+    // by this ratio automatically, which is what keeps glyphs crisp on high-DPI.
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+
+    // Full-width card column: max card width + 16px side margins + safety padding.
+    // Floored at least at OVERLAY_MIN_VIEWPORT_WIDTH (380 logical points) so cards
+    // can never be squished into a narrow vertical strip, scaled by ui_scale.
+    let content_w = ((crate::overlay::CARD_MAX_WIDTH + 32.0) * ui_scale).ceil() as i32;
+    let width = content_w
+        .max((crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil() as i32)
+        .clamp(crate::config::MIN_OVERLAY_WIDTH, 8000);
     let height = config.height.max(100);
 
-    let (screen_x, screen_y, screen_w, _screen_h) = overlay_screen_bounds();
+    let (phys_x, phys_y, phys_w, _phys_h) = overlay_screen_bounds();
+    let screen_x = (phys_x as f32 / ppp).round() as i32;
+    let screen_y = (phys_y as f32 / ppp).round() as i32;
+    let screen_w = (phys_w as f32 / ppp).round() as i32;
     let edge_margin = 12_i32;
     let x = match config.overlay_side {
         OverlaySide::Left => screen_x + edge_margin,
