@@ -253,6 +253,15 @@ impl OverlayApp {
         };
 
         configure_fonts(&cc.egui_ctx);
+        // Cap texture atlas side to avoid oversized GPU allocations on integrated GPUs.
+        // In egui 0.31 this is carried on RawInput; eframe may override from backend,
+        // so also enforce during updates.
+        cc.egui_ctx.input_mut(|input| {
+            let cap = 2048_usize;
+            if input.max_texture_side > cap {
+                input.max_texture_side = cap;
+            }
+        });
 
         if let Ok(mut guard) = handle.ui_ctx.lock() {
             *guard = Some(cc.egui_ctx.clone());
@@ -515,6 +524,13 @@ impl eframe::App for OverlayApp {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return;
         }
+        // Cap texture atlas side to avoid oversized GPU allocations on integrated GPUs.
+        ctx.input_mut(|input| {
+            let cap = 2048_usize;
+            if input.max_texture_side > cap {
+                input.max_texture_side = cap;
+            }
+        });
         self.process_tray_actions(ctx);
 
         let (language, max_messages, _dark_theme, animation_mode, theme_name) = {
