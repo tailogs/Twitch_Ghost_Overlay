@@ -201,8 +201,6 @@ pub enum TrayAction {
     ToggleClickThrough,
     ToggleTheme,
     ClearChat,
-    CheckUpdates,
-    About,
     Quit,
 }
 
@@ -294,6 +292,9 @@ pub struct AppHandle {
     pub logs: Arc<Mutex<LogBuffer>>,
     pub ui_ctx: Arc<Mutex<Option<egui::Context>>>,
     pub overlay_ctx: Arc<Mutex<Option<egui::Context>>>,
+    /// Native HWND of the Settings (control) window, discovered once on Windows
+    /// and reused forever so hide/show is a pure `ShowWindow` call (0ms).
+    pub control_hwnd: Arc<Mutex<Option<isize>>>,
 }
 
 impl AppHandle {
@@ -316,11 +317,27 @@ impl AppHandle {
     pub fn show_control(&self) {
         // Only set the flag; the UI frame applies viewport commands.
         self.control_visible.store(true, Ordering::Relaxed);
+        // Wake the UI loop even when it is idle-sleeping so the flag is applied
+        // immediately instead of waiting for the next unrelated event.
+        self.repaint_all();
     }
 
     pub fn hide_control(&self) {
         self.control_visible.store(false, Ordering::Relaxed);
     }
+
+    /// Instantly hide the native Settings window without touching egui state.
+    /// `0ms` on Windows; no-op elsewhere (the window is not a real viewport).
+    #[cfg(windows)]
+    pub fn hide_control_window(&self) {
+        if let Ok(guard) = self.control_hwnd.lock() {
+            if let Some(hwnd) = *guard {
+                crate::tray::show_window(hwnd, crate::tray::SW_HIDE, false);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    pub fn hide_control_window(&self) {}
 
     pub fn toggle_overlay_visible(&self) -> bool {
         let previous = self.overlay_visible.load(Ordering::Relaxed);

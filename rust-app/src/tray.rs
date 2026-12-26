@@ -11,9 +11,35 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 const ICON_BYTES: &[u8] = include_bytes!("../icon.ico");
+
+/// `SW_HIDE` / `SW_SHOW` / `SW_RESTORE` command codes for `ShowWindow`.
+#[cfg(windows)]
+pub const SW_HIDE: i32 = 0;
+#[cfg(windows)]
+pub const SW_SHOW: i32 = 5;
+#[cfg(windows)]
+pub const SW_RESTORE: i32 = 9;
+
+/// Native Win32 show/hide of a top-level window by HWND. Instant (0ms) and does
+/// not tear down the graphics context, egui viewport, or any deferred state.
+/// When restoring, focus the window so it immediately reacts to input.
+#[cfg(windows)]
+pub fn show_window(hwnd: isize, command: i32, foreground: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow};
+    unsafe {
+        ShowWindow(hwnd as HWND, command as i32);
+        if foreground {
+            SetForegroundWindow(hwnd as HWND);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn show_window(_hwnd: isize, _command: i32, _foreground: bool) {}
 
 pub fn spawn(handle: AppHandle) {
     let _ = thread::Builder::new()
@@ -48,14 +74,14 @@ fn run(handle: AppHandle) {
         None,
     );
     let clear = MenuItem::with_id("clear", tr(language, "tray_clear"), true, None);
-    let check_updates = MenuItem::with_id(
-        "check_updates",
-        tr(language, "tray_check_updates"),
-        true,
+    let separator = PredefinedMenuItem::separator();
+    // Disabled (non-clickable) label so users can see the running version.
+    let version_label = MenuItem::new(
+        format!("Twitch Ghost Overlay v{}", env!("CARGO_PKG_VERSION")),
+        false,
         None,
     );
-    let about = MenuItem::with_id("about", tr(language, "tray_about"), true, None);
-    let separator = PredefinedMenuItem::separator();
+    let quit_separator = PredefinedMenuItem::separator();
     let quit = MenuItem::with_id("quit", tr(language, "tray_quit"), true, None);
     let _ = menu.append_items(&[
         &open,
@@ -63,9 +89,9 @@ fn run(handle: AppHandle) {
         &toggle_click,
         &toggle_theme,
         &clear,
-        &check_updates,
-        &about,
         &separator,
+        &version_label,
+        &quit_separator,
         &quit,
     ]);
 
@@ -82,6 +108,10 @@ fn run(handle: AppHandle) {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        // Open the context menu on right-click only; a left-click opens the
+        // menu by default and would swallow the double-click that restores
+        // the Settings window.
+        .with_menu_on_left_click(false)
         .with_tooltip("Twitch Ghost Overlay")
         .with_icon(icon)
         .build();
@@ -100,6 +130,11 @@ fn run(handle: AppHandle) {
     };
 
     while !handle.shutdown.load(Ordering::Relaxed) {
+        // Drain any queued events and, crucially, wake the UI thread the moment
+        // a tray click/menu action arrives. The overlay uses a 0-FPS idle repaint
+        // loop, so without an explicit `request_repaint` from here the UI could
+        // sleep through tray input until some unrelated event wakes it up.
+        let mut woken = false;
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let action = match event.id.as_ref() {
                 "open" => Some(TrayAction::OpenControl),
@@ -107,18 +142,52 @@ fn run(handle: AppHandle) {
                 "toggle_click" => Some(TrayAction::ToggleClickThrough),
                 "toggle_theme" => Some(TrayAction::ToggleTheme),
                 "clear" => Some(TrayAction::ClearChat),
-                "check_updates" => Some(TrayAction::CheckUpdates),
-                "about" => Some(TrayAction::About),
                 "quit" => Some(TrayAction::Quit),
                 _ => None,
             };
             if let Some(action) = action {
                 let _ = handle.tray_actions.send(action);
+                woken = true;
             }
         }
+        // Match all click events, not just the final `Up`: a single left click is
+        // emitted as a Down/Up pair, and we must also wake on the Down so the UI
+        // applies the action even if the Up is coalesced or missed while asleep.
+        let mut forward_click = false;
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-            if matches!(event, TrayIconEvent::DoubleClick { .. }) {
+            // A single left-click on the tray icon restores/shows the Settings
+            // window, exactly like the "Open settings" menu item. The context
+            // menu only opens on right-click (menu_on_left_click is disabled).
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Down,
+                ..
+            } = event
+            {
+                forward_click = true;
+            }
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
                 let _ = handle.tray_actions.send(TrayAction::OpenControl);
+                woken = true;
+                forward_click = false;
+            }
+        }
+        // Safety net: if we saw a left Down but no matching Up (e.g. the event
+        // was dropped because the UI was unresponsive), still open the settings.
+        if forward_click {
+            let _ = handle.tray_actions.send(TrayAction::OpenControl);
+            woken = true;
+        }
+        if woken {
+            if let Ok(guard) = handle.ui_ctx.lock() {
+                if let Some(ctx) = guard.as_ref() {
+                    ctx.request_repaint();
+                }
             }
         }
 

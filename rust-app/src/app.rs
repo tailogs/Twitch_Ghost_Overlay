@@ -206,6 +206,10 @@ pub struct OverlayApp {
     control_position_initialized: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Native HWND of the Settings viewport, reused across hide/show so the
+    /// window is never re-created (hide/show becomes a `ShowWindow` call).
+    #[cfg(windows)]
+    control_hwnd: Option<isize>,
 }
 
 impl OverlayApp {
@@ -247,6 +251,8 @@ impl OverlayApp {
             control_position_initialized: false,
             #[cfg(windows)]
             hwnd: None,
+            #[cfg(windows)]
+            control_hwnd: None,
         };
 
         configure_fonts(&cc.egui_ctx);
@@ -282,7 +288,10 @@ impl OverlayApp {
             .with_title(tr(language, "app_title"))
             .with_inner_size(Vec2::new(580.0, 560.0))
             .with_min_inner_size(Vec2::new(480.0, 420.0))
-            .with_visible(self.handle.control_visible.load(Ordering::Relaxed))
+            // The window is always created visible; actual hide/show to the
+            // tray is done natively via ShowWindow on the retained HWND so the
+            // viewport is never destroyed and reopening is instantaneous.
+            .with_visible(true)
             .with_resizable(true)
             .with_taskbar(true);
         // Center on the primary monitor once at startup, then let the window
@@ -297,6 +306,27 @@ impl OverlayApp {
         builder
     }
 
+    /// Returns (and memoizes) the native HWND for the Settings viewport from a
+    /// cached app-level slot; otherwise discovers it once via EnumWindows.
+    #[cfg(windows)]
+    fn cached_control_hwnd(&mut self) -> Option<isize> {
+        if self.control_hwnd.is_some() {
+            return self.control_hwnd;
+        }
+        if let Ok(mut guard) = self.handle.control_hwnd.lock() {
+            if let Some(hwnd) = *guard {
+                self.control_hwnd = Some(hwnd);
+                return Some(hwnd);
+            }
+            if let Some(found) = find_control_hwnd() {
+                *guard = Some(found);
+                self.control_hwnd = Some(found);
+                return Some(found);
+            }
+        }
+        None
+    }
+
     fn process_tray_actions(&mut self, ctx: &Context) {
         // Drain tray actions on UI thread to avoid tray/UI deadlocks.
         let mut actions = Vec::new();
@@ -309,7 +339,19 @@ impl OverlayApp {
             match action {
                 crate::model::TrayAction::OpenControl => {
                     self.handle.show_control();
-                    // Bring window to front if it is already open.
+                    #[cfg(windows)]
+                    {
+                        // Restore and focus the Settings window via its native
+                        // HWND. This runs on the UI thread so `SetForegroundWindow`
+                        // is allowed, and it is instantaneous (0ms) because we
+                        // never destroy or recreate the window.
+                        let hwnd = self.cached_control_hwnd();
+                        if let Some(hwnd) = hwnd {
+                            crate::tray::show_window(hwnd, crate::tray::SW_RESTORE, true);
+                            crate::tray::show_window(hwnd, crate::tray::SW_SHOW, true);
+                        }
+                    }
+                    // Keep egui's own viewport state in sync as a fallback path.
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
@@ -395,21 +437,6 @@ impl OverlayApp {
                 }
                 crate::model::TrayAction::ClearChat => {
                     self.overlay_view.clear();
-                    ctx.request_repaint();
-                }
-                crate::model::TrayAction::CheckUpdates => {
-                    self.handle.show_control();
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
-                    self.control.trigger_update_check(&self.handle);
-                    ctx.request_repaint();
-                }
-                crate::model::TrayAction::About => {
-                    self.handle.show_control();
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd_to(control_viewport(), ViewportCommand::Focus);
-                    self.control.about_open = true;
                     ctx.request_repaint();
                 }
                 crate::model::TrayAction::Quit => {
@@ -624,9 +651,12 @@ impl eframe::App for OverlayApp {
                 .show(ctx, |_ui| {});
         }
 
-        // Keep the click-through state in sync even when the user toggles it
-        // from the tray while the control panel is hidden.
-        if self.handle.control_visible.load(Ordering::Relaxed) {
+        // The Settings viewport is shown on EVERY frame (even while ``hidden'')
+        // so that its native window is created once and never destroyed by the
+        // idle-sleeper or by egui pruning. Pressing X never closes it: the close
+        // request is intercepted below and turned into an instantaneous native
+        // hide (``ShowWindow(SW_HIDE)'') plus a state flag flip.
+        {
             let builder = self.control_builder(language);
             let control = &mut self.control;
             let handle = self.handle.clone();
@@ -642,7 +672,10 @@ impl eframe::App for OverlayApp {
                     }
                 } else {
                     if ctx.input(|input| input.viewport().close_requested()) {
+                        // Pressing X must NOT destroy the Settings viewport or
+                        // tear down its graphics context. Hide natively instead.
                         handle.hide_control();
+                        handle.hide_control_window();
                         control.about_open = false;
                         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                         return;
@@ -863,8 +896,8 @@ impl ControlUi {
                 ui.spacing_mut().item_spacing.y = 8.0;
                 ui.set_min_width((width - 40.0).max(320.0));
 
-                // The egui title bar (plus `.open()`) draws the "О программе"
-                // title and the native `×` close button in the top-right corner.
+                // The egui title bar (plus `.open()`) draws the localized
+                // title and the native close button in the top-right corner.
                 ui.label(RichText::new(&header).size(18.0).strong().color(theme.text));
 
                 ui.label(RichText::new(ABOUT_DESC).size(12.5).color(theme.muted));
@@ -2066,7 +2099,7 @@ pub(crate) fn compact_overlay_geometry(config: &OverlayConfig, pixels_per_point:
     // `ViewportCommand::{InnerSize,OuterPosition}` and `with_inner_size` are all
     // denominated in egui *logical points*, while `GetSystemMetrics` below returns
     // *physical* pixels. Normalise screen geometry with the device pixel ratio and
-    // keep the width floor in logical points — the backend scales physical pixels
+    // keep the width floor in logical points - the backend scales physical pixels
     // by this ratio automatically, which is what keeps glyphs crisp on high-DPI.
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point.clamp(0.5, 4.0)
@@ -2121,6 +2154,69 @@ fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
 }
 
+/// Slot populated by [`find_control_hwnd`]'s `EnumWindows` callback.
+#[cfg(windows)]
+static CONTROL_HWND_SLOT: std::sync::atomic::AtomicIsize =
+    std::sync::atomic::AtomicIsize::new(0);
+
+/// `EnumWindows` callback: match the titled, captioned Settings window owned by
+/// this process. The overlay root window is borderless (no `WS_CAPTION`) and a
+/// tool window, so requiring a caption disambiguates it from the Settings window.
+#[cfg(windows)]
+unsafe extern "system" fn enum_control_window(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    _lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+        GWL_STYLE, WS_CAPTION,
+    };
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return 1; // keep enumerating
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let written = GetWindowTextW(hwnd, buf.as_mut_ptr(), len + 1);
+    if written <= 0 {
+        return 1;
+    }
+    buf.truncate(written as usize);
+    let title = String::from_utf16_lossy(&buf);
+    if title != "Twitch Ghost Overlay" {
+        return 1;
+    }
+    // The Settings window has a title bar; the overlay root is borderless.
+    let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+    if style & WS_CAPTION == 0 {
+        return 1;
+    }
+    let mut window_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut window_pid);
+    if window_pid == std::process::id() {
+        CONTROL_HWND_SLOT.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
+        return 0; // found: stop enumeration
+    }
+    1
+}
+
+/// Discover the native HWND of the Settings (control) viewport by window title +
+/// owning process. The overlay root window is borderless/title-less, so matching
+/// a titled, same-process top-level window unambiguously selects the Settings
+/// window. Result is memoized app-wide so this runs at most once per frame burst.
+#[cfg(windows)]
+fn find_control_hwnd() -> Option<isize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows;
+    CONTROL_HWND_SLOT.store(0, std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        EnumWindows(Some(enum_control_window), 0);
+    }
+    let found = CONTROL_HWND_SLOT.load(std::sync::atomic::Ordering::Relaxed);
+    if found != 0 {
+        Some(found)
+    } else {
+        None
+    }
+}
 
 #[cfg(windows)]
 fn configure_overlay_hwnd(hwnd: isize, opacity: f32, click_through: bool) {
