@@ -152,6 +152,12 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
             }
             ControlCommand::Translate { text, name_color } => {
                 let language = handle.state().app.language.clone();
+                // Target is Russian and the text is already Russian: never
+                // produce a `[RU->EN]` line for it.
+                let target_ru = language.eq_ignore_ascii_case("ru");
+                if target_ru && contains_cyrillic(&text) {
+                    continue;
+                }
                 let translated = if should_translate(&text, &language) {
                     translate(&text)
                 } else {
@@ -528,10 +534,19 @@ async fn download_clip_mp4(
     Ok(path)
 }
 
+/// True when the text already uses Cyrillic script (i.e. it is Russian).
+pub fn contains_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| matches!(c, '\u{400}'..='\u{4FF}'))
+}
+
 /// Strict translation gate ported from twitch_overlay.pyw:
 /// - strip emote codes / URLs / commands / mentions before counting letters,
 /// - ignore anything with fewer than 4 alphabetic letters,
 /// - translate only when the foreign-script letters are >= 4 and > 50% of all letters.
+///
+/// When the target language is Russian, anything that already contains Cyrillic
+/// (or is detected as `ru`) is left untouched: a Russian viewer must never see
+/// their own Russian text "translated" back with a `[RU->EN]` prefix.
 pub fn should_translate(text: &str, language: &str) -> bool {
     use std::sync::OnceLock;
     static CLEAN_RE: OnceLock<regex::Regex> = OnceLock::new();
@@ -541,6 +556,11 @@ pub fn should_translate(text: &str, language: &str) -> bool {
         )
         .expect("valid translation cleanup regex")
     });
+    let target_ru = language.eq_ignore_ascii_case("ru");
+    // Never auto-translate Russian text when the configured target is Russian.
+    if target_ru && contains_cyrillic(text) {
+        return false;
+    }
     let cleaned = re.replace_all(text, " ");
     let mut latin = 0usize;
     let mut cyrillic = 0usize;
@@ -555,7 +575,7 @@ pub fn should_translate(text: &str, language: &str) -> bool {
     if total < 4 {
         return false;
     }
-    if language.eq_ignore_ascii_case("ru") {
+    if target_ru {
         latin >= 4 && latin * 2 > total
     } else {
         cyrillic >= 4 && cyrillic * 2 > total

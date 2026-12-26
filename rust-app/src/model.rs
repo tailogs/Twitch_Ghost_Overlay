@@ -87,10 +87,8 @@ pub struct ChatMessage {
     pub command_response: Option<String>,
     pub censored: Vec<(usize, usize)>,
     /// Quoted context from IRC reply tags or any `@mention` of a recent author.
+    /// Rendered as an internal quote header inside the card (no horizontal indent).
     pub reply_context: Option<ReplyContext>,
-    /// True for IRCv3 reply tags or any `@mention` matching a recent author;
-    /// drives the 16px right-indented thread style.
-    pub is_thread: bool,
     /// True for known chat bots or messages with promo links (amber accent card).
     pub is_bot: bool,
     /// Clean Twitch clip slug if the message contains a clip URL.

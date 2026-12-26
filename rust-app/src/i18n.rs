@@ -179,6 +179,11 @@ const EN: &[(&str, &str)] = &[
     ("clip_preview_title", "Twitch clip"),
     ("fps_30", "30 FPS (CPU saver)"),
     ("high_quality_emotes", "High quality emotes / GIFs"),
+    ("notice_milestone", "{} has watched for {} mo. in a row!"),
+    ("notice_sub", "{} subscribed for {} mo. ({})"),
+    ("notice_resub", "{} renewed the subscription ({} mo., streak {})"),
+    ("notice_subgift", "{} gifted a subscription to {}!"),
+    ("notice_raid", "Raid: {} viewers from {}!"),
 ];
 
 const RU: &[(&str, &str)] = &[
@@ -343,6 +348,11 @@ const RU: &[(&str, &str)] = &[
     ("clip_preview_title", "\u{41A}\u{43B}\u{438}\u{43F} Twitch"),
     ("fps_30", "30 FPS (\u{042D}\u{043A}\u{043E}\u{043D}\u{043E}\u{043C}\u{0438}\u{044F} \u{0426}\u{041F})"),
     ("high_quality_emotes", "\u{0412}\u{044B}\u{0441}\u{043E}\u{043A}\u{043E}\u{0435} \u{043A}\u{0430}\u{0447}\u{0435}\u{0441}\u{0442}\u{0432}\u{043E} \u{0441}\u{043C}\u{0430}\u{0439}\u{043B}\u{043E}\u{0432} / \u{0433}\u{0438}\u{0444}\u{043E}\u{043A}"),
+    ("notice_milestone", "{} \u{0441}\u{043C}\u{043E}\u{0442}\u{0440}\u{0438}\u{0442} \u{0441}\u{0442}\u{0440}\u{0438}\u{043C} {} \u{043C}\u{0435}\u{0441}. \u{043F}\u{043E}\u{0434}\u{0440}\u{044F}\u{0434}!"),
+    ("notice_sub", "{} \u{043E}\u{0444}\u{043E}\u{0440}\u{043C}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} \u{043D}\u{0430} {} \u{043C}\u{0435}\u{0441}. ({})"),
+    ("notice_resub", "{} \u{043F}\u{0440}\u{043E}\u{0434}\u{043B}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} ({} \u{043C}\u{0435}\u{0441}., \u{0441}\u{0435}\u{0440}\u{0438}\u{044F} {})"),
+    ("notice_subgift", "{} \u{043F}\u{043E}\u{0434}\u{0430}\u{0440}\u{0438}\u{043B} \u{043F}\u{043E}\u{0434}\u{043F}\u{0438}\u{0441}\u{043A}\u{0443} {}!"),
+    ("notice_raid", "\u{0420}\u{0435}\u{0439}\u{0434}: {} \u{0437}\u{0440}\u{0438}\u{0442}\u{0435}\u{043B}\u{0435}\u{0439} \u{043E}\u{0442} {}!"),
 ];
 
 pub fn tr(language: Lang, key: &str) -> &'static str {

@@ -226,8 +226,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
             })
         }
     };
-    // IRCv3 reply tags and resolved @mentions both use the thread indent.
-    let is_thread = is_reply || reply_context.is_some();
 
     state.stats.record_message(
         &login,
@@ -353,7 +351,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         command_response,
         censored: censored_ranges,
         reply_context,
-        is_thread,
         is_bot: is_bot_message(&login, &line.trailing),
         clip_slug,
         media_url: media_url.clone(),
@@ -377,12 +374,15 @@ pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
     if !state.app.show_events {
         return;
     }
+    let language = crate::i18n::Lang::from_str(&state.app.language);
     let msg_id = line.tag("msg-id");
     let raw_system = line.tag("system-msg");
-    let text = if raw_system.is_empty() {
-        build_usernotice_text(msg_id, line)
-    } else {
-        raw_system.replace("\\s", " ")
+    // When the UI is Russian, always build clean localized text for the known
+    // alert types instead of echoing Twitch's raw English `system-msg`.
+    let text = match localized_usernotice(msg_id, line, language) {
+        Some(text) => text,
+        None if raw_system.is_empty() => build_usernotice_text(msg_id, line),
+        None => raw_system.replace("\\s", " "),
     };
     if text.is_empty() {
         return;
@@ -390,6 +390,54 @@ pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
     state.stats.events = state.stats.events.saturating_add(1);
     drop(state);
     system(handle, text, usernotice_style(msg_id));
+}
+
+/// Localized Russian text for the common USERNOTICE alert types. Returns `None`
+/// when the language is not Russian or the notice type is not localized here,
+/// so the caller can fall back to Twitch's original `system-msg`.
+fn localized_usernotice(
+    msg_id: &str,
+    line: &IrcLine,
+    language: crate::i18n::Lang,
+) -> Option<String> {
+    if language != crate::i18n::Lang::Ru {
+        return None;
+    }
+    use crate::i18n::fmt;
+    let name = {
+        let value = line.tag("display-name");
+        if value.is_empty() { line.tag("login").to_owned() } else { value.to_owned() }
+    };
+    let who = name.as_str();
+    let lang = language;
+    match msg_id {
+        "viewermilestone" => {
+            let count = {
+                let value = line.tag("msg-param-value");
+                if value.is_empty() { line.tag("msg-param-streak-months") } else { value }
+            };
+            Some(fmt(lang, "notice_milestone", &[who, fallback(count, "\u{2014}")]))
+        }
+        "sub" => {
+            let months = fallback(line.tag("msg-param-cumulative-months"), "1");
+            Some(fmt(lang, "notice_sub", &[who, months, line.tag("msg-param-sub-plan")]))
+        }
+        "resub" => {
+            let months = fallback(line.tag("msg-param-cumulative-months"), "\u{2014}");
+            let streak = fallback(line.tag("msg-param-streak-months"), "0");
+            Some(fmt(lang, "notice_resub", &[who, months, streak]))
+        }
+        "subgift" => {
+            let recipient = fallback(line.tag("msg-param-recipient-display-name"), "\u{2014}");
+            Some(fmt(lang, "notice_subgift", &[who, recipient]))
+        }
+        "raid" => {
+            let count = fallback(line.tag("msg-param-viewerCount"), "0");
+            let source = fallback(line.tag("msg-param-displayName"), who);
+            Some(fmt(lang, "notice_raid", &[count, source]))
+        }
+        _ => None,
+    }
 }
 
 fn build_usernotice_text(msg_id: &str, line: &IrcLine) -> String {

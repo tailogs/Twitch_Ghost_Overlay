@@ -20,7 +20,6 @@ pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
 /// side margins without clipping. Kept in logical points: the backend multiplies
 /// by the monitor's pixels-per-point ratio to get physical pixels.
 pub(crate) const OVERLAY_MIN_VIEWPORT_WIDTH: f32 = 380.0;
-const REPLY_INDENT: f32 = 16.0;
 const EMOTE_BYTES_LIMIT: usize = 250;
 
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
@@ -706,8 +705,9 @@ impl OverlayView {
                                 clip_title,
                                 ..
                             } => {
-                                let indent = if message.is_thread { REPLY_INDENT * ui_scale } else { 0.0 };
-                                let card_width = (card_max_width - indent).max(80.0 * ui_scale) * scale;
+                                // Reply cards keep the exact same horizontal edge as
+                                // normal cards; only the internal quote header differs.
+                                let card_width = card_max_width.max(80.0 * ui_scale) * scale;
                                 let mut scaled_font = font.clone();
                                 scaled_font.size *= scale;
                                 let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
@@ -724,7 +724,6 @@ impl OverlayView {
                                         ui.horizontal(|ui| {
                                             if !right_side {
                                                 if slide > 0.01 { ui.add_space(slide); }
-                                                if indent > 0.0 { ui.add_space(indent); }
                                             }
                                             ui.allocate_ui_with_layout(
                                                 egui::vec2(card_width, 0.0),
@@ -747,7 +746,6 @@ impl OverlayView {
                                                 },
                                             );
                                             if right_side {
-                                                if indent > 0.0 { ui.add_space(indent); }
                                                 if slide > 0.01 { ui.add_space(slide); }
                                             }
                                         });
