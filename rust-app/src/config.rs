@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 
 /// Minimum usable overlay width (prevents narrow configs from turning into tall pillars).
 pub const MIN_OVERLAY_WIDTH: i32 = 320;
+/// Minimum usable overlay height (keeps all resize handles reachable).
+pub const MIN_OVERLAY_HEIGHT: i32 = 180;
 
 /// Serde default for newly added boolean toggles that must be enabled out of
 /// the box even when loading an older `overlay_config.json` that predates them.
@@ -109,6 +111,10 @@ pub struct OverlayConfig {
     /// 1-based index from the stable physical-monitor enumeration.
     #[serde(default)]
     pub monitor_index: usize,
+    /// When true, the overlay behaves like a normal movable/resizable window
+    /// (click-through disabled and a drag header / resize border are shown).
+    #[serde(default)]
+    pub overlay_unlocked: bool,
 }
 
 impl Default for OverlayConfig {
@@ -118,7 +124,7 @@ impl Default for OverlayConfig {
             y: 40,
             width: DEFAULT_OVERLAY_WIDTH,
             height: 450,
-            opacity: 0.78,
+            opacity: 0.0,
             font_size: 13,
             font_family: "Consolas".to_owned(),
             text_color: "#FFFFFF".to_owned(),
@@ -140,6 +146,7 @@ impl Default for OverlayConfig {
             twitch_builtin_gifs: true,
             safe_emote_fallback: true,
             monitor_index: 0,
+            overlay_unlocked: false,
         }
     }
 }
@@ -152,9 +159,9 @@ impl OverlayConfig {
         self.x = self.x.clamp(-30000, 30000);
         self.y = self.y.clamp(-30000, 30000);
         self.width = self.width.clamp(MIN_OVERLAY_WIDTH, 8000);
-        self.height = self.height.clamp(100, 8000);
+        self.height = self.height.clamp(MIN_OVERLAY_HEIGHT, 8000);
         if !self.opacity.is_finite() {
-            self.opacity = 0.78;
+            self.opacity = 0.0;
         }
         self.opacity = self.opacity.clamp(0.0, 1.0);
         self.font_size = self.font_size.clamp(6, 72);

@@ -15,6 +15,23 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEv
 
 const ICON_BYTES: &[u8] = include_bytes!("../icon.ico");
 
+/// Mirrors `OverlayConfig::overlay_unlocked` for the tray thread. The UI thread
+/// updates it whenever the flag changes from Settings or the tray menu.
+static OVERLAY_UNLOCKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Set by the tray "Unlock/Lock overlay" item and consumed once by the UI thread
+/// so `OverlayConfig` stays owned by the UI thread.
+static UNLOCK_TOGGLE_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_overlay_unlocked(unlocked: bool) {
+    OVERLAY_UNLOCKED.store(unlocked, Ordering::Release);
+}
+
+pub fn take_unlock_toggle_request() -> bool {
+    UNLOCK_TOGGLE_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
 pub fn spawn(handle: AppHandle) {
     let _ = thread::Builder::new()
         .name("tray".to_owned())
@@ -27,6 +44,8 @@ fn run(handle: AppHandle) {
         _ => Lang::En,
     };
 
+    set_overlay_unlocked(handle.state().overlay.overlay_unlocked);
+
     let menu = Menu::new();
     let open = MenuItem::with_id("open", tr(language, "tray_open"), true, None);
     let toggle_overlay = MenuItem::with_id(
@@ -38,6 +57,12 @@ fn run(handle: AppHandle) {
     let toggle_click = MenuItem::with_id(
         "toggle_click",
         click_label(language, handle.click_through.load(Ordering::Relaxed)),
+        true,
+        None,
+    );
+    let toggle_unlock = MenuItem::with_id(
+        "toggle_unlock",
+        unlock_label(language, OVERLAY_UNLOCKED.load(Ordering::Relaxed)),
         true,
         None,
     );
@@ -61,6 +86,7 @@ fn run(handle: AppHandle) {
         &open,
         &toggle_overlay,
         &toggle_click,
+        &toggle_unlock,
         &toggle_theme,
         &clear,
         &separator,
@@ -114,6 +140,11 @@ fn run(handle: AppHandle) {
                 "open" => Some(TrayAction::OpenControl),
                 "toggle_overlay" => Some(TrayAction::ToggleOverlay),
                 "toggle_click" => Some(TrayAction::ToggleClickThrough),
+                "toggle_unlock" => {
+                    UNLOCK_TOGGLE_REQUESTED.store(true, Ordering::Release);
+                    woken = true;
+                    None
+                }
                 "toggle_theme" => Some(TrayAction::ToggleTheme),
                 "clear" => Some(TrayAction::ClearChat),
                 "quit" => Some(TrayAction::Quit),
@@ -174,6 +205,10 @@ fn run(handle: AppHandle) {
             language,
             handle.click_through.load(Ordering::Relaxed),
         ));
+        toggle_unlock.set_text(unlock_label(
+            language,
+            OVERLAY_UNLOCKED.load(Ordering::Relaxed),
+        ));
         let dark_theme = handle.state().app.dark_theme;
         toggle_theme.set_text(theme_label(language, dark_theme));
         #[cfg(windows)]
@@ -205,6 +240,15 @@ fn click_label(language: Lang, click_through: bool) -> &'static str {
         (Lang::Ru, false) => "\u{0420}\u{0430}\u{0437}\u{0431}\u{043B}\u{043E}\u{043A}\u{0438}\u{0440}\u{043E}\u{0432}\u{0430}\u{0442}\u{044C} \u{043A}\u{043B}\u{0438}\u{043A}\u{0438}",
         (Lang::En, true) => "Lock clicks",
         (Lang::En, false) => "Unlock clicks",
+    }
+}
+
+fn unlock_label(language: Lang, unlocked: bool) -> &'static str {
+    // Label reflects the action performed on click.
+    if unlocked {
+        tr(language, "tray_lock_overlay")
+    } else {
+        tr(language, "tray_unlock_overlay")
     }
 }
 

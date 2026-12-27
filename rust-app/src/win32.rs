@@ -98,6 +98,27 @@ pub fn monitor_bounds(index: usize) -> Option<(i32, i32, i32, i32)> {
     chosen.map(MonitorInfo::bounds)
 }
 
+/// Physical `(left, top, right, bottom)` window rect of an HWND, used when the
+/// unlocked overlay is dragged/resized so its geometry can sync back to config.
+#[cfg(windows)]
+pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    unsafe {
+        let mut rect: RECT = std::mem::zeroed();
+        if GetWindowRect(hwnd as HWND, &mut rect) != 0 {
+            Some((rect.left, rect.top, rect.right, rect.bottom))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn window_rect(_hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
 /// Enumerate every physical monitor, primary first, then left-to-right / top-down.
 #[cfg(windows)]
 pub fn enumerate_monitors() -> Vec<MonitorInfo> {

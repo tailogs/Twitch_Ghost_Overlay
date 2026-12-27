@@ -6,7 +6,8 @@ use crate::model::{ChatMessage, SystemStyle, UiEvent};
 use crate::theme::{parse_hex, parse_hex_a, ThemeFile};
 use egui::load::SizedTexture;
 use egui::{
-    Color32, Context, FontId, Image, RichText, TextureHandle, TextureOptions, Ui,
+    Color32, Context, FontId, Image, ResizeDirection, RichText, TextureHandle, TextureOptions, Ui,
+    ViewportCommand, ViewportId,
 };
 use image::{AnimationDecoder, GenericImageView};
 use std::collections::HashMap;
@@ -20,6 +21,11 @@ pub(crate) const CARD_MAX_WIDTH: f32 = 340.0;
 /// side margins without clipping. Kept in logical points: the backend multiplies
 /// by the monitor's pixels-per-point ratio to get physical pixels.
 pub(crate) const OVERLAY_MIN_VIEWPORT_WIDTH: f32 = 380.0;
+/// Safe minimum unlocked overlay size in logical points. The window must stay
+/// wide/tall enough for all 8 edge/corner resize hit-boxes to remain reachable
+/// inside the viewport.
+pub(crate) const MIN_SAFE_OVERLAY_WIDTH: f32 = 220.0;
+pub(crate) const MIN_SAFE_OVERLAY_HEIGHT: f32 = 180.0;
 const EMOTE_BYTES_LIMIT: usize = 250;
 /// Duration (seconds) of the one-shot glass shimmer sweep that glides across a
 /// freshly-bred highlighted card before it settles into the static side glow.
@@ -45,6 +51,20 @@ pub(crate) fn monitor_bounds_to_points(
         (right as f32 / ppp).round() as i32,
         (bottom as f32 / ppp).round() as i32,
     )
+}
+
+/// Single combined scale factor applied uniformly across every overlay element.
+/// `s = (config.font_size / 14.0) * config.ui_scale` ties font size, usernames,
+/// role badges, reply quotes, emotes/GIFs, reward cards and system notices to
+/// one coherent scale.
+pub(crate) fn combined_scale(config: &OverlayConfig) -> f32 {
+    let font_size = config.font_size.clamp(6, 72) as f32;
+    let ui_scale = if config.ui_scale.is_finite() {
+        config.ui_scale.clamp(0.75, 1.5)
+    } else {
+        1.0
+    };
+    (font_size / 14.0) * ui_scale
 }
 
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
@@ -722,6 +742,7 @@ impl OverlayView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn ui(
         &mut self,
         ui: &mut Ui,
@@ -730,24 +751,22 @@ impl OverlayView {
         theme: &ThemeFile,
         language: Lang,
         mode: AnimationMode,
+        resize_highlight_until: Option<Instant>,
     ) {
         let ctx = ui.ctx().clone();
         let palette = OverlayPalette::from_theme(theme);
-        let ui_scale = config.ui_scale.clamp(0.75, 1.5);
+        // Single combined scale factor `s = (font_size / 14.0) * ui_scale`,
+        // applied uniformly to every chat element, padding and card height.
+        let s = combined_scale(config);
+        let ui_scale = s;
+        let resize_highlight = resize_highlight_until.is_some_and(|until| Instant::now() < until);
         let right_side = config.overlay_side == OverlaySide::Right;
-        let rect = ui.max_rect();
-        // Never let a stale/narrow overlay_config.json squeeze chat into tall pillars.
-        // Floor at the full-card minimum (scaled) so a transient narrow viewport can
-        // never force 1-character line wraps or clip cards against x = 0. The floor
-        // is always held at `380.0 * ui_scale` logical points (never below it) so
-        // glyph coordinates and card geometry stay undistorted at every scale.
-        let scaled_card_min = (OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil();
-        let min_viewport = scaled_card_min.max(crate::config::MIN_OVERLAY_WIDTH as f32);
-        let effective_width = rect.width().max(min_viewport);
-        let effective_rect = egui::Rect::from_min_size(
-            rect.min,
-            egui::vec2(effective_width, rect.height()),
-        );
+        // Anchor every layout and hit-box strictly inside the screen rect. Letting
+        // inner content or the card-column floor widen the layout past
+        // `ctx.screen_rect().max.x` pushes the right-edge resize handle off-screen
+        // when the unlocked overlay is shrunk narrow.
+        let rect = ui.max_rect().intersect(ctx.screen_rect());
+        let effective_rect = rect;
         // The backdrop is drawn BEFORE the empty-state early return, so showing
         // the overlay from the tray immediately reveals the tinted panel even
         // when there are no messages yet (e.g. before chat arrives).
@@ -756,8 +775,12 @@ impl OverlayView {
             ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
         }
         if self.is_empty() {
-            // No messages/alerts: keep the (optional) backdrop, skip all layout
-            // and repaint scheduling so the idle app stays at 0% CPU.
+            // No messages/alerts: keep the (optional) backdrop and viewport
+            // chrome, skip all layout and repaint scheduling otherwise.
+            self.draw_viewport_chrome(
+                ui, &ctx, palette, language, s, effective_rect, resize_highlight,
+                config.overlay_unlocked,
+            );
             return;
         }
         let high_quality = config.high_quality_emotes;
@@ -777,21 +800,27 @@ impl OverlayView {
             }
         }
 
-        let font = FontId::monospace((config.font_size.clamp(6, 72) as f32 * ui_scale).round());
+        // 14.0 * s == font_size * config.ui_scale (no double scaling).
+        let font = FontId::monospace((14.0 * s).round());
         // Explicit horizontal margins keep cards and text from clipping at x = 0.
         let margin_left = 8.0 * ui_scale;
         let margin_right = 8.0 * ui_scale;
         let content_rect = egui::Rect::from_min_max(
             egui::pos2(effective_rect.min.x + margin_left, effective_rect.min.y + 8.0 * ui_scale),
             egui::pos2(effective_rect.max.x - margin_right, effective_rect.max.y - 8.0 * ui_scale),
-        );
+        )
+        .intersect(rect);
+        if !content_rect.is_positive() {
+            return;
+        }
         self.content_height = content_rect.height();
         // Strict per-card clamp prevents egui from stretching the first widget in
-        // the layout across the full viewport width.
+        // the layout across the full viewport width or past the screen edge.
         let card_max_width = content_rect
             .width()
             .min((CARD_MAX_WIDTH * ui_scale) - margin_left - margin_right)
-            .max(120.0 * ui_scale);
+            .max(120.0 * ui_scale)
+            .min(content_rect.width());
 
         self.begin_exit_for_overflow(content_rect.height(), mode);
         self.entries.retain(|entry| !entry.is_expired(mode));
@@ -929,7 +958,175 @@ impl OverlayView {
             }
         });
 
-        self.draw_alert(ui, config, alerts, palette);
+        self.draw_alert(ui, config, alerts, palette, s);
+        self.draw_viewport_chrome(
+            ui, &ctx, palette, language, s, effective_rect, resize_highlight,
+            config.overlay_unlocked,
+        );
+    }
+
+    /// Accent resize-highlight border and unlocked-mode window chrome: a 2px
+    /// accent frame, compact top drag header and 8 edge/corner resize hotspots.
+    /// Painted and interacted on the foreground layer strictly inside
+    /// `ctx.screen_rect()` so chat content and header text can never push a
+    /// resize handle off-screen or steal its drag.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_viewport_chrome(
+        &self,
+        ui: &mut Ui,
+        ctx: &Context,
+        palette: OverlayPalette,
+        language: Lang,
+        s: f32,
+        rect: egui::Rect,
+        resize_highlight: bool,
+        unlocked: bool,
+    ) {
+        let rect = rect.intersect(ctx.screen_rect());
+        if !rect.is_positive() {
+            return;
+        }
+        let chrome_id = ui.id().with("overlay_chrome");
+        let chrome_layer = egui::LayerId::new(egui::Order::Foreground, chrome_id);
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(rect).layer_id(chrome_layer),
+            |ui| {
+                ui.set_clip_rect(rect);
+                if resize_highlight || unlocked {
+                    ui.painter().rect_stroke(
+                        rect.shrink(1.0),
+                        4.0 * s,
+                        egui::Stroke::new(2.0_f32, palette.accent),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if resize_highlight {
+                    // Keep repainting until the 1.2s highlight expires.
+                    ctx.request_repaint_of(ViewportId::ROOT);
+                    ctx.request_repaint();
+                }
+                if !unlocked {
+                    return;
+                }
+
+                let header_h = (26.0 * s).min(rect.height() * 0.25);
+                let header_rect = egui::Rect::from_min_max(
+                    rect.min,
+                    egui::pos2(rect.max.x, rect.min.y + header_h),
+                );
+                let edge = (7.0 * s).clamp(6.0, 8.0);
+                if rect.width() < 2.0 * edge || rect.height() < 2.0 * edge {
+                    return;
+                }
+                let l = rect.min.x;
+                let t = rect.min.y;
+                let r = rect.max.x;
+                let b = rect.max.y;
+
+                let header_fill = Color32::from_rgba_unmultiplied(
+                    palette.accent.r(),
+                    palette.accent.g(),
+                    palette.accent.b(),
+                    210,
+                );
+                ui.painter().rect_filled(header_rect, 4.0 * s, header_fill);
+                // Truncate the header label inside the clipped header rect so
+                // localized text never forces the window wider.
+                ui.allocate_new_ui(
+                    egui::UiBuilder::new().max_rect(header_rect),
+                    |ui| {
+                        ui.set_clip_rect(header_rect);
+                        ui.centered_and_justified(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(tr(language, "overlay_drag_hint"))
+                                        .size((11.0 * s).max(9.0))
+                                        .color(Color32::WHITE),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    },
+                );
+                let drag_rect = egui::Rect::from_min_max(
+                    egui::pos2(header_rect.min.x + edge, header_rect.min.y + edge),
+                    egui::pos2(header_rect.max.x - edge, header_rect.max.y),
+                );
+                let drag = ui.interact(
+                    drag_rect,
+                    chrome_id.with("overlay_unlock_header_drag"),
+                    egui::Sense::drag(),
+                );
+                if drag.drag_started() {
+                    ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::StartDrag);
+                }
+                if drag.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+
+                // All 8 edge/corner resize hit-boxes stay strictly inside
+                // `ctx.screen_rect()`; registering them last gives them top
+                // priority over the header drag and all chat content.
+                let zones: [(egui::Rect, egui::CursorIcon, ResizeDirection); 8] = [
+                    (
+                        egui::Rect::from_min_max(egui::pos2(l, t), egui::pos2(l + edge, t + edge)),
+                        egui::CursorIcon::ResizeNwSe,
+                        ResizeDirection::NorthWest,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(r - edge, t), egui::pos2(r, t + edge)),
+                        egui::CursorIcon::ResizeNeSw,
+                        ResizeDirection::NorthEast,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(l, b - edge), egui::pos2(l + edge, b)),
+                        egui::CursorIcon::ResizeNeSw,
+                        ResizeDirection::SouthWest,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(r - edge, b - edge), egui::pos2(r, b)),
+                        egui::CursorIcon::ResizeNwSe,
+                        ResizeDirection::SouthEast,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(l + edge, t), egui::pos2(r - edge, t + edge)),
+                        egui::CursorIcon::ResizeVertical,
+                        ResizeDirection::North,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(l + edge, b - edge), egui::pos2(r - edge, b)),
+                        egui::CursorIcon::ResizeVertical,
+                        ResizeDirection::South,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(l, t + edge), egui::pos2(l + edge, b - edge)),
+                        egui::CursorIcon::ResizeHorizontal,
+                        ResizeDirection::West,
+                    ),
+                    (
+                        egui::Rect::from_min_max(egui::pos2(r - edge, t + edge), egui::pos2(r, b - edge)),
+                        egui::CursorIcon::ResizeHorizontal,
+                        ResizeDirection::East,
+                    ),
+                ];
+                for (index, (zone, cursor, direction)) in zones.iter().enumerate() {
+                    let response = ui.interact(
+                        *zone,
+                        chrome_id.with(("overlay_resize_zone", index)),
+                        egui::Sense::drag(),
+                    );
+                    if response.drag_started() {
+                        ctx.send_viewport_cmd_to(
+                            ViewportId::ROOT,
+                            ViewportCommand::BeginResize(*direction),
+                        );
+                    }
+                    if response.hovered() {
+                        ctx.set_cursor_icon(*cursor);
+                    }
+                }
+            },
+        );
     }
 
     /// Sleek chat card: wrapped reply quote box, username pill + role badges,
@@ -1014,7 +1211,7 @@ impl OverlayView {
                         // Wrapped 3-line reply quote box stays strictly inside this
                         // card's allocate_ui_with_layout container and clip rect.
                         if let Some(ctx) = &message.reply_context {
-                            let quote_width = ui.available_width().max(40.0);
+                            let quote_width = ui.available_width().max(40.0 * ui_scale);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(quote_width, 0.0),
                                 egui::Layout::top_down(egui::Align::LEFT)
@@ -1259,7 +1456,7 @@ impl OverlayView {
                 ui.with_layout(
                     egui::Layout::top_down(egui::Align::LEFT).with_cross_justify(false),
                     |ui| {
-                        let width = ui.available_width().max(40.0);
+                        let width = ui.available_width().max(40.0 * ui_scale);
                         let mut job = egui::text::LayoutJob::default();
                         job.wrap = egui::text::TextWrapping {
                             max_width: width,
@@ -1409,7 +1606,7 @@ impl OverlayView {
         size: f32,
         ui_scale: f32,
     ) {
-        font.size = size.max(9.0);
+        font.size = size.max(9.0 * ui_scale);
         let luminance = 0.299 * bg.r() as f32 + 0.587 * bg.g() as f32 + 0.114 * bg.b() as f32;
         let fg = if luminance < 140.0 {
             Color32::WHITE
@@ -1490,6 +1687,7 @@ impl OverlayView {
         config: &OverlayConfig,
         alerts: &AlertsConfig,
         palette: OverlayPalette,
+        s: f32,
     ) {
         let Some((index, started)) = self.active_alert else {
             return;
@@ -1509,33 +1707,36 @@ impl OverlayView {
             Color32::from_rgb(161, 98, 7)
         };
         let rect = ui.max_rect();
-        let width = rect.width().min(290.0).max(180.0);
-        let height = rect.height().min(240.0).max(130.0);
+        let width = rect.width().min(290.0 * s).max(180.0 * s);
+        let height = rect.height().min(240.0 * s).max(130.0 * s);
         let banner_rect = egui::Rect::from_center_size(
-            rect.center() - egui::vec2(0.0, 24.0),
+            rect.center() - egui::vec2(0.0, 24.0 * s),
             egui::vec2(width, height),
         )
         .intersect(rect);
         let image_size = egui::vec2(
-            (banner_rect.width() - 28.0).max(24.0),
-            (banner_rect.height() - 82.0).max(24.0),
+            (banner_rect.width() - 28.0 * s).max(24.0),
+            (banner_rect.height() - 82.0 * s).max(24.0),
         );
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(banner_rect), |ui| {
             egui::Frame::default()
                 .fill(palette.card_bg)
-                .stroke(egui::Stroke::new(2.0_f32, gold))
-                .corner_radius(10.0)
-                .inner_margin(egui::Margin::symmetric(12, 10))
+                .stroke(egui::Stroke::new(2.0 * s, gold))
+                .corner_radius(10.0 * s)
+                .inner_margin(egui::Margin::symmetric(
+                    (12.0 * s).round() as i8,
+                    (10.0 * s).round() as i8,
+                ))
                 .show(ui, |ui| {
                     ui.set_clip_rect(banner_rect);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("\u{2726} ALERT \u{2726}")
-                                .size(11.0)
+                                .size(11.0 * s)
                                 .strong()
                                 .color(gold),
                         );
-                        ui.add_space(5.0);
+                        ui.add_space(5.0 * s);
                         if let Some(anim) = self.alert_anims.get(&index) {
                             if let Some(texture) = current_emote_texture(anim, config.animate_emotes)
                             {
@@ -1545,12 +1746,12 @@ impl OverlayView {
                                 );
                             }
                         } else {
-                            ui.label(RichText::new("\u{2726}").size(56.0).color(gold));
+                            ui.label(RichText::new("\u{2726}").size(56.0 * s).color(gold));
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(6.0 * s);
                         ui.label(
                             RichText::new(alert.label.clone())
-                                .size(17.0)
+                                .size(17.0 * s)
                                 .strong()
                                 .color(gold),
                         );

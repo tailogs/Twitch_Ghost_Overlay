@@ -260,11 +260,16 @@ pub struct OverlayApp {
     control: ControlUi,
     last_geometry: Option<(i32, i32, i32, i32)>,
     last_root_visible_cmd: Option<bool>,
+    last_min_inner_size_sent: bool,
     last_viewport_passthrough: Option<bool>,
     last_opacity: f32,
     last_click_through: bool,
     last_overlay_visible: bool,
     last_topmost_assert: Instant,
+    /// While set, the overlay draws a 2px accent border so resize changes are
+    /// clearly visible, and keeps repainting until the highlight expires.
+    resize_highlight_until: Option<Instant>,
+    last_overlay_unlocked: bool,
     control_position_initialized: bool,
     /// True on the frame the Settings viewport was reopened from the tray, so a
     /// stale `close_requested()` from the previous X press is never re-processed
@@ -304,11 +309,14 @@ impl OverlayApp {
             overlay_view: OverlayView::new(),
             last_geometry: Some(geometry),
             last_root_visible_cmd: None,
+            last_min_inner_size_sent: false,
             last_viewport_passthrough: None,
             last_opacity: -1.0,
             last_click_through: !overlay.click_through,
             last_overlay_visible: !overlay.overlay_visible,
             last_topmost_assert: Instant::now(),
+            resize_highlight_until: None,
+            last_overlay_unlocked: overlay.overlay_unlocked,
             // Always center once at startup, regardless of persisted position.
             control_position_initialized: false,
             control_just_opened: false,
@@ -335,7 +343,11 @@ impl OverlayApp {
             if let Ok(window_handle) = cc.window_handle() {
                 if let RawWindowHandle::Win32(win32) = window_handle.as_raw() {
                     let hwnd = win32.hwnd.get() as isize;
-                    configure_overlay_hwnd(hwnd, opacity, overlay.click_through);
+                    configure_overlay_hwnd(
+                        hwnd,
+                        opacity,
+                        overlay.click_through && !overlay.overlay_unlocked,
+                    );
                     app_struct.hwnd = Some(hwnd);
                 } else {
                     write_log(&handle.logs, Level::Warn, "unexpected window handle type");
@@ -377,6 +389,33 @@ impl OverlayApp {
     }
 
     fn process_tray_actions(&mut self, ctx: &Context) {
+        // Tray unlock/lock uses an atomic request (no model enum change needed).
+        // Apply it here on the UI thread so the Settings draft and shared config
+        // never disagree.
+        if crate::tray::take_unlock_toggle_request() {
+            let unlocked = !self.control.draft.overlay.overlay_unlocked;
+            self.control.draft.overlay.overlay_unlocked = unlocked;
+            crate::tray::set_overlay_unlocked(unlocked);
+            let (mut overlay, app, filters, alerts) = {
+                let st = self.handle.state();
+                (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+            };
+            overlay.overlay_unlocked = unlocked;
+            {
+                let mut state = self.handle.state();
+                state.overlay.overlay_unlocked = unlocked;
+            }
+            std::thread::spawn(move || {
+                crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
+                crate::config::save(APP_STATE_FILE, &app);
+                crate::config::save(FILTERS_CONFIG_FILE, &filters);
+                crate::config::save(ALERTS_CONFIG_FILE, &alerts);
+            });
+            self.control.last_saved_signature = Some(config_signature(&self.control.draft));
+            ctx.request_repaint_of(ViewportId::ROOT);
+            ctx.request_repaint();
+        }
+
         // Drain tray actions on UI thread to avoid tray/UI deadlocks.
         let mut actions = Vec::new();
         if let Ok(rx) = self.handle.tray_actions_rx.lock() {
@@ -434,13 +473,14 @@ impl OverlayApp {
                 }
                 crate::model::TrayAction::ToggleClickThrough => {
                     let click_through = self.handle.toggle_click_through();
+                    let passthrough = click_through && !self.control.draft.overlay.overlay_unlocked;
                     ctx.send_viewport_cmd_to(
                         ViewportId::ROOT,
-                        ViewportCommand::MousePassthrough(click_through),
+                        ViewportCommand::MousePassthrough(passthrough),
                     );
                     #[cfg(windows)]
                     if let Some(hwnd) = self.hwnd {
-                        set_click_through(hwnd, click_through);
+                        set_click_through(hwnd, passthrough);
                     }
                     // Persist immediately (background) so tray-only toggles survive restarts.
                     let (mut overlay, app, filters, alerts) = {
@@ -506,9 +546,9 @@ impl OverlayApp {
 
     fn apply_geometry(&mut self, ctx: &Context) {
         let config = self.handle.state().overlay.clone();
-        let geometry = (config.x, config.y, config.width, config.height);
         let overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
         let click_through = self.handle.click_through.load(Ordering::Relaxed);
+        let overlay_unlocked = config.overlay_unlocked;
 
         // IMPORTANT: keep root viewport visible to avoid winit/eframe event-loop sleep on Windows.
         // Send this command once only: egui's send_viewport_cmd_to ALWAYS requests a repaint,
@@ -518,32 +558,53 @@ impl OverlayApp {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
         }
 
+        // Enforce the safe minimum inner size at the native window level too, so
+        // dragging any edge while unlocked can never collapse past the handles.
+        if !self.last_min_inner_size_sent {
+            self.last_min_inner_size_sent = true;
+            ctx.send_viewport_cmd_to(
+                ViewportId::ROOT,
+                ViewportCommand::MinInnerSize(Vec2::new(
+                    crate::overlay::MIN_SAFE_OVERLAY_WIDTH,
+                    crate::overlay::MIN_SAFE_OVERLAY_HEIGHT,
+                )),
+            );
+        }
+
         // Window-level alpha stays 255 while visible: individual card backdrops
         // own their >=200 alpha so 0% global background never hides chat text.
         let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
             let (x, y, w, h) =
                 compact_overlay_geometry(&config, ctx.pixels_per_point(), config.monitor_index);
-            (x, y, w, h, 1.0, click_through)
+            (x, y, w, h, 1.0, click_through && !overlay_unlocked)
         } else {
             // Offscreen + transparent + passthrough keeps the app responsive and non-intrusive.
             (-32_000, -32_000, 1, 1, 0.0, true)
         };
 
-        let applied_geometry = (apply_x, apply_y, apply_w, apply_h);
-        if self.last_geometry != Some(applied_geometry) {
-            ctx.send_viewport_cmd_to(
-                ViewportId::ROOT,
-                ViewportCommand::OuterPosition(Pos2::new(apply_x as f32, apply_y as f32)),
-            );
-            ctx.send_viewport_cmd_to(
-                ViewportId::ROOT,
-                ViewportCommand::InnerSize(Vec2::new(apply_w as f32, apply_h as f32)),
-            );
-            // Store real geometry as "last requested" marker only when visible; when hidden we still track applied.
-            self.last_geometry = Some(applied_geometry);
-            // Re-render at the new size/position so the overlay's font atlas is
-            // never left frozen at an uninitialized first-frame size.
-            ctx.request_repaint_of(ViewportId::ROOT);
+        if overlay_unlocked && overlay_visible {
+            // While unlocked the native window owns position and size. Sync its
+            // real geometry back into OverlayConfig so Settings sliders update
+            // live, and do NOT push config-driven geometry over the user's drag.
+            self.sync_geometry_from_window(ctx);
+            self.last_geometry = None;
+        } else {
+            let applied_geometry = (apply_x, apply_y, apply_w, apply_h);
+            if self.last_geometry != Some(applied_geometry) {
+                ctx.send_viewport_cmd_to(
+                    ViewportId::ROOT,
+                    ViewportCommand::OuterPosition(Pos2::new(apply_x as f32, apply_y as f32)),
+                );
+                ctx.send_viewport_cmd_to(
+                    ViewportId::ROOT,
+                    ViewportCommand::InnerSize(Vec2::new(apply_w as f32, apply_h as f32)),
+                );
+                // Store real geometry as "last requested" marker only when visible; when hidden we still track applied.
+                self.last_geometry = Some(applied_geometry);
+                // Re-render at the new size/position so the overlay's font atlas is
+                // never left frozen at an uninitialized first-frame size.
+                ctx.request_repaint_of(ViewportId::ROOT);
+            }
         }
 
         // Keep mouse passthrough in sync at egui viewport level, only on change.
@@ -558,6 +619,7 @@ impl OverlayApp {
         if (self.last_opacity - apply_alpha).abs() > 0.001
             || self.last_click_through != apply_passthrough
             || self.last_overlay_visible != overlay_visible
+            || self.last_overlay_unlocked != overlay_unlocked
         {
             #[cfg(windows)]
             if let Some(hwnd) = self.hwnd {
@@ -567,6 +629,7 @@ impl OverlayApp {
             self.last_opacity = apply_alpha;
             self.last_click_through = apply_passthrough;
             self.last_overlay_visible = overlay_visible;
+            self.last_overlay_unlocked = overlay_unlocked;
         }
 
         // Gently re-assert topmost every 2s so stubborn games cannot cover us.
@@ -578,9 +641,102 @@ impl OverlayApp {
                 assert_topmost(hwnd);
             }
         }
+    }
 
-        // Keep logical config in sync when visible geometry is changed by config.
-        let _ = geometry;
+    /// Read the real Win32 window rect while unlocked and mirror it back into
+    /// `OverlayConfig` (monitor index, side, position, width, height, scale).
+    fn sync_geometry_from_window(&mut self, ctx: &Context) {
+        #[cfg(windows)]
+        {
+            let Some(hwnd) = self.hwnd else { return; };
+            self.sync_geometry_from_hwnd(ctx, hwnd);
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
+    #[cfg(windows)]
+    fn sync_geometry_from_hwnd(&mut self, ctx: &Context, hwnd: isize) {
+        let Some((left, top, right, bottom)) = crate::win32::window_rect(hwnd) else {
+            return;
+        };
+        let (x, y, right_pts, bottom_pts) =
+            crate::overlay::monitor_bounds_to_points((left, top, right, bottom), ctx.pixels_per_point());
+        // Match the native MinInnerSize floor so a narrow unlocked resize never
+        // collapses past the resize handles or feeds an invalid width to config.
+        let w = (right_pts - x).max(crate::overlay::MIN_SAFE_OVERLAY_WIDTH.ceil() as i32);
+        let h = (bottom_pts - y).max(crate::overlay::MIN_SAFE_OVERLAY_HEIGHT.ceil() as i32);
+        let cx = ((left as i64 + right as i64) / 2) as i32;
+        let cy = ((top as i64 + bottom as i64) / 2) as i32;
+
+        let monitors = crate::win32::enumerate_monitors();
+        let Some(monitor) = monitors
+            .iter()
+            .find(|m| cx >= m.left && cx < m.right && cy >= m.top && cy < m.bottom)
+            .or_else(|| monitors.iter().find(|m| m.is_primary))
+            .or_else(|| monitors.first())
+        else {
+            return;
+        };
+        let side = if cx >= (monitor.left + monitor.right) / 2 {
+            OverlaySide::Right
+        } else {
+            OverlaySide::Left
+        };
+
+        let (changed, font_factor) = {
+            let mut state = self.handle.state();
+            let o = &mut state.overlay;
+            let mut changed = false;
+            if o.monitor_index != monitor.index {
+                o.monitor_index = monitor.index;
+                changed = true;
+            }
+            if o.overlay_side != side {
+                o.overlay_side = side;
+                changed = true;
+            }
+            if o.x != x {
+                o.x = x;
+                changed = true;
+            }
+            if o.y != y {
+                o.y = y;
+                changed = true;
+            }
+            if o.width != w {
+                o.width = w;
+                changed = true;
+            }
+            if o.height != h {
+                o.height = h;
+                changed = true;
+            }
+            let font_factor = (o.font_size.clamp(6, 72) as f32 / 14.0).max(0.1);
+            let target_scale = (w as f32
+                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor))
+                .clamp(0.75, 1.5);
+            if (o.ui_scale - target_scale).abs() > 0.002 {
+                o.ui_scale = target_scale;
+                changed = true;
+            }
+            (changed, font_factor)
+        };
+        if changed {
+            let draft = &mut self.control.draft.overlay;
+            draft.monitor_index = monitor.index;
+            draft.overlay_side = side;
+            draft.x = x;
+            draft.y = y;
+            draft.width = w;
+            draft.height = h;
+            draft.ui_scale = (w as f32
+                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor))
+                .clamp(0.75, 1.5);
+            // Keep autosave signature stale so the new geometry is persisted.
+            ctx.request_repaint_of(control_viewport());
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -677,8 +833,12 @@ impl eframe::App for OverlayApp {
             let state = self.handle.state();
             state.overlay.bg_enabled && state.overlay.opacity > 0.0
         };
+        let chrome_visible = {
+            let state = self.handle.state();
+            state.overlay.overlay_unlocked
+        } || self.resize_highlight_until.is_some();
         if overlay_visible {
-            if overlay_empty && !backdrop_enabled {
+            if overlay_empty && !backdrop_enabled && !chrome_visible {
                 // Nothing to render: keep framebuffer transparent and skip layout/repaint timers.
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE)
@@ -701,6 +861,7 @@ impl eframe::App for OverlayApp {
                             &active_theme,
                             language,
                             animation_mode,
+                            self.resize_highlight_until,
                         );
                     });
             }
@@ -769,6 +930,21 @@ impl eframe::App for OverlayApp {
                     }
                 }
             });
+        }
+
+        if self.control.take_geometry_slider_changed() {
+            self.resize_highlight_until = Some(Instant::now() + Duration::from_millis(1200));
+            ctx.request_repaint_of(ViewportId::ROOT);
+        }
+        if let Some(until) = self.resize_highlight_until {
+            if Instant::now() < until {
+                let wait = until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(50));
+                ctx.request_repaint_after(wait);
+            } else {
+                self.resize_highlight_until = None;
+            }
         }
 
         // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
@@ -856,6 +1032,9 @@ struct ControlUi {
     last_saved_signature: Option<String>,
     last_saved_overlay_visible: bool,
     last_saved_click_through: bool,
+    /// Set when the width/height/scale sliders change so the overlay flashes a
+    /// resize border for ~1.2s.
+    geometry_slider_changed: bool,
 }
 
 impl ControlUi {
@@ -887,7 +1066,12 @@ impl ControlUi {
             about_btc_copied_at: None,
             last_auto_save: Instant::now(),
             last_saved_signature: Some(sig),
+            geometry_slider_changed: false,
         }
+    }
+
+    fn take_geometry_slider_changed(&mut self) -> bool {
+        std::mem::take(&mut self.geometry_slider_changed)
     }
 
     fn trigger_update_check(&mut self, handle: &AppHandle) {
@@ -1207,6 +1391,7 @@ impl ControlUi {
     }
 
     fn render(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
+        self.geometry_slider_changed = false;
         self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
         self.draft.filters.clamp();
         self.draft.alerts.clamp();
@@ -1880,10 +2065,14 @@ impl ControlUi {
         ui.separator();
 
         ui.collapsing(tr(language, "position"), |ui| {
-            integer_field(ui, &tr(language, "x").to_owned(), &mut self.draft.overlay.x);
-            integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
-            integer_field(ui, &tr(language, "width").to_owned(), &mut self.draft.overlay.width);
-            integer_field(ui, &tr(language, "height").to_owned(), &mut self.draft.overlay.height);
+            let _ = integer_field(ui, &tr(language, "x").to_owned(), &mut self.draft.overlay.x);
+            let _ = integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
+            if integer_field(ui, &tr(language, "width").to_owned(), &mut self.draft.overlay.width) {
+                self.geometry_slider_changed = true;
+            }
+            if integer_field(ui, &tr(language, "height").to_owned(), &mut self.draft.overlay.height) {
+                self.geometry_slider_changed = true;
+            }
             ui.add_space(6.0);
             let mut overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
             if ui.checkbox(&mut overlay_visible, tr(language, "show_overlay")).changed() {
@@ -1898,6 +2087,22 @@ impl ControlUi {
                 handle.click_through.store(click_through, Ordering::Relaxed);
                 self.draft.overlay.click_through = click_through;
             }
+            if ui
+                .checkbox(
+                    &mut self.draft.overlay.overlay_unlocked,
+                    tr(language, "overlay_unlock_control"),
+                )
+                .changed()
+            {
+                let unlocked = self.draft.overlay.overlay_unlocked;
+                crate::tray::set_overlay_unlocked(unlocked);
+                {
+                    let mut state = handle.state();
+                    state.overlay.overlay_unlocked = unlocked;
+                }
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+                ui.ctx().request_repaint();
+            }
             ui.label(RichText::new(tr(language, "click_through_hint")).small().color(theme.muted));
         });
         ui.collapsing(tr(language, "appearance"), |ui| {
@@ -1905,10 +2110,16 @@ impl ControlUi {
                 egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0)
                     .text(tr(language, "opacity")),
             );
-            ui.add(
-                egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50)
-                    .text(tr(language, "overlay_scale")),
-            );
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50)
+                        .text(tr(language, "overlay_scale")),
+                )
+                .changed()
+            {
+                self.geometry_slider_changed = true;
+                ui.ctx().request_repaint_of(ViewportId::ROOT);
+            }
             ui.horizontal(|ui| {
                 ui.label(tr(language, "overlay_side"));
                 ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Left, tr(language, "side_left"));
@@ -2371,13 +2582,13 @@ fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}:{}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}:{}:{}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
         norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
         o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side,
         o.viewer_media_enabled, o.card_side_gradient, o.twitch_builtin_gifs,
-        o.safe_emote_fallback, o.monitor_index
+        o.safe_emote_fallback, o.monitor_index, o.overlay_unlocked
     ));
     let a = &draft.app;
     parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode, norm(&a.theme_name)));
@@ -2409,11 +2620,12 @@ fn stat_row(ui: &mut Ui, label: &str, value: &str, theme: ThemePalette) {
     });
 }
 
-fn integer_field(ui: &mut Ui, label: &str, value: &mut i32) {
+fn integer_field(ui: &mut Ui, label: &str, value: &mut i32) -> bool {
     ui.horizontal(|ui| {
         ui.label(label);
-        ui.add(egui::DragValue::new(value).speed(1.0));
-    });
+        ui.add(egui::DragValue::new(value).speed(1.0)).changed()
+    })
+    .inner
 }
 
 fn color_field(ui: &mut Ui, label: &str, value: &mut String) {
@@ -2541,11 +2753,9 @@ pub(crate) fn compact_overlay_geometry(
     pixels_per_point: f32,
     monitor_index: usize,
 ) -> (i32, i32, i32, i32) {
-    let ui_scale = if config.ui_scale.is_finite() {
-        config.ui_scale.clamp(0.75, 1.5)
-    } else {
-        1.0
-    };
+    // Match the single combined scale used by overlay.rs so card width and
+    // viewport width always agree at every font size / ui_scale combination.
+    let combined = crate::overlay::combined_scale(config);
     // `ViewportCommand::{InnerSize,OuterPosition}` and `with_inner_size` are all
     // denominated in egui *logical points*, while the Win32 monitor rects below
     // are *physical* pixels. Normalise screen geometry with the device pixel
@@ -2558,13 +2768,19 @@ pub(crate) fn compact_overlay_geometry(
         1.0
     };
 
+    // Safe floor that always fits the 8 resize handles inside the window.
+    let min_w = (crate::overlay::MIN_SAFE_OVERLAY_WIDTH.ceil() as i32)
+        .max(crate::config::MIN_OVERLAY_WIDTH);
+    let min_h = crate::config::MIN_OVERLAY_HEIGHT
+        .max(crate::overlay::MIN_SAFE_OVERLAY_HEIGHT.ceil() as i32);
+
     // Full-width card column: max card width + 16px side margins + safety padding.
     // Floored at least at OVERLAY_MIN_VIEWPORT_WIDTH (380 logical points) so cards
     // can never be squished into a narrow vertical strip, scaled by ui_scale.
-    let content_w = ((crate::overlay::CARD_MAX_WIDTH + 32.0) * ui_scale).ceil() as i32;
+    let content_w = ((crate::overlay::CARD_MAX_WIDTH + 32.0) * combined).ceil() as i32;
     let width = content_w
-        .max((crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil() as i32)
-        .clamp(crate::config::MIN_OVERLAY_WIDTH, 8000);
+        .max((crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * combined).ceil() as i32)
+        .clamp(min_w, 8000);
 
     // Chosen monitor bounds in physical pixels; `0`/stale index falls back to
     // the primary monitor and finally to the virtual screen rect.
@@ -2575,12 +2791,12 @@ pub(crate) fn compact_overlay_geometry(
     // Win32 rects are physical pixels; viewport commands take logical points.
     let (screen_x, screen_y, screen_right, screen_bottom) =
         crate::overlay::monitor_bounds_to_points(phys_bounds, ppp);
-    let screen_w = (screen_right - screen_x).max(crate::config::MIN_OVERLAY_WIDTH);
-    let screen_h = (screen_bottom - screen_y).max(100);
+    let screen_w = (screen_right - screen_x).max(min_w);
+    let screen_h = (screen_bottom - screen_y).max(min_h);
 
     // Never wider/taller than the chosen monitor: the column must stay inside it.
-    let width = width.min(screen_w);
-    let height = config.height.clamp(100, screen_h);
+    let width = width.min(screen_w).max(crate::overlay::MIN_SAFE_OVERLAY_WIDTH.ceil() as i32);
+    let height = config.height.clamp(min_h, screen_h);
     // Pin the column strictly to the chosen monitor's left/right edge.
     let x = match config.overlay_side {
         OverlaySide::Left => screen_x,
