@@ -105,6 +105,10 @@ pub struct OverlayConfig {
     /// Protect short words & fall back broken emotes to plain text.
     #[serde(default = "default_true")]
     pub safe_emote_fallback: bool,
+    /// Target monitor for the overlay. `0` = Primary / Auto, `1..=N` = the
+    /// 1-based index from the stable physical-monitor enumeration.
+    #[serde(default)]
+    pub monitor_index: usize,
 }
 
 impl Default for OverlayConfig {
@@ -135,6 +139,7 @@ impl Default for OverlayConfig {
             card_side_gradient: true,
             twitch_builtin_gifs: true,
             safe_emote_fallback: true,
+            monitor_index: 0,
         }
     }
 }
@@ -168,6 +173,8 @@ impl OverlayConfig {
         if !is_hex_color(&self.translation_color) {
             self.translation_color = "#44DDFF".to_owned();
         }
+        // 0 = Primary/Auto; keep any specific index below a sane upper bound.
+        self.monitor_index = self.monitor_index.min(32);
     }
 }
 

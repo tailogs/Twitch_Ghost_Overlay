@@ -24,6 +24,7 @@ mod sanitize;
 mod stats;
 mod theme;
 mod tray;
+mod win32;
 
 use eframe::egui::ViewportBuilder;
 use model::{AppHandle, ControlCommand};
@@ -100,7 +101,8 @@ fn main() -> eframe::Result<()> {
     // `compact_overlay_geometry()`, so the secondary transparent viewport and
     // its font atlas are sized correctly from the very first rendered frame.
     {
-        let (x, y, w, h) = app::compact_overlay_geometry(&overlay_config, 1.0);
+        let (x, y, w, h) =
+            app::compact_overlay_geometry(&overlay_config, 1.0, overlay_config.monitor_index);
         viewport = viewport
             .with_inner_size(egui::vec2(w.max(1) as f32, h.max(1) as f32))
             .with_position(egui::pos2(x as f32, y as f32));

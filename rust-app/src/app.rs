@@ -521,7 +521,8 @@ impl OverlayApp {
         // Window-level alpha stays 255 while visible: individual card backdrops
         // own their >=200 alpha so 0% global background never hides chat text.
         let (apply_x, apply_y, apply_w, apply_h, apply_alpha, apply_passthrough) = if overlay_visible {
-            let (x, y, w, h) = compact_overlay_geometry(&config, ctx.pixels_per_point());
+            let (x, y, w, h) =
+                compact_overlay_geometry(&config, ctx.pixels_per_point(), config.monitor_index);
             (x, y, w, h, 1.0, click_through)
         } else {
             // Offscreen + transparent + passthrough keeps the app responsive and non-intrusive.
@@ -1912,6 +1913,78 @@ impl ControlUi {
                 ui.label(tr(language, "overlay_side"));
                 ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Left, tr(language, "side_left"));
                 ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Right, tr(language, "side_right"));
+                ui.separator();
+                ui.label(tr(language, "monitor"));
+                // Cached physical-monitor scan, primary first ("Monitor 1").
+                let monitors = crate::win32::monitors();
+                let selected_index = self.draft.overlay.monitor_index;
+                let monitor_label = |index: usize, resolution: &str| {
+                    format!("{} {} ({})", tr(language, "monitor"), index, resolution)
+                };
+                let selected_text = if selected_index == 0 {
+                    tr(language, "monitor_primary").to_owned()
+                } else {
+                    monitors
+                        .iter()
+                        .find(|monitor| monitor.index == selected_index)
+                        .map(|monitor| monitor_label(monitor.index, &monitor.resolution()))
+                        .unwrap_or_else(|| tr(language, "monitor_primary").to_owned())
+                };
+                let mut picked: Option<usize> = None;
+                egui::ComboBox::from_id_salt("overlay_monitor_combo")
+                    .selected_text(selected_text)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_value(
+                                &mut self.draft.overlay.monitor_index,
+                                0,
+                                tr(language, "monitor_primary"),
+                            )
+                            .changed()
+                        {
+                            picked = Some(0);
+                        }
+                        for monitor in &monitors {
+                            let label = monitor_label(monitor.index, &monitor.resolution());
+                            let response = ui
+                                .selectable_value(
+                                    &mut self.draft.overlay.monitor_index,
+                                    monitor.index,
+                                    label,
+                                )
+                                .on_hover_text(&monitor.device);
+                            if response.changed() {
+                                picked = Some(monitor.index);
+                            }
+                        }
+                    });
+                // Compact re-scan for plug/unplug events; a vanished monitor
+                // silently falls back to Primary / Auto.
+                if ui.button(tr(language, "refresh")).clicked() {
+                    let fresh = crate::win32::refresh_monitors();
+                    if self.draft.overlay.monitor_index != 0
+                        && !fresh
+                            .iter()
+                            .any(|monitor| monitor.index == self.draft.overlay.monitor_index)
+                    {
+                        self.draft.overlay.monitor_index = 0;
+                    }
+                    picked = Some(self.draft.overlay.monitor_index);
+                }
+                if let Some(index) = picked {
+                    self.draft.overlay.monitor_index = index;
+                    // Keep the shared state in sync right away so the next
+                    // `apply_geometry` pass agrees with the command sent below
+                    // (no one-frame bounce back to the previous monitor).
+                    if let Ok(mut state) = handle.state.lock() {
+                        state.overlay.monitor_index = index;
+                    }
+                    // Move/resize the overlay onto the freshly chosen monitor right
+                    // away (when it is currently on screen).
+                    if handle.overlay_visible.load(Ordering::Relaxed) {
+                        apply_overlay_geometry_now(ui.ctx(), &self.draft.overlay);
+                    }
+                }
             });
             ui.add(
                 egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72)
@@ -2298,13 +2371,13 @@ fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}:{}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
         norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
         o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side,
         o.viewer_media_enabled, o.card_side_gradient, o.twitch_builtin_gifs,
-        o.safe_emote_fallback
+        o.safe_emote_fallback, o.monitor_index
     ));
     let a = &draft.app;
     parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode, norm(&a.theme_name)));
@@ -2454,17 +2527,31 @@ fn initial_control_position() -> Pos2 {
     Pos2::new((x.max(phys_x)) as f32, (y.max(phys_y)) as f32)
 }
 
-pub(crate) fn compact_overlay_geometry(config: &OverlayConfig, pixels_per_point: f32) -> (i32, i32, i32, i32) {
+/// Compute the overlay viewport geometry (logical points) for the monitor
+/// selected by `monitor_index` (`0` = Primary / Auto, `1..=N` = a specific
+/// 1-based monitor from `crate::win32::monitors()`).
+///
+/// Monitor bounds come back from Win32 in *physical* pixels and are divided by
+/// `pixels_per_point`, so the column pins itself to the left or right edge of
+/// that one monitor instead of spanning the combined virtual desktop. A saved
+/// index that is no longer connected degrades gracefully: the helper falls back
+/// to the primary monitor, then to the virtual screen rect.
+pub(crate) fn compact_overlay_geometry(
+    config: &OverlayConfig,
+    pixels_per_point: f32,
+    monitor_index: usize,
+) -> (i32, i32, i32, i32) {
     let ui_scale = if config.ui_scale.is_finite() {
         config.ui_scale.clamp(0.75, 1.5)
     } else {
         1.0
     };
     // `ViewportCommand::{InnerSize,OuterPosition}` and `with_inner_size` are all
-    // denominated in egui *logical points*, while `GetSystemMetrics` below returns
-    // *physical* pixels. Normalise screen geometry with the device pixel ratio and
-    // keep the width floor in logical points - the backend scales physical pixels
-    // by this ratio automatically, which is what keeps glyphs crisp on high-DPI.
+    // denominated in egui *logical points*, while the Win32 monitor rects below
+    // are *physical* pixels. Normalise screen geometry with the device pixel
+    // ratio and keep the width floor in logical points - the backend scales
+    // physical pixels by this ratio automatically, which is what keeps glyphs
+    // crisp on high-DPI.
     let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
         pixels_per_point.clamp(0.5, 4.0)
     } else {
@@ -2478,19 +2565,35 @@ pub(crate) fn compact_overlay_geometry(config: &OverlayConfig, pixels_per_point:
     let width = content_w
         .max((crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * ui_scale).ceil() as i32)
         .clamp(crate::config::MIN_OVERLAY_WIDTH, 8000);
-    let height = config.height.max(100);
 
-    let (phys_x, phys_y, phys_w, _phys_h) = overlay_screen_bounds();
-    let screen_x = (phys_x as f32 / ppp).round() as i32;
-    let screen_y = (phys_y as f32 / ppp).round() as i32;
-    let screen_w = (phys_w as f32 / ppp).round() as i32;
-    let edge_margin = 12_i32;
+    // Chosen monitor bounds in physical pixels; `0`/stale index falls back to
+    // the primary monitor and finally to the virtual screen rect.
+    let phys_bounds = crate::win32::monitor_bounds(monitor_index).unwrap_or_else(|| {
+        let (x, y, w, h) = overlay_screen_bounds();
+        (x, y, x.saturating_add(w), y.saturating_add(h))
+    });
+    // Win32 rects are physical pixels; viewport commands take logical points.
+    let (screen_x, screen_y, screen_right, screen_bottom) =
+        crate::overlay::monitor_bounds_to_points(phys_bounds, ppp);
+    let screen_w = (screen_right - screen_x).max(crate::config::MIN_OVERLAY_WIDTH);
+    let screen_h = (screen_bottom - screen_y).max(100);
+
+    // Never wider/taller than the chosen monitor: the column must stay inside it.
+    let width = width.min(screen_w);
+    let height = config.height.clamp(100, screen_h);
+    // Pin the column strictly to the chosen monitor's left/right edge.
     let x = match config.overlay_side {
-        OverlaySide::Left => screen_x + edge_margin,
-        OverlaySide::Right => (screen_x + screen_w - width - edge_margin).max(screen_x),
+        OverlaySide::Left => screen_x,
+        OverlaySide::Right => screen_right - width,
     };
-    let y = if config.y <= -30_000 || config.y >= 30_000 {
-        screen_y + 20
+    // Keep a user-chosen Y only while it still lands inside this monitor;
+    // otherwise anchor to the top of the selected monitor.
+    let y = if config.y <= -30_000
+        || config.y >= 30_000
+        || config.y < screen_y
+        || config.y > (screen_bottom - 20)
+    {
+        screen_y
     } else {
         config.y
     };
@@ -2499,7 +2602,10 @@ pub(crate) fn compact_overlay_geometry(config: &OverlayConfig, pixels_per_point:
 
 #[cfg(windows)]
 fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -2516,6 +2622,24 @@ fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
 #[cfg(not(windows))]
 fn overlay_screen_bounds() -> (i32, i32, i32, i32) {
     (0, 0, 1920, 1080)
+}
+
+/// Immediately move/resize the overlay root viewport to the geometry implied by
+/// `config` (including its selected `monitor_index`). Used when the user picks a
+/// different monitor in Settings so the column jumps to the new screen without
+/// waiting for the next config-driven `apply_geometry` pass.
+fn apply_overlay_geometry_now(ctx: &Context, config: &OverlayConfig) {
+    let (x, y, w, h) = compact_overlay_geometry(config, ctx.pixels_per_point(), config.monitor_index);
+    ctx.send_viewport_cmd_to(
+        ViewportId::ROOT,
+        ViewportCommand::OuterPosition(Pos2::new(x as f32, y as f32)),
+    );
+    ctx.send_viewport_cmd_to(
+        ViewportId::ROOT,
+        ViewportCommand::InnerSize(Vec2::new(w.max(1) as f32, h.max(1) as f32)),
+    );
+    ctx.request_repaint_of(ViewportId::ROOT);
+    ctx.request_repaint();
 }
 
 #[cfg(windows)]

@@ -25,6 +25,28 @@ const EMOTE_BYTES_LIMIT: usize = 250;
 /// freshly-bred highlighted card before it settles into the static side glow.
 const SHIMMER_SWEEP_SECS: f32 = 0.85;
 
+/// Convert physical monitor bounds `(left, top, right, bottom)` returned by
+/// Win32 into egui *logical points* used by `ViewportCommand::{OuterPosition,
+/// InnerSize}`. Keeps the overlay pinned to a single monitor's edges instead of
+/// the combined virtual desktop, and stays crisp on high-DPI displays.
+pub(crate) fn monitor_bounds_to_points(
+    bounds: (i32, i32, i32, i32),
+    pixels_per_point: f32,
+) -> (i32, i32, i32, i32) {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.0 {
+        pixels_per_point.clamp(0.5, 4.0)
+    } else {
+        1.0
+    };
+    let (left, top, right, bottom) = bounds;
+    (
+        (left as f32 / ppp).round() as i32,
+        (top as f32 / ppp).round() as i32,
+        (right as f32 / ppp).round() as i32,
+        (bottom as f32 / ppp).round() as i32,
+    )
+}
+
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
 /// theme's opaque readable backdrop, with accent bars carrying card identity.
 #[derive(Clone, Copy)]
