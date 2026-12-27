@@ -135,20 +135,24 @@ const ABOUT_LINKS: &[(&str, &str)] = &[
 ];
 
 /// Full-width elevated card used throughout the control panel tabs.
+/// Left and right margins are strictly symmetrical and the inner UI is clamped
+/// to `ui.available_width()` so no child can overflow the right edge.
 fn elevated_card<R>(
     ui: &mut Ui,
     palette: ThemePalette,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     let available = ui.available_width();
-    let margin = egui::Margin::symmetric(14, 12);
+    let margin = egui::Margin::symmetric(12, 12);
+    let inner_width = (available - margin.left as f32 - margin.right as f32).max(0.0);
     egui::Frame::default()
         .fill(palette.card_bg)
         .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
         .corner_radius(10.0)
         .inner_margin(margin)
         .show(ui, |ui| {
-            ui.set_min_width((available - margin.left as f32 - margin.right as f32).max(0.0));
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
             add_contents(ui)
         })
 }
@@ -190,8 +194,20 @@ fn animated_t(ui: &Ui, id: egui::Id, target: f32, secs: f32) -> f32 {
 }
 
 /// Flat button with a smoothly animated background fill (~0.12 s) and no
-/// default hover stroke jump. Used inside the "About" modal.
+/// default hover stroke jump.
 fn flat_button(ui: &mut Ui, id: &str, text: RichText, theme: ThemePalette) -> egui::Response {
+    flat_button_sized(ui, id, text, theme, egui::Vec2::ZERO)
+}
+
+/// Same animated flat button, constrained to `size` (used for compact inline
+/// actions such as Paste / Clear and monitor Refresh).
+fn flat_button_sized(
+    ui: &mut Ui,
+    id: &str,
+    text: RichText,
+    theme: ThemePalette,
+    size: egui::Vec2,
+) -> egui::Response {
     let base = ui.id().with(id);
     let hover_id = base.with("hover");
     let active_id = base.with("active");
@@ -210,13 +226,182 @@ fn flat_button(ui: &mut Ui, id: &str, text: RichText, theme: ThemePalette) -> eg
         egui::Button::new(text)
             .fill(fill)
             .stroke(egui::Stroke::NONE)
-            .corner_radius(6.0),
+            .corner_radius(6.0)
+            .min_size(size),
     );
     ui.ctx().data_mut(|data| {
         data.insert_temp(hover_id, response.hovered());
         data.insert_temp(active_id, response.is_pointer_button_down_on());
     });
     response
+}
+
+/// Read UTF-16 text from the Windows clipboard using `GetClipboardData(CF_UNICODETEXT)`.
+#[cfg(windows)]
+fn read_clipboard_text() -> String {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_UNITS: usize = 4096;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return String::new();
+        }
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            CloseClipboard();
+            return String::new();
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            CloseClipboard();
+            return String::new();
+        }
+        let mut len = 0usize;
+        while len < MAX_UNITS && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+        GlobalUnlock(handle);
+        CloseClipboard();
+        text
+    }
+}
+
+#[cfg(not(windows))]
+fn read_clipboard_text() -> String {
+    String::new()
+}
+
+/// Category header with a subtle divider for the vertical Settings list.
+fn settings_section_header(ui: &mut Ui, title: &str, theme: ThemePalette) {
+    ui.add_space(4.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).size(13.0).strong().color(theme.accent));
+    ui.add_space(4.0);
+}
+
+/// Uniform two-column settings row: label on the left, control on the right.
+/// Both columns are derived from `ui.available_width()` so the control always
+/// ends flush with the card's inner right margin (never clipped).
+fn settings_row<R>(
+    ui: &mut Ui,
+    label: &str,
+    theme: ThemePalette,
+    add_control: impl FnOnce(&mut Ui) -> R,
+) -> Option<R> {
+    let total = ui.available_width();
+    let gap = 8.0;
+    let left_w = (total * 0.44)
+        .clamp(110.0, 220.0)
+        .min((total - gap - 90.0).max(90.0));
+    let right_w = (total - left_w - gap).max(60.0);
+    let mut result = None;
+    ui.push_id(("settings_row", label), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+            ui.set_max_width(total);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_w, 20.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(RichText::new(label).size(12.5).color(theme.text));
+                },
+            );
+            ui.add_space(gap);
+            result = Some(
+                ui.allocate_ui_with_layout(
+                    egui::vec2(right_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_max_width(right_w);
+                        add_control(ui)
+                    },
+                )
+                .inner,
+            );
+        });
+    });
+    result
+}
+
+/// Uniform segmented choice button used by the paired toggles (Frame rate,
+/// Screen side, Language). Both the picked and the unpicked option share the
+/// same `width`/height/padding so every option clearly reads as a clickable
+/// button: the picked one uses the accent fill, the unpicked one a subtle
+/// elevated surface fill that highlights on hover.
+fn choice_button(
+    ui: &mut Ui,
+    label: &str,
+    selected: bool,
+    width: f32,
+    theme: ThemePalette,
+) -> egui::Response {
+    let text = RichText::new(label)
+        .size(12.0)
+        .color(if selected { theme.accent_text } else { theme.text });
+    let button = if selected {
+        egui::Button::new(text)
+            .fill(theme.accent)
+            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+    } else {
+        egui::Button::new(text)
+            .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+    };
+    ui.add(button.corner_radius(6.0).min_size(egui::vec2(width, 26.0)))
+}
+
+/// Lays out a two-option segmented toggle across the full available width,
+/// using `choice_button` for both options so widths always match.
+fn choice_pair(
+    ui: &mut Ui,
+    id: &str,
+    left: (&str, bool),
+    right: (&str, bool),
+    theme: ThemePalette,
+) -> (bool, bool) {
+    let mut left_clicked = false;
+    let mut right_clicked = false;
+    let total = ui.available_width();
+    let gap = 6.0;
+    let width = ((total - gap) * 0.5).max(40.0);
+    ui.push_id(id, |ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+        ui.horizontal(|ui| {
+            left_clicked = choice_button(ui, left.0, left.1, width, theme).clicked();
+            right_clicked = choice_button(ui, right.0, right.1, width, theme).clicked();
+        });
+    });
+    (left_clicked, right_clicked)
+}
+
+fn settings_checkbox(ui: &mut Ui, value: &mut bool, label: &str, theme: ThemePalette) -> bool {
+    ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text))
+        .changed()
+}
+
+fn settings_color_row(ui: &mut Ui, label: &str, value: &mut String, theme: ThemePalette) {
+    let _ = settings_row(ui, label, theme, |ui| {
+        let mut rgb = hex_to_srgb(value);
+        ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+        let changed = ui
+            .push_id(("settings_color", label), |ui| ui.color_edit_button_srgb(&mut rgb))
+            .inner
+            .changed();
+        if changed {
+            *value = srgb_to_hex(rgb);
+        }
+        ui.label(
+            RichText::new(value.clone())
+                .size(12.0)
+                .monospace()
+                .color(theme.muted),
+        );
+    });
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1385,9 +1570,12 @@ impl ControlUi {
             .frame(
                 egui::Frame::default()
                     .fill(ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name)).window_bg)
-                    .inner_margin(egui::Margin::symmetric(14, 12)),
+                    .inner_margin(egui::Margin::symmetric(12, 12)),
             )
-            .show(ctx, |ui| self.render(ui, handle, language));
+            .show(ctx, |ui| {
+                ui.set_max_width(ui.available_width());
+                self.render(ui, handle, language)
+            });
     }
 
     fn render(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang) {
@@ -1439,29 +1627,15 @@ impl ControlUi {
             .fill(theme.window_bg)
             .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
             .corner_radius(10.0)
-            .inner_margin(egui::Margin::symmetric(14, 10))
+            .inner_margin(egui::Margin::symmetric(12, 10))
             .show(ui, |ui| {
-                ui.set_min_width((header_width - 28.0).max(0.0));
+                ui.set_min_width((header_width - 24.0).max(0.0));
+                ui.set_max_width((header_width - 24.0).max(0.0));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            RichText::new(tr(language, "app_title"))
-                                .size(17.0)
-                                .strong()
-                                .color(theme.text),
-                        );
-                        ui.label(
-                            RichText::new(format!(
-                                "v{} \u{2022} {}",
-                                env!("CARGO_PKG_VERSION"),
-                                tr(language, "developer")
-                            ))
-                            .size(11.0)
-                            .color(theme.muted),
-                        );
-                    });
+                    // Right-anchored controls are laid out first so they always
+                    // get their full width; the title is then wrapped inside the
+                    // space that is left, so the two can never overlap.
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         egui::Frame::default()
                             .fill(status_bg)
@@ -1499,6 +1673,34 @@ impl ControlUi {
                             self.draft.app.theme_name = theme::theme_name_for(next_dark).to_owned();
                             theme::apply_theme(handle, next_dark);
                         }
+                        // Fill the rest of this row leftwards with the title block.
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.set_max_width(ui.available_width());
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(tr(language, "app_title"))
+                                            .size(17.0)
+                                            .strong()
+                                            .color(theme.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "v{} \u{2022} {}",
+                                            env!("CARGO_PKG_VERSION"),
+                                            tr(language, "developer")
+                                        ))
+                                        .size(11.0)
+                                        .color(theme.muted),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        });
                     });
                 });
             });
@@ -1522,6 +1724,7 @@ impl ControlUi {
             .inner_margin(egui::Margin::symmetric(4, 3))
             .show(ui, |ui| {
                 ui.set_min_width((tabs_width - 8.0).max(0.0));
+                ui.set_max_width((tabs_width - 8.0).max(0.0));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
@@ -1549,22 +1752,44 @@ impl ControlUi {
             });
         ui.add_space(10.0);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            elevated_card(ui, theme, |ui| match self.tab {
-                Tab::Connection => self.connection_tab(ui, handle, language, theme),
-                Tab::Links => self.links_tab(ui, handle, language, theme),
-                Tab::Logs => self.logs_tab(ui, handle, language, theme),
-                Tab::Settings => self.settings_tab(ui, handle, language, theme),
-                Tab::Statistics => self.stats_tab(ui, handle, language, theme),
-                Tab::Alerts => self.alerts_tab(ui, handle, language, theme),
-                Tab::Filters => self.filters_tab(ui, handle, language, theme),
-            });
-            ui.add_space(6.0);
+        // Reserve room for the transient status line *before* the scroll area
+        // so its fixed height never squeezes the text off the bottom edge.
+        let status_line = self.status.as_ref().and_then(|(text, when)| {
+            (when.elapsed() < Duration::from_secs(5)).then(|| text.clone())
         });
-        if let Some((text, when)) = &self.status {
-            if when.elapsed() < Duration::from_secs(5) {
-                ui.label(RichText::new(text.clone()).color(theme.ok_fg));
-            }
+        let status_height = if status_line.is_some() { 30.0 } else { 0.0 };
+        let scroll_height = (ui.available_height() - status_height).max(0.0);
+        let content_width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(content_width, scroll_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_max_width(content_width);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        elevated_card(ui, theme, |ui| match self.tab {
+                            Tab::Connection => self.connection_tab(ui, handle, language, theme),
+                            Tab::Links => self.links_tab(ui, handle, language, theme),
+                            Tab::Logs => self.logs_tab(ui, handle, language, theme),
+                            Tab::Settings => self.settings_tab(ui, handle, language, theme),
+                            Tab::Statistics => self.stats_tab(ui, handle, language, theme),
+                            Tab::Alerts => self.alerts_tab(ui, handle, language, theme),
+                            Tab::Filters => self.filters_tab(ui, handle, language, theme),
+                        });
+                        ui.add_space(6.0);
+                    });
+            },
+        );
+        if let Some(text) = status_line {
+            // Bottom padding keeps the text fully inside the panel edge.
+            ui.add_space(4.0);
+            ui.scope(|ui| {
+                ui.set_width(content_width);
+                ui.label(RichText::new(text).color(theme.ok_fg));
+            });
+            ui.add_space(10.0);
         }
     }
 
@@ -1610,18 +1835,53 @@ impl ControlUi {
         ui.add_space(8.0);
 
         let mut connect_on_enter = false;
+        let mut paste_clicked = false;
+        let mut clear_clicked = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
+            ui.set_max_width(ui.available_width());
             ui.label(tr(language, "channel_label"));
-            let channel_edit = ui.add(
-                egui::TextEdit::singleline(&mut self.channel)
-                    .desired_width(ui.available_width().max(160.0)),
+            let avail = ui.available_width();
+            let btn_w = 64.0_f32.min(avail * 0.24);
+            let edit_w = (avail - 2.0 * btn_w - 12.0).max(120.0);
+            let channel_edit = ui.add_sized(
+                egui::vec2(edit_w, 22.0),
+                egui::TextEdit::singleline(&mut self.channel),
             );
             if channel_edit.changed() {
                 self.channel = sanitize_channel_input(&self.channel);
             }
             connect_on_enter =
                 channel_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let paste = flat_button_sized(
+                ui,
+                "channel_paste",
+                RichText::new(tr(language, "paste")).size(11.5).color(theme.link),
+                theme,
+                egui::vec2(btn_w, 22.0),
+            );
+            if paste.clicked() {
+                paste_clicked = true;
+            }
+            let clear = flat_button_sized(
+                ui,
+                "channel_clear",
+                RichText::new(tr(language, "clear")).size(11.5).color(theme.muted),
+                theme,
+                egui::vec2(btn_w, 22.0),
+            );
+            if clear.clicked() {
+                clear_clicked = true;
+            }
         });
+        if paste_clicked {
+            // Trim, strip twitch.tv URLs, and keep only a valid channel name.
+            self.channel = sanitize_channel_input(&read_clipboard_text());
+        }
+        if clear_clicked {
+            self.channel.clear();
+        }
 
         // Symmetrical 2-column grid for the two paired actions, plus full-width
         // rows below (Clear overlay / Exit), so nothing looks ragged and there
@@ -1990,265 +2250,383 @@ impl ControlUi {
         });
     }
 
+    fn apply_theme_choice(&mut self, handle: &AppHandle, name: &str) {
+        let dark = theme::load_theme(name).dark;
+        self.draft.app.dark_theme = dark;
+        self.draft.app.theme_name = name.to_owned();
+        if name.eq_ignore_ascii_case("dark") || name.eq_ignore_ascii_case("light") {
+            theme::apply_theme(handle, dark);
+        } else {
+            #[cfg(windows)]
+            crate::tray::apply_windows_theme(dark);
+            theme::force_refresh_viewports(handle);
+        }
+    }
+
     fn settings_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
+        ui.set_max_width(ui.available_width());
         ui.heading(tr(language, "settings_title"));
-        ui.label(tr(language, "settings_hint"));
-        ui.separator();
+        ui.label(RichText::new(tr(language, "settings_hint")).size(11.5).color(theme.muted));
+        ui.add_space(2.0);
         self.update_check_ui(ui, handle, language, theme);
-        ui.separator();
-        // Theme selection from ./themes/*.json (also applied to overlay cards & Win32 tray menu).
-        ui.horizontal(|ui| {
-            ui.label(tr(language, "theme"));
-            let changed_dark = ui
-                .selectable_value(&mut self.draft.app.dark_theme, true, tr(language, "theme_dark"))
-                .changed();
-            let changed_light = ui
-                .selectable_value(&mut self.draft.app.dark_theme, false, tr(language, "theme_light"))
-                .changed();
-            if changed_dark || changed_light {
-                let dark = self.draft.app.dark_theme;
-                self.draft.app.theme_name = theme::theme_name_for(dark).to_owned();
-                theme::apply_theme(handle, dark);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(tr(language, "theme_file"));
+
+        // ---- Appearance -------------------------------------------------
+        settings_section_header(ui, tr(language, "appearance"), theme);
+
+        // Single theme ComboBox: Dark / Light / any custom ./themes/*.json file.
+        let picked_theme = settings_row(ui, tr(language, "settings_theme"), theme, |ui| {
+            let current = self.draft.app.theme_name.clone();
             let mut names = theme::list_theme_names();
-            if !names.iter().any(|n| n.eq_ignore_ascii_case(&self.draft.app.theme_name)) {
-                names.push(self.draft.app.theme_name.clone());
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&current)) {
+                names.push(current.clone());
                 names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
             }
-            let selected = self.draft.app.theme_name.clone();
-            egui::ComboBox::from_id_salt("theme_file_combo")
-                .selected_text(selected.clone())
+            let label_for = |name: &str| -> String {
+                if name.eq_ignore_ascii_case("dark") {
+                    tr(language, "theme_dark").to_owned()
+                } else if name.eq_ignore_ascii_case("light") {
+                    tr(language, "theme_light").to_owned()
+                } else {
+                    name.to_owned()
+                }
+            };
+            let mut picked: Option<String> = None;
+            egui::ComboBox::from_id_salt("settings_theme_combo")
+                .width(ui.available_width())
+                .selected_text(label_for(&current))
                 .show_ui(ui, |ui| {
-                    for name in names {
-                        let label = name.clone();
-                        if ui.selectable_value(&mut self.draft.app.theme_name, name.clone(), label).clicked() {
-                            // Keep dark_theme roughly in sync for tray/menu heuristics,
-                            // and refresh both viewports so the new file applies instantly.
-                            let loaded = theme::load_theme(&name);
-                            self.draft.app.dark_theme = loaded.dark;
-                            #[cfg(windows)]
-                            crate::tray::apply_windows_theme(self.draft.app.dark_theme);
-                            theme::force_refresh_viewports(handle);
+                    for name in &names {
+                        if ui
+                            .selectable_label(current.eq_ignore_ascii_case(name), label_for(name))
+                            .clicked()
+                        {
+                            picked = Some(name.clone());
                         }
                     }
                 });
-        });
-        ui.separator();
+            picked
+        })
+        .flatten();
+        if let Some(name) = picked_theme {
+            self.apply_theme_choice(handle, &name);
+        }
 
-        // Selectable entry/exit animation style for incoming/outgoing messages.
-        ui.horizontal_wrapped(|ui| {
-            ui.label(tr(language, "animation_mode"));
-            for (mode, label) in [
-                (AnimationMode::SlideFade, tr(language, "anim_slide_fade")),
-                (AnimationMode::PopScale, tr(language, "anim_pop_scale")),
-                (AnimationMode::FadeOnly, tr(language, "anim_fade_only")),
-                (AnimationMode::None, tr(language, "anim_none")),
-            ] {
-                ui.selectable_value(&mut self.draft.app.animation_mode, mode, label);
-            }
-        });
-        ui.separator();
-
-        // Cap overlay/emote repaints at 30 FPS by default to cut CPU/GPU load.
-        ui.horizontal(|ui| {
-            ui.label(tr(language, "fps_30"));
-            ui.selectable_value(&mut self.draft.overlay.fps_30, true, "30 FPS");
-            ui.selectable_value(&mut self.draft.overlay.fps_30, false, "60 FPS");
-        });
-        ui.checkbox(
-            &mut self.draft.overlay.high_quality_emotes,
-            tr(language, "high_quality_emotes"),
-        );
-        ui.separator();
-
-        ui.collapsing(tr(language, "position"), |ui| {
-            let _ = integer_field(ui, &tr(language, "x").to_owned(), &mut self.draft.overlay.x);
-            let _ = integer_field(ui, &tr(language, "y").to_owned(), &mut self.draft.overlay.y);
-            if integer_field(ui, &tr(language, "width").to_owned(), &mut self.draft.overlay.width) {
-                self.geometry_slider_changed = true;
-            }
-            if integer_field(ui, &tr(language, "height").to_owned(), &mut self.draft.overlay.height) {
-                self.geometry_slider_changed = true;
-            }
-            ui.add_space(6.0);
-            let mut overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
-            if ui.checkbox(&mut overlay_visible, tr(language, "show_overlay")).changed() {
-                handle.overlay_visible.store(overlay_visible, Ordering::Relaxed);
-                self.draft.overlay.overlay_visible = overlay_visible;
-            }
-            let mut click_through = handle.click_through.load(Ordering::Relaxed);
-            if ui
-                .checkbox(&mut click_through, tr(language, "click_through"))
-                .changed()
-            {
-                handle.click_through.store(click_through, Ordering::Relaxed);
-                self.draft.overlay.click_through = click_through;
-            }
-            if ui
-                .checkbox(
-                    &mut self.draft.overlay.overlay_unlocked,
-                    tr(language, "overlay_unlock_control"),
-                )
-                .changed()
-            {
-                let unlocked = self.draft.overlay.overlay_unlocked;
-                crate::tray::set_overlay_unlocked(unlocked);
-                {
-                    let mut state = handle.state();
-                    state.overlay.overlay_unlocked = unlocked;
-                }
-                ui.ctx().request_repaint_of(ViewportId::ROOT);
-                ui.ctx().request_repaint();
-            }
-            ui.label(RichText::new(tr(language, "click_through_hint")).small().color(theme.muted));
-        });
-        ui.collapsing(tr(language, "appearance"), |ui| {
-            ui.add(
-                egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0)
-                    .text(tr(language, "opacity")),
-            );
-            if ui
-                .add(
-                    egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50)
-                        .text(tr(language, "overlay_scale")),
-                )
-                .changed()
-            {
-                self.geometry_slider_changed = true;
-                ui.ctx().request_repaint_of(ViewportId::ROOT);
-            }
-            ui.horizontal(|ui| {
-                ui.label(tr(language, "overlay_side"));
-                ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Left, tr(language, "side_left"));
-                ui.selectable_value(&mut self.draft.overlay.overlay_side, OverlaySide::Right, tr(language, "side_right"));
-                ui.separator();
-                ui.label(tr(language, "monitor"));
-                // Cached physical-monitor scan, primary first ("Monitor 1").
-                let monitors = crate::win32::monitors();
-                let selected_index = self.draft.overlay.monitor_index;
-                let monitor_label = |index: usize, resolution: &str| {
-                    format!("{} {} ({})", tr(language, "monitor"), index, resolution)
-                };
-                let selected_text = if selected_index == 0 {
-                    tr(language, "monitor_primary").to_owned()
-                } else {
-                    monitors
-                        .iter()
-                        .find(|monitor| monitor.index == selected_index)
-                        .map(|monitor| monitor_label(monitor.index, &monitor.resolution()))
-                        .unwrap_or_else(|| tr(language, "monitor_primary").to_owned())
-                };
-                let mut picked: Option<usize> = None;
-                egui::ComboBox::from_id_salt("overlay_monitor_combo")
-                    .selected_text(selected_text)
+        // Single message-animation ComboBox.
+        let animation_key = match self.draft.app.animation_mode {
+            AnimationMode::SlideFade => "anim_slide_fade",
+            AnimationMode::PopScale => "anim_pop_scale",
+            AnimationMode::FadeOnly => "anim_fade_only",
+            AnimationMode::None => "anim_none",
+        };
+        let picked_anim = settings_row(
+            ui,
+            tr(language, "settings_animation"),
+            theme,
+            |ui| {
+                let mut picked: Option<AnimationMode> = None;
+                egui::ComboBox::from_id_salt("settings_anim_combo")
+                    .width(ui.available_width())
+                    .selected_text(tr(language, animation_key))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_value(
-                                &mut self.draft.overlay.monitor_index,
-                                0,
-                                tr(language, "monitor_primary"),
-                            )
-                            .changed()
-                        {
-                            picked = Some(0);
-                        }
-                        for monitor in &monitors {
-                            let label = monitor_label(monitor.index, &monitor.resolution());
-                            let response = ui
-                                .selectable_value(
-                                    &mut self.draft.overlay.monitor_index,
-                                    monitor.index,
-                                    label,
-                                )
-                                .on_hover_text(&monitor.device);
-                            if response.changed() {
-                                picked = Some(monitor.index);
+                        for (mode, key) in [
+                            (AnimationMode::SlideFade, "anim_slide_fade"),
+                            (AnimationMode::PopScale, "anim_pop_scale"),
+                            (AnimationMode::FadeOnly, "anim_fade_only"),
+                            (AnimationMode::None, "anim_none"),
+                        ] {
+                            if ui
+                                .selectable_label(self.draft.app.animation_mode == mode, tr(language, key))
+                                .clicked()
+                            {
+                                picked = Some(mode);
                             }
                         }
                     });
-                // Compact re-scan for plug/unplug events; a vanished monitor
-                // silently falls back to Primary / Auto.
-                if ui.button(tr(language, "refresh")).clicked() {
-                    let fresh = crate::win32::refresh_monitors();
-                    if self.draft.overlay.monitor_index != 0
-                        && !fresh
-                            .iter()
-                            .any(|monitor| monitor.index == self.draft.overlay.monitor_index)
-                    {
-                        self.draft.overlay.monitor_index = 0;
-                    }
-                    picked = Some(self.draft.overlay.monitor_index);
-                }
-                if let Some(index) = picked {
-                    self.draft.overlay.monitor_index = index;
-                    // Keep the shared state in sync right away so the next
-                    // `apply_geometry` pass agrees with the command sent below
-                    // (no one-frame bounce back to the previous monitor).
-                    if let Ok(mut state) = handle.state.lock() {
-                        state.overlay.monitor_index = index;
-                    }
-                    // Move/resize the overlay onto the freshly chosen monitor right
-                    // away (when it is currently on screen).
-                    if handle.overlay_visible.load(Ordering::Relaxed) {
-                        apply_overlay_geometry_now(ui.ctx(), &self.draft.overlay);
-                    }
-                }
-            });
-            ui.add(
-                egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72)
-                    .text(tr(language, "font_size")),
-            );
-            ui.add(
-                egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500)
-                    .text(tr(language, "max_messages")),
-            );
-            ui.add(
-                egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48)
-                    .text(tr(language, "emote_size")),
-            );
-            ui.checkbox(
-                &mut self.draft.overlay.animate_emotes,
-                tr(language, "animate_emotes"),
-            );
-            ui.checkbox(
-                &mut self.draft.overlay.card_side_gradient,
-                tr(language, "card_side_gradient"),
-            );
-            ui.checkbox(
-                &mut self.draft.overlay.safe_emote_fallback,
-                tr(language, "safe_emote_fallback"),
-            );
-            color_field(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color);
-            color_field(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color);
-            color_field(
+                picked
+            },
+        )
+        .flatten();
+        if let Some(mode) = picked_anim {
+            self.draft.app.animation_mode = mode;
+        }
+
+        // Frame rate segmented toggle.
+        let _ = settings_row(ui, tr(language, "frame_rate"), theme, |ui| {
+            let fps_30 = self.draft.overlay.fps_30;
+            let (pick_30, pick_60) = choice_pair(
                 ui,
-                tr(language, "translation_color"),
-                &mut self.draft.overlay.translation_color,
+                "settings_frame_rate_toggle",
+                ("30 FPS", fps_30),
+                ("60 FPS", !fps_30),
+                theme,
             );
-            ui.checkbox(
-                &mut self.draft.overlay.bg_enabled,
-                tr(language, "show_bg"),
-            );
-            ui.checkbox(
-                &mut self.draft.overlay.show_timestamps,
-                tr(language, "show_timestamps"),
-            );
+            if pick_30 {
+                self.draft.overlay.fps_30 = true;
+            }
+            if pick_60 {
+                self.draft.overlay.fps_30 = false;
+            }
         });
-        ui.collapsing(tr(language, "language_section"), |ui| {
-            ui.selectable_value(&mut self.draft.app.language, "en".to_owned(), tr(language, "lang_en"));
-            ui.selectable_value(&mut self.draft.app.language, "ru".to_owned(), tr(language, "lang_ru"));
-            ui.checkbox(&mut self.draft.app.show_events, tr(language, "show_events"));
-            ui.checkbox(&mut self.draft.app.censor_enabled, tr(language, "censor"));
-            ui.checkbox(&mut self.draft.app.auto_translate, tr(language, "auto_translate"));
-            ui.checkbox(&mut self.draft.overlay.viewer_media_enabled, tr(language, "viewer_media"));
-            ui.checkbox(&mut self.draft.overlay.twitch_builtin_gifs, tr(language, "twitch_builtin_gifs"));
+
+        // Uniform sliders: label left, slider + numeric value right, within right edge.
+        let _ = settings_row(ui, tr(language, "backdrop_opacity"), theme, |ui| {
+            ui.add(egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0));
         });
+        let scale_changed = settings_row(ui, tr(language, "overlay_scale"), theme, |ui| {
+            ui.add(egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50))
+                .changed()
+        })
+        .unwrap_or(false);
+        if scale_changed {
+            self.geometry_slider_changed = true;
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+        let _ = settings_row(ui, tr(language, "font_size"), theme, |ui| {
+            ui.add(egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72));
+        });
+        let _ = settings_row(ui, tr(language, "max_messages"), theme, |ui| {
+            ui.add(egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500));
+        });
+        let _ = settings_row(ui, tr(language, "emote_size"), theme, |ui| {
+            ui.add(egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48));
+        });
+
+        // ---- Window & Monitor -------------------------------------------
+        settings_section_header(ui, tr(language, "window_monitor_section"), theme);
+
+        let mut overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
+        if settings_checkbox(ui, &mut overlay_visible, tr(language, "show_overlay"), theme) {
+            handle.overlay_visible.store(overlay_visible, Ordering::Relaxed);
+            self.draft.overlay.overlay_visible = overlay_visible;
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+        }
+        if settings_checkbox(
+            ui,
+            &mut self.draft.overlay.overlay_unlocked,
+            tr(language, "overlay_unlock_control"),
+            theme,
+        ) {
+            let unlocked = self.draft.overlay.overlay_unlocked;
+            // Unlocking enables mouse interaction; locking restores click-through.
+            let click_through = !unlocked;
+            self.draft.overlay.click_through = click_through;
+            handle.click_through.store(click_through, Ordering::Relaxed);
+            crate::tray::set_overlay_unlocked(unlocked);
+            if let Ok(mut state) = handle.state.lock() {
+                state.overlay.overlay_unlocked = unlocked;
+                state.overlay.click_through = click_through;
+            }
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+            ui.ctx().request_repaint();
+        }
+
+        let _ = settings_row(ui, tr(language, "overlay_side"), theme, |ui| {
+            let mut side = self.draft.overlay.overlay_side;
+            let (pick_left, pick_right) = choice_pair(
+                ui,
+                "settings_overlay_side_toggle",
+                (tr(language, "side_left"), side == OverlaySide::Left),
+                (tr(language, "side_right"), side == OverlaySide::Right),
+                theme,
+            );
+            if pick_left {
+                side = OverlaySide::Left;
+            }
+            if pick_right {
+                side = OverlaySide::Right;
+            }
+            self.draft.overlay.overlay_side = side;
+        });
+
+        let picked_monitor = settings_row(ui, tr(language, "monitor"), theme, |ui| {
+            let total = ui.available_width();
+            let gap = 6.0;
+            let refresh_w = (total * 0.28)
+                .clamp(58.0, 90.0)
+                .min((total - gap - 60.0).max(48.0));
+            let combo_w = (total - gap - refresh_w).max(60.0);
+            // Cached physical-monitor scan, primary first ("Monitor 1").
+            let monitors = crate::win32::monitors();
+            let selected_index = self.draft.overlay.monitor_index;
+            let monitor_label = |index: usize, resolution: &str| {
+                format!("{} {} ({})", tr(language, "monitor"), index, resolution)
+            };
+            let selected_text = if selected_index == 0 {
+                tr(language, "monitor_primary").to_owned()
+            } else {
+                monitors
+                    .iter()
+                    .find(|monitor| monitor.index == selected_index)
+                    .map(|monitor| monitor_label(monitor.index, &monitor.resolution()))
+                    .unwrap_or_else(|| tr(language, "monitor_primary").to_owned())
+            };
+            let mut picked: Option<usize> = None;
+            ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+            ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
+            egui::ComboBox::from_id_salt("overlay_monitor_combo")
+                .width(combo_w)
+                .selected_text(selected_text)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut self.draft.overlay.monitor_index,
+                            0,
+                            tr(language, "monitor_primary"),
+                        )
+                        .changed()
+                    {
+                        picked = Some(0);
+                    }
+                    for monitor in &monitors {
+                        let label = monitor_label(monitor.index, &monitor.resolution());
+                        let response = ui
+                            .selectable_value(
+                                &mut self.draft.overlay.monitor_index,
+                                monitor.index,
+                                label,
+                            )
+                            .on_hover_text(&monitor.device);
+                        if response.changed() {
+                            picked = Some(monitor.index);
+                        }
+                    }
+                });
+            // Compact re-scan for plug/unplug events; the button width is
+            // proportional to the right column so it never clips.
+            let refresh_text = if refresh_w >= 84.0 {
+                format!("\u{21BB} {}", tr(language, "refresh"))
+            } else {
+                "\u{21BB}".to_owned()
+            };
+            if flat_button_sized(
+                ui,
+                "overlay_monitor_refresh",
+                RichText::new(refresh_text).size(11.5).color(theme.link),
+                theme,
+                egui::vec2(refresh_w, 22.0),
+            )
+            .clicked()
+            {
+                let fresh = crate::win32::refresh_monitors();
+                let mut index = self.draft.overlay.monitor_index;
+                if index != 0 && !fresh.iter().any(|monitor| monitor.index == index) {
+                    index = 0;
+                }
+                picked = Some(index);
+            }
+            picked
+        })
+        .flatten();
+        if let Some(index) = picked_monitor {
+            self.draft.overlay.monitor_index = index;
+            if let Ok(mut state) = handle.state.lock() {
+                state.overlay.monitor_index = index;
+            }
+            if handle.overlay_visible.load(Ordering::Relaxed) {
+                apply_overlay_geometry_now(ui.ctx(), &self.draft.overlay);
+            }
+        }
+
+        // ---- Chat & Emotes ----------------------------------------------
+        settings_section_header(ui, tr(language, "chat_emotes_section"), theme);
+        let _ = settings_checkbox(ui, &mut self.draft.overlay.bg_enabled, tr(language, "show_bg"), theme);
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.high_quality_emotes,
+            tr(language, "high_quality_emotes"),
+            theme,
+        );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.animate_emotes,
+            tr(language, "animate_emotes"),
+            theme,
+        );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.twitch_builtin_gifs,
+            tr(language, "twitch_builtin_gifs"),
+            theme,
+        );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.card_side_gradient,
+            tr(language, "card_side_gradient"),
+            theme,
+        );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.safe_emote_fallback,
+            tr(language, "safe_emote_fallback"),
+            theme,
+        );
+        // Other chat toggles, kept clean without subtitles.
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.show_timestamps,
+            tr(language, "show_timestamps"),
+            theme,
+        );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.viewer_media_enabled,
+            tr(language, "viewer_media"),
+            theme,
+        );
+        let _ = settings_checkbox(ui, &mut self.draft.app.show_events, tr(language, "show_events"), theme);
+        let _ = settings_checkbox(ui, &mut self.draft.app.censor_enabled, tr(language, "censor"), theme);
+        let _ = settings_checkbox(ui, &mut self.draft.app.auto_translate, tr(language, "auto_translate"), theme);
+
+        // ---- Colors -----------------------------------------------------
+        settings_section_header(ui, tr(language, "colors_section"), theme);
+        settings_color_row(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color, theme);
+        settings_color_row(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color, theme);
+        settings_color_row(
+            ui,
+            tr(language, "translation_color"),
+            &mut self.draft.overlay.translation_color,
+            theme,
+        );
+
+        // ---- Language ---------------------------------------------------
+        settings_section_header(ui, tr(language, "language_section"), theme);
+        let lang_is_ru = self.draft.app.language != "en";
+        let (pick_ru, pick_en) = choice_pair(
+            ui,
+            "settings_language_toggle",
+            (tr(language, "lang_ru"), lang_is_ru),
+            (tr(language, "lang_en"), !lang_is_ru),
+            theme,
+        );
+        if pick_ru {
+            self.draft.app.language = "ru".to_owned();
+        }
+        if pick_en {
+            self.draft.app.language = "en".to_owned();
+        }
+
+        // ---- Bottom actions: equal left/right alignment ------------------
+        ui.add_space(8.0);
         ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button(tr(language, "save")).clicked() {
+        ui.add_space(8.0);
+        ui.columns(2, |cols| {
+            let w0 = cols[0].available_width();
+            let w1 = cols[1].available_width();
+            let mut do_save = false;
+            let mut do_reset = false;
+            if cols[0]
+                .add_sized(egui::vec2(w0, 30.0), egui::Button::new(tr(language, "save")))
+                .clicked()
+            {
+                do_save = true;
+            }
+            if cols[1]
+                .add_sized(egui::vec2(w1, 30.0), egui::Button::new(tr(language, "reset")))
+                .clicked()
+            {
+                do_reset = true;
+            }
+            if do_save {
                 self.draft.overlay.clamp();
                 self.draft.app.clamp();
                 crate::config::save(OVERLAY_CONFIG_FILE, &self.draft.overlay);
@@ -2259,7 +2637,7 @@ impl ControlUi {
                 write_log(&handle.logs, Level::Info, "settings saved");
                 self.set_status(tr(language, "saved_status"));
             }
-            if ui.button(tr(language, "reset")).clicked() {
+            if do_reset {
                 self.draft.overlay = OverlayConfig::default();
                 write_log(&handle.logs, Level::Info, "overlay settings reset");
                 self.set_status(tr(language, "log_settings_reset"));
@@ -2620,20 +2998,14 @@ fn stat_row(ui: &mut Ui, label: &str, value: &str, theme: ThemePalette) {
     });
 }
 
-fn integer_field(ui: &mut Ui, label: &str, value: &mut i32) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(label);
-        ui.add(egui::DragValue::new(value).speed(1.0)).changed()
-    })
-    .inner
-}
-
 fn color_field(ui: &mut Ui, label: &str, value: &mut String) {
     let mut rgb = hex_to_srgb(value);
     ui.horizontal(|ui| {
-        if ui.color_edit_button_srgb(&mut rgb).changed() {
-            *value = srgb_to_hex(rgb);
-        }
+        ui.push_id(("color_field", label), |ui| {
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                *value = srgb_to_hex(rgb);
+            }
+        });
         ui.label(label);
         ui.label(RichText::new(value.clone()).monospace());
     });

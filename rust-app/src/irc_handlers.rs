@@ -4,8 +4,9 @@ use crate::irc_parse::IrcLine;
 use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemStyle, UiEvent};
 use crate::sanitize::{
     censor_profanity, format_duration, has_highlight, mention_names,
-    is_bot_message, is_user_ignored, parse_emotes_tag, process_chat_commands, sanitize_color,
-    sanitize_message, sanitize_username, valid_emote_id,
+    is_bot_message, is_invisible_tag_char, is_user_ignored, parse_emotes_tag,
+    process_chat_commands, sanitize_color, sanitize_message, sanitize_plain_segment,
+    sanitize_username, valid_emote_id,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -52,6 +53,60 @@ fn system(handle: &AppHandle, text: impl Into<String>, style: SystemStyle) {
         text: text.into(),
         style,
     });
+}
+
+/// Build the visible chat text and emote ranges aligned to it.
+///
+/// Twitch `emotes` ranges are resolved against the raw IRC text first (before
+/// stripping invisible anti-duplicate tag characters). Here we slice those
+/// ranges out *first* and only strip invisible characters from the remaining
+/// plain-text segments, so an emote such as `dearheSemaK\u{034F}rik` is
+/// replaced whole and never leaves trailing `"ik"` characters behind.
+fn assemble_chat_text(
+    raw: &str,
+    raw_emotes: &[(usize, usize, String)],
+) -> (String, Vec<(usize, usize, String)>) {
+    const LIMIT: usize = 500;
+    let raw_chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut out_emotes = Vec::with_capacity(raw_emotes.len());
+    let mut cursor = 0usize;
+
+    for (start, end, id) in raw_emotes {
+        let start = (*start).min(raw_chars.len());
+        let end = (*end).min(raw_chars.len());
+        if start < cursor || end <= start {
+            continue;
+        }
+        if start > cursor {
+            let segment: String = raw_chars[cursor..start].iter().collect();
+            out.push_str(&sanitize_plain_segment(&segment));
+        }
+        let clean_emote: String = raw_chars[start..end]
+            .iter()
+            .copied()
+            .filter(|c| !is_invisible_tag_char(*c))
+            .take(60)
+            .collect();
+        let emote_start = out.chars().count();
+        out.push_str(&clean_emote);
+        let emote_end = out.chars().count();
+        if emote_end > emote_start {
+            out_emotes.push((emote_start, emote_end, id.clone()));
+        }
+        cursor = end;
+    }
+    if cursor < raw_chars.len() {
+        let segment: String = raw_chars[cursor..].iter().collect();
+        out.push_str(&sanitize_plain_segment(&segment));
+    }
+    // Final length guard: keep ranges aligned with the truncated text.
+    let max = LIMIT * 2;
+    if out.chars().count() > max {
+        out = out.chars().take(max - 1).collect::<String>() + "\u{2026}";
+        out_emotes.retain(|(s, e, _)| *s < max - 1 && *e <= max - 1);
+    }
+    (out, out_emotes)
 }
 
 pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
@@ -122,14 +177,15 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let twitch_builtin_gifs = state.overlay.twitch_builtin_gifs;
 
     const MSG_LIMIT: usize = 500;
-    let mut text: String = line.trailing.chars().take(MSG_LIMIT * 2).collect();
+    let raw_text: String = line.trailing.chars().take(MSG_LIMIT * 2).collect();
     let emotes_raw = line.tag("emotes");
-    let mut emotes = if emotes_raw.is_empty() {
+    // Resolve ranges on the raw IRC text BEFORE stripping invisible tag chars.
+    let raw_emotes = if emotes_raw.is_empty() {
         Vec::new()
     } else {
-        parse_emotes_tag(emotes_raw, &text)
+        parse_emotes_tag(emotes_raw, &raw_text)
     };
-    text = sanitize_message(&text, !emotes.is_empty());
+    let (mut text, mut emotes) = assemble_chat_text(&raw_text, &raw_emotes);
     // 7TV channel emotes: match whole words not already covered by a Twitch emote.
     let seventv_map = state.seventv_emotes.clone();
     if !seventv_map.is_empty() {

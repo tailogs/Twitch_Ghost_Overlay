@@ -66,6 +66,27 @@ pub fn remove_forbidden_chars(text: &str) -> String {
     text.chars().filter(|c| !is_forbidden_char(*c)).collect()
 }
 
+/// Twitch's invisible anti-duplicate tag characters injected into chat messages
+/// (Unicode tag block, combining grapheme joiner, zero-width joiners, BOM).
+pub fn is_invisible_tag_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp, 0xE0000..=0xE007F | 0x034F | 0x200B..=0x200D | 0xFEFF)
+}
+
+/// Strip only Twitch's invisible anti-duplicate tag characters.
+pub fn strip_invisible_tag_chars(text: &str) -> String {
+    text.chars().filter(|c| !is_invisible_tag_char(*c)).collect()
+}
+
+/// Sanitise a plain-text segment between emote tokens without trimming visible
+/// characters, so adjacent emote ranges stay aligned with the resulting text.
+pub fn sanitize_plain_segment(text: &str) -> String {
+    let cleaned: String = text.chars().filter(|c| !is_forbidden_char(*c)).collect();
+    let masked = mask_links(&cleaned);
+    let collapsed = collapse_repeats(&masked);
+    truncate_words(&collapsed)
+}
+
 pub fn sanitize_username(username: &str) -> String {
     let clean: String = username
         .chars()
@@ -347,20 +368,43 @@ fn byte_to_char_index(message: &str) -> Vec<usize> {
     map
 }
 
-/// Parse the IRC `emotes` tag into (start, end_exclusive, id) triples.
+/// Parse the IRC `emotes` tag into (start, end_exclusive, id) triples aligned
+/// to the **raw** IRC message text `message`.
 ///
-/// Twitch reports positions as UTF-8 byte offsets of the original message, so
-/// we convert them to Unicode scalar value (char) indices here. Downstream code
-/// slices the message with `chars()`, so storing char indices keeps Cyrillic
-/// and other multi-byte text intact (previously byte offsets were treated as
-/// char indices, corrupting short words like `\u{434}\u{430}` into garbage).
+/// Twitch reports `<start>-<end>` as UTF-8 byte offsets (with `<end>` strictly
+/// inclusive) computed on the message *before* injecting invisible
+/// anti-duplicate tag characters (`U+E0000..=U+E007F`, `U+034F`,
+/// `U+200B..=U+200D`, `U+FEFF`). We therefore map the inclusive range onto the
+/// visible-character stream of `message`, then expand it back to raw char
+/// indices so any invisible characters embedded inside an emote token are
+/// consumed together with the emote (`dearheSemaK\u{034F}rik` becomes one
+/// emote, never leaving trailing `ik` text). Invisible characters are stripped
+/// only from the remaining plain-text segments afterwards.
 pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)> {
     if raw.is_empty() {
         return Vec::new();
     }
-    let byte_to_char = byte_to_char_index(message);
-    let byte_len = message.len();
-    let msg_len = message.chars().count();
+    let clean = strip_invisible_tag_chars(message);
+    let byte_to_char = byte_to_char_index(&clean);
+    let clean_len = clean.chars().count();
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    // Map each visible (non-tag) char index in `clean` to its char index in `message`.
+    let mut clean_to_raw = vec![0usize; clean_len + 1];
+    let mut clean_idx = 0usize;
+    let raw_len = message.chars().count();
+    for (raw_idx, ch) in message.chars().enumerate() {
+        if is_invisible_tag_char(ch) {
+            continue;
+        }
+        if clean_idx <= clean_len {
+            clean_to_raw[clean_idx] = raw_idx;
+        }
+        clean_idx = (clean_idx + 1).min(clean_len);
+    }
+    clean_to_raw[clean_len] = raw_len;
+
     let mut result = Vec::new();
     for block in raw.split('/') {
         let Some((id, positions)) = block.split_once(':') else { continue };
@@ -371,13 +415,21 @@ pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)>
             let Some((start_s, end_s)) = pos.split_once('-') else { continue };
             let Ok(start_byte) = start_s.trim().parse::<usize>() else { continue };
             let Ok(end_inclusive_byte) = end_s.trim().parse::<usize>() else { continue };
-            if start_byte >= byte_len {
+            if start_byte >= clean.len() || end_inclusive_byte < start_byte {
                 continue;
             }
-            let end_byte_exclusive = end_inclusive_byte.saturating_add(1).min(byte_len);
-            let start = byte_to_char[start_byte];
-            let end = byte_to_char[end_byte_exclusive];
-            if start >= msg_len || end <= start || end > msg_len || result.len() >= MAX_EMOTES_COUNT {
+            // Strictly inclusive `<start>-<end>`, clamped to chars.len() - 1.
+            let end_byte_exclusive = end_inclusive_byte.saturating_add(1).min(clean.len());
+            let start_clean = byte_to_char[start_byte];
+            let end_clean_inclusive = byte_to_char[end_byte_exclusive]
+                .saturating_sub(1)
+                .min(clean_len - 1);
+            if start_clean > end_clean_inclusive || result.len() >= MAX_EMOTES_COUNT {
+                continue;
+            }
+            let start = clean_to_raw[start_clean];
+            let end = (clean_to_raw[end_clean_inclusive] + 1).min(raw_len);
+            if start >= raw_len || end <= start {
                 continue;
             }
             result.push((start, end, id.to_owned()));

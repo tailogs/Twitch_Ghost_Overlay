@@ -6,7 +6,7 @@ use crate::model::{ChatMessage, SystemStyle, UiEvent};
 use crate::theme::{parse_hex, parse_hex_a, ThemeFile};
 use egui::load::SizedTexture;
 use egui::{
-    Color32, Context, FontId, Image, ResizeDirection, RichText, TextureHandle, TextureOptions, Ui,
+    Color32, Context, FontId, Id, Image, ResizeDirection, RichText, TextureHandle, TextureOptions, Ui,
     ViewportCommand, ViewportId,
 };
 use image::{AnimationDecoder, GenericImageView};
@@ -986,10 +986,25 @@ impl OverlayView {
         if !rect.is_positive() {
             return;
         }
-        let chrome_id = ui.id().with("overlay_chrome");
+        // Every child `Ui` and every `interact` inside this function must live on
+        // exactly ONE layer for the whole frame. `allocate_new_ui` cannot be used
+        // here: after running its closure it calls `parent.interact(rect,
+        // child.unique_id, ..)`, which re-registers that id on the *parent's*
+        // (Background) layer even though the child was created on the Foreground
+        // layer. egui 0.31 then trips its debug assertion
+        // `Widget .. changed layer_id during the frame from LayerId { Foreground .. }
+        // to LayerId { Background .. }`.
+        // `scope_builder` finishes with `child.remember_min_rect()`, which updates
+        // the widget rect on the child's OWN layer, so the layer stays consistent.
+        // All ids below are explicit and unique so no two chrome widgets can ever
+        // collide with chat content or with each other.
+        let chrome_id = Id::new("overlay_chrome");
         let chrome_layer = egui::LayerId::new(egui::Order::Foreground, chrome_id);
-        ui.allocate_new_ui(
-            egui::UiBuilder::new().max_rect(rect).layer_id(chrome_layer),
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt(chrome_id)
+                .max_rect(rect)
+                .layer_id(chrome_layer),
             |ui| {
                 ui.set_clip_rect(rect);
                 if resize_highlight || unlocked {
@@ -1032,8 +1047,11 @@ impl OverlayView {
                 ui.painter().rect_filled(header_rect, 4.0 * s, header_fill);
                 // Truncate the header label inside the clipped header rect so
                 // localized text never forces the window wider.
-                ui.allocate_new_ui(
-                    egui::UiBuilder::new().max_rect(header_rect),
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .id_salt(Id::new("overlay_chrome_header"))
+                        .max_rect(header_rect)
+                        .layer_id(chrome_layer),
                     |ui| {
                         ui.set_clip_rect(header_rect);
                         ui.centered_and_justified(|ui| {
@@ -1054,7 +1072,7 @@ impl OverlayView {
                 );
                 let drag = ui.interact(
                     drag_rect,
-                    chrome_id.with("overlay_unlock_header_drag"),
+                    Id::new("overlay_chrome_drag"),
                     egui::Sense::drag(),
                 );
                 if drag.drag_started() {
@@ -1112,7 +1130,7 @@ impl OverlayView {
                 for (index, (zone, cursor, direction)) in zones.iter().enumerate() {
                     let response = ui.interact(
                         *zone,
-                        chrome_id.with(("overlay_resize_zone", index)),
+                        Id::new(("overlay_resize_zone", index)),
                         egui::Sense::drag(),
                     );
                     if response.drag_started() {
