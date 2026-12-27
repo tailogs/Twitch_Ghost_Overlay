@@ -134,6 +134,81 @@ const ABOUT_LINKS: &[(&str, &str)] = &[
     ("DonationAlerts", "https://donationalerts.com_"),
 ];
 
+/// Inner padding of every tab card. The same value is used on the left and on
+/// the right (plus the 1 px card stroke on both sides), so the visual gap from
+/// the card border to the controls can never drift apart. It is deliberately
+/// wider than the floating scroll bar's lane (`bar_width + bar_outer_margin`)
+/// so the bar can appear without ever touching a control.
+const CARD_PAD_X: f32 = 14.0;
+/// Vertical inner padding of every tab card.
+const CARD_PAD_Y: f32 = 14.0;
+/// Width of the card border stroke (part of the frame's total margin).
+const CARD_STROKE: f32 = 1.0;
+
+/// Symmetrical horizontal gutters for the content of a vertical scroll
+/// viewport. A solid bar narrows the content from the right by
+/// `bar_inner_margin + bar_width + bar_outer_margin`, so that same width is
+/// mirrored on the left. A floating bar paints at the right edge without
+/// reserving anything, so `bar_width + bar_outer_margin` is carved out on *both*
+/// sides and the bar then draws inside the empty right gutter. Either way the
+/// left and right gaps end up identical.
+fn scroll_gutters(ui: &Ui) -> (f32, f32) {
+    let scroll = ui.spacing().scroll;
+    if scroll.floating {
+        let gutter = scroll.bar_width + scroll.bar_outer_margin;
+        (gutter, gutter)
+    } else {
+        (
+            scroll.bar_inner_margin + scroll.bar_width + scroll.bar_outer_margin,
+            0.0,
+        )
+    }
+}
+
+/// Insets scrolled content by the symmetrical scroll-bar gutters so the right
+/// edge never looks tighter than the left one while a vertical bar is shown.
+fn scroll_gutter<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let (left, right) = scroll_gutters(ui);
+    egui::Frame::default()
+        .inner_margin(egui::Margin {
+            left: left.round() as i8,
+            right: right.round() as i8,
+            top: 0,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui)
+        })
+        .inner
+}
+
+/// Runs `add_contents` inside a tab card with strictly symmetrical inner
+/// margins. The available width is measured from the frame's *total* margin
+/// (inner margin + border stroke on both sides) and the inner UI is clamped to
+/// it, so no child can overflow and shrink the gap on the right.
+fn card_body<R>(
+    ui: &mut Ui,
+    palette: ThemePalette,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let side = CARD_PAD_X + CARD_STROKE;
+    let inner_width = (ui.available_width() - side * 2.0).max(0.0);
+    egui::Frame::default()
+        .fill(palette.card_bg)
+        .stroke(egui::Stroke::new(CARD_STROKE, palette.card_border))
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(
+            CARD_PAD_X.round() as i8,
+            CARD_PAD_Y.round() as i8,
+        ))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_width);
+            ui.set_max_width(inner_width);
+            add_contents(ui)
+        })
+}
+
 /// Full-width elevated card used throughout the control panel tabs.
 /// Left and right margins are strictly symmetrical and the inner UI is clamped
 /// to `ui.available_width()` so no child can overflow the right edge.
@@ -142,19 +217,28 @@ fn elevated_card<R>(
     palette: ThemePalette,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
-    let available = ui.available_width();
-    let margin = egui::Margin::symmetric(12, 12);
-    let inner_width = (available - margin.left as f32 - margin.right as f32).max(0.0);
-    egui::Frame::default()
-        .fill(palette.card_bg)
-        .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
-        .corner_radius(10.0)
-        .inner_margin(margin)
-        .show(ui, |ui| {
-            ui.set_min_width(inner_width);
-            ui.set_max_width(inner_width);
-            add_contents(ui)
-        })
+    card_body(ui, palette, add_contents)
+}
+
+/// A vertically scrolling region that keeps the same left and right inner
+/// margins as the surrounding card: the scroll viewport is inset on both sides
+/// by the scroll bar's own reserve, so content is never squeezed against the
+/// right card border while the bar is visible.
+fn scrolled_region<R>(
+    ui: &mut Ui,
+    id_salt: &str,
+    max_height: f32,
+    stick_to_bottom: bool,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .max_height(max_height);
+    if stick_to_bottom {
+        area = area.stick_to_bottom(true);
+    }
+    area.show(ui, |ui| scroll_gutter(ui, add_contents)).inner
 }
 
 fn control_viewport() -> ViewportId {
@@ -317,6 +401,9 @@ fn settings_row<R>(
                     egui::vec2(right_w, 20.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        // Pin the control to the exact right column width so the
+                        // gap to the card's right border matches the left one.
+                        ui.set_width(right_w);
                         ui.set_max_width(right_w);
                         add_control(ui)
                     },
@@ -326,6 +413,23 @@ fn settings_row<R>(
         });
     });
     result
+}
+
+/// Stretches a slider so its rail plus the numeric value fill the whole
+/// available width. Without this the rail stops at `Spacing::slider_width`
+/// and leaves an uneven gap before the card's right inner margin.
+fn settings_slider<'a>(ui: &mut Ui, slider: egui::Slider<'a>) -> egui::Response {
+    ui.scope(|ui| {
+        // Compact padding keeps the numeric `DragValue` inside
+        // `interact_size.x`, which is exactly the width reserved below, so the
+        // slider row ends flush with the column and can never overflow.
+        ui.spacing_mut().button_padding.x = 5.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let reserve = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
+        ui.spacing_mut().slider_width = (ui.available_width() - reserve).max(60.0);
+        ui.add(slider)
+    })
+    .inner
 }
 
 /// Uniform segmented choice button used by the paired toggles (Frame rate,
@@ -371,6 +475,10 @@ fn choice_pair(
     let width = ((total - gap) * 0.5).max(40.0);
     ui.push_id(id, |ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, 0.0);
+        // Clamp the row to the exact available width so the second option can
+        // never overflow past the card's right inner margin.
+        ui.set_width(total);
+        ui.set_max_width(total);
         ui.horizontal(|ui| {
             left_clicked = choice_button(ui, left.0, left.1, width, theme).clicked();
             right_clicked = choice_button(ui, right.0, right.1, width, theme).clicked();
@@ -1622,134 +1730,131 @@ impl ControlUi {
                 (tr(language, "status_disconnected").to_owned(), theme.neutral_bg, theme.neutral_fg)
             }
         };
-        let header_width = ui.available_width();
-        egui::Frame::default()
-            .fill(theme.window_bg)
-            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-            .corner_radius(10.0)
-            .inner_margin(egui::Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.set_min_width((header_width - 24.0).max(0.0));
-                ui.set_max_width((header_width - 24.0).max(0.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    // Right-anchored controls are laid out first so they always
-                    // get their full width; the title is then wrapped inside the
-                    // space that is left, so the two can never overlap.
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::Frame::default()
-                            .fill(status_bg)
-                            .corner_radius(6.0)
-                            .inner_margin(egui::Margin::symmetric(10, 4))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(status_text)
-                                        .size(12.0)
-                                        .strong()
-                                        .color(status_fg),
-                                );
-                            });
-                        ui.add_space(6.0);
-                        let about_btn = egui::Button::new(RichText::new(tr(language, "about_open")).size(11.5).color(theme.link))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(egui::Stroke::NONE)
-                            .corner_radius(4.0);
-                        if ui.add(about_btn).clicked() {
-                            self.open_about();
-                        }
-                        ui.add_space(2.0);
-                        let theme_hint = if self.draft.app.dark_theme {
-                            tr(language, "theme_dark")
-                        } else {
-                            tr(language, "theme_light")
-                        };
-                        let icon = if self.draft.app.dark_theme { "\u{263D}" } else { "\u{2600}" };
-                        if ui
-                            .button(RichText::new(format!("{} {}", icon, theme_hint)).size(11.5))
-                            .clicked()
-                        {
-                            let next_dark = !self.draft.app.dark_theme;
-                            self.draft.app.dark_theme = next_dark;
-                            self.draft.app.theme_name = theme::theme_name_for(next_dark).to_owned();
-                            theme::apply_theme(handle, next_dark);
-                        }
-                        // Fill the rest of this row leftwards with the title block.
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.set_max_width(ui.available_width());
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(tr(language, "app_title"))
-                                            .size(17.0)
+        scroll_gutter(ui, |ui| {
+            let header_width = ui.available_width();
+            egui::Frame::default()
+                .fill(theme.window_bg)
+                .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                .corner_radius(10.0)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width((header_width - 26.0).max(0.0));
+                    ui.set_max_width((header_width - 26.0).max(0.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            egui::Frame::default()
+                                .fill(status_bg)
+                                .corner_radius(6.0)
+                                .inner_margin(egui::Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(status_text)
+                                            .size(12.0)
                                             .strong()
-                                            .color(theme.text),
-                                    )
-                                    .truncate(),
-                                );
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "v{} \u{2022} {}",
-                                            env!("CARGO_PKG_VERSION"),
-                                            tr(language, "developer")
-                                        ))
-                                        .size(11.0)
-                                        .color(theme.muted),
-                                    )
-                                    .truncate(),
-                                );
+                                            .color(status_fg),
+                                    );
+                                });
+                            ui.add_space(6.0);
+                            let about_btn = egui::Button::new(RichText::new(tr(language, "about_open")).size(11.5).color(theme.link))
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(4.0);
+                            if ui.add(about_btn).clicked() {
+                                self.open_about();
+                            }
+                            ui.add_space(2.0);
+                            let theme_hint = if self.draft.app.dark_theme {
+                                tr(language, "theme_dark")
+                            } else {
+                                tr(language, "theme_light")
+                            };
+                            let icon = if self.draft.app.dark_theme { "\u{263D}" } else { "\u{2600}" };
+                            if ui
+                                .button(RichText::new(format!("{} {}", icon, theme_hint)).size(11.5))
+                                .clicked()
+                            {
+                                let next_dark = !self.draft.app.dark_theme;
+                                self.draft.app.dark_theme = next_dark;
+                                self.draft.app.theme_name = theme::theme_name_for(next_dark).to_owned();
+                                theme::apply_theme(handle, next_dark);
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.set_max_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(tr(language, "app_title"))
+                                                .size(17.0)
+                                                .strong()
+                                                .color(theme.text),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "v{} \u{2022} {}",
+                                                env!("CARGO_PKG_VERSION"),
+                                                tr(language, "developer")
+                                            ))
+                                            .size(11.0)
+                                            .color(theme.muted),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
                             });
                         });
                     });
                 });
-            });
-        ui.add_space(10.0);
+            ui.add_space(10.0);
 
-        // Segmented tab bar, full width to match cards.
-        let tabs = [
-            (Tab::Connection, tr(language, "tab_connection")),
-            (Tab::Links, tr(language, "tab_links")),
-            (Tab::Logs, tr(language, "tab_logs")),
-            (Tab::Settings, tr(language, "tab_settings")),
-            (Tab::Filters, tr(language, "tab_filters")),
-            (Tab::Statistics, tr(language, "tab_stats")),
-            (Tab::Alerts, tr(language, "tab_alerts")),
-        ];
-        let tabs_width = ui.available_width();
-        egui::Frame::default()
-            .fill(theme.tab_bg)
-            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-            .corner_radius(8.0)
-            .inner_margin(egui::Margin::symmetric(4, 3))
-            .show(ui, |ui| {
-                ui.set_min_width((tabs_width - 8.0).max(0.0));
-                ui.set_max_width((tabs_width - 8.0).max(0.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
-                    for (tab, label) in tabs {
-                        let active = self.tab == tab;
-                        let button = egui::Button::new(
-                            RichText::new(label)
-                                .size(12.0)
-                                .color(if active { theme.accent_text } else { theme.muted })
-                                .strong(),
-                        )
-                        .fill(if active { theme.accent } else { Color32::TRANSPARENT })
-                        .stroke(if active {
-                            egui::Stroke::new(1.0_f32, theme.card_border)
-                        } else {
-                            egui::Stroke::NONE
-                        })
-                        .corner_radius(6.0)
-                        .min_size(egui::vec2(0.0, 28.0));
-                        if ui.add(button).clicked() {
-                            self.tab = tab;
+            let tabs = [
+                (Tab::Connection, tr(language, "tab_connection")),
+                (Tab::Links, tr(language, "tab_links")),
+                (Tab::Logs, tr(language, "tab_logs")),
+                (Tab::Settings, tr(language, "tab_settings")),
+                (Tab::Filters, tr(language, "tab_filters")),
+                (Tab::Statistics, tr(language, "tab_stats")),
+                (Tab::Alerts, tr(language, "tab_alerts")),
+            ];
+            let tabs_width = ui.available_width();
+            egui::Frame::default()
+                .fill(theme.tab_bg)
+                .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                .corner_radius(8.0)
+                .inner_margin(egui::Margin::symmetric(4, 3))
+                .show(ui, |ui| {
+                    ui.set_min_width((tabs_width - 10.0).max(0.0));
+                    ui.set_max_width((tabs_width - 10.0).max(0.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                        for (tab, label) in tabs {
+                            let active = self.tab == tab;
+                            let button = egui::Button::new(
+                                RichText::new(label)
+                                    .size(12.0)
+                                    .color(if active { theme.accent_text } else { theme.muted })
+                                    .strong(),
+                            )
+                            .fill(if active { theme.accent } else { Color32::TRANSPARENT })
+                            .stroke(if active {
+                                egui::Stroke::new(1.0_f32, theme.card_border)
+                            } else {
+                                egui::Stroke::NONE
+                            })
+                            .corner_radius(6.0)
+                            .min_size(egui::vec2(0.0, 28.0));
+                            if ui.add(button).clicked() {
+                                self.tab = tab;
+                            }
                         }
-                    }
+                    });
                 });
-            });
+        });
         ui.add_space(10.0);
 
         // Reserve room for the transient status line *before* the scroll area
@@ -1768,15 +1873,16 @@ impl ControlUi {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-                        elevated_card(ui, theme, |ui| match self.tab {
-                            Tab::Connection => self.connection_tab(ui, handle, language, theme),
-                            Tab::Links => self.links_tab(ui, handle, language, theme),
-                            Tab::Logs => self.logs_tab(ui, handle, language, theme),
-                            Tab::Settings => self.settings_tab(ui, handle, language, theme),
-                            Tab::Statistics => self.stats_tab(ui, handle, language, theme),
-                            Tab::Alerts => self.alerts_tab(ui, handle, language, theme),
-                            Tab::Filters => self.filters_tab(ui, handle, language, theme),
+                        scroll_gutter(ui, |ui| {
+                            elevated_card(ui, theme, |ui| match self.tab {
+                                Tab::Connection => self.connection_tab(ui, handle, language, theme),
+                                Tab::Links => self.links_tab(ui, handle, language, theme),
+                                Tab::Logs => self.logs_tab(ui, handle, language, theme),
+                                Tab::Settings => self.settings_tab(ui, handle, language, theme),
+                                Tab::Statistics => self.stats_tab(ui, handle, language, theme),
+                                Tab::Alerts => self.alerts_tab(ui, handle, language, theme),
+                                Tab::Filters => self.filters_tab(ui, handle, language, theme),
+                            });
                         });
                         ui.add_space(6.0);
                     });
@@ -2016,138 +2122,143 @@ impl ControlUi {
             ui.label(RichText::new(tr(language, "links_empty")).color(theme.muted));
             return;
         }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .max_height(480.0)
-            .show(ui, |ui| {
-                for link in &snapshot {
-                    let badge_color = crate::overlay::hex_color(&link.user_color, theme.link);
-                    let badge_color = if theme.dark {
-                        crate::overlay::readable_name_color(badge_color)
-                    } else {
-                        crate::overlay::darken_for_light(badge_color)
-                    };
-                    egui::Frame::default()
-                        .fill(theme.card_bg)
-                        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 7.0;
-                                if !link.timestamp.is_empty() {
-                                    ui.label(
-                                        RichText::new(format!("[{}]", link.timestamp))
-                                            .small()
-                                            .color(theme.muted),
-                                    );
-                                }
-                                egui::Frame::default()
-                                    .fill(badge_color)
-                                    .corner_radius(4.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        let luminance = 0.299 * badge_color.r() as f32
-                                            + 0.587 * badge_color.g() as f32
-                                            + 0.114 * badge_color.b() as f32;
-                                        let fg = if luminance < 140.0 {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_rgb(26, 26, 26)
-                                        };
-                                        ui.label(RichText::new(&link.username).size(12.0).color(fg));
-                                    });
-                                if link.is_clip {
-                                    ui.label(
-                                        RichText::new("CLIP")
-                                            .size(10.0)
-                                            .strong()
-                                            .color(theme.accent),
-                                    );
-                                }
-                            });
-                            ui.add_space(3.0);
-                            if let Some(slug) = link.clip_slug.as_deref() {
-                                if !self.clip_thumbnails.contains_key(slug) {
-                                    if let Some(texture) = load_cached_clip_thumbnail(ui.ctx(), slug) {
-                                        self.clip_thumbnails.insert(slug.to_owned(), texture);
-                                    }
+        scrolled_region(ui, "links_list", 480.0, false, |ui| {
+            for link in &snapshot {
+                let badge_color = crate::overlay::hex_color(&link.user_color, theme.link);
+                let badge_color = if theme.dark {
+                    crate::overlay::readable_name_color(badge_color)
+                } else {
+                    crate::overlay::darken_for_light(badge_color)
+                };
+                // Every link card keeps identical left/right padding,
+                // including the 1 px stroke, so the text never touches the
+                // right border of a card when it wraps.
+                let item_pad_x = 10.0_f32;
+                let item_side = item_pad_x + 1.0;
+                let item_width = (ui.available_width() - item_side * 2.0).max(0.0);
+                egui::Frame::default()
+                    .fill(theme.card_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(item_pad_x as i8, 8))
+                    .show(ui, |ui| {
+                        ui.set_min_width(item_width);
+                        ui.set_max_width(item_width);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            if !link.timestamp.is_empty() {
+                                ui.label(
+                                    RichText::new(format!("[{}]", link.timestamp))
+                                        .small()
+                                        .color(theme.muted),
+                                );
+                            }
+                            egui::Frame::default()
+                                .fill(badge_color)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(6, 1))
+                                .show(ui, |ui| {
+                                    let luminance = 0.299 * badge_color.r() as f32
+                                        + 0.587 * badge_color.g() as f32
+                                        + 0.114 * badge_color.b() as f32;
+                                    let fg = if luminance < 140.0 {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(26, 26, 26)
+                                    };
+                                    ui.label(RichText::new(&link.username).size(12.0).color(fg));
+                                });
+                            if link.is_clip {
+                                ui.label(
+                                    RichText::new("CLIP")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(theme.accent),
+                                );
+                            }
+                        });
+                        ui.add_space(3.0);
+                        if let Some(slug) = link.clip_slug.as_deref() {
+                            if !self.clip_thumbnails.contains_key(slug) {
+                                if let Some(texture) = load_cached_clip_thumbnail(ui.ctx(), slug) {
+                                    self.clip_thumbnails.insert(slug.to_owned(), texture);
                                 }
                             }
-                            ui.horizontal_top(|ui| {
-                                if let Some(slug) = link.clip_slug.as_deref() {
-                                    if let Some(texture) = self.clip_thumbnails.get(slug) {
-                                        ui.add(
-                                            Image::new(SizedTexture::from_handle(texture))
-                                                .fit_to_exact_size(egui::vec2(128.0, 72.0)),
-                                        );
-                                    }
-                                }
-                                ui.vertical(|ui| {
-                                    let headline = link.title.as_deref().unwrap_or(&link.url);
-                                    ui.label(
-                                        RichText::new(headline).size(12.5).color(theme.text),
+                        }
+                        ui.horizontal_top(|ui| {
+                            if let Some(slug) = link.clip_slug.as_deref() {
+                                if let Some(texture) = self.clip_thumbnails.get(slug) {
+                                    ui.add(
+                                        Image::new(SizedTexture::from_handle(texture))
+                                            .fit_to_exact_size(egui::vec2(128.0, 72.0)),
                                     );
-                                    if link.title.is_some() {
-                                        ui.label(RichText::new(&link.url).small().color(theme.muted));
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button(tr(language, "links_open")).clicked() {
-                                    links::open_url_in_browser(&link.url);
                                 }
-                                if link.is_clip {
-                                    match &link.download_state {
-                                        DownloadState::Idle => {
-                                            let slug = link.clip_slug.as_deref().unwrap_or("");
-                                            if ui.button(tr(language, "links_download")).clicked() {
-                                                links::start_download(
-                                                    handle,
-                                                    link.id,
-                                                    slug,
-                                                    link.title.as_deref().unwrap_or(slug),
-                                                );
-                                            }
-                                        }
-                                        DownloadState::Downloading => {
-                                            ui.label(
-                                                RichText::new(tr(language, "links_downloading"))
-                                                    .color(theme.muted),
-                                            );
-                                        }
-                                        DownloadState::Done(path) => {
-                                            ui.label(
-                                                RichText::new(tr(language, "links_done"))
-                                                    .color(theme.ok_fg),
-                                            );
-                                            if ui.button(tr(language, "links_folder_btn")).clicked() {
-                                                if let Some(parent) = path.parent() {
-                                                    links::open_folder(parent);
-                                                } else {
-                                                    links::open_clips_folder();
-                                                }
-                                            }
-                                        }
-                                        DownloadState::Error(error) => {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{}: {}",
-                                                    tr(language, "links_error"),
-                                                    error
-                                                ))
-                                                .small()
-                                                .color(Color32::from_rgb(220, 38, 38)),
-                                            );
-                                        }
-                                    }
+                            }
+                            ui.vertical(|ui| {
+                                let headline = link.title.as_deref().unwrap_or(&link.url);
+                                ui.label(
+                                    RichText::new(headline).size(12.5).color(theme.text),
+                                );
+                                if link.title.is_some() {
+                                    ui.label(RichText::new(&link.url).small().color(theme.muted));
                                 }
                             });
                         });
-                    ui.add_space(6.0);
-                }
-            });
+                        ui.add_space(4.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button(tr(language, "links_open")).clicked() {
+                                links::open_url_in_browser(&link.url);
+                            }
+                            if link.is_clip {
+                                match &link.download_state {
+                                    DownloadState::Idle => {
+                                        let slug = link.clip_slug.as_deref().unwrap_or("");
+                                        if ui.button(tr(language, "links_download")).clicked() {
+                                            links::start_download(
+                                                handle,
+                                                link.id,
+                                                slug,
+                                                link.title.as_deref().unwrap_or(slug),
+                                            );
+                                        }
+                                    }
+                                    DownloadState::Downloading => {
+                                        ui.label(
+                                            RichText::new(tr(language, "links_downloading"))
+                                                .color(theme.muted),
+                                        );
+                                    }
+                                    DownloadState::Done(path) => {
+                                        ui.label(
+                                            RichText::new(tr(language, "links_done"))
+                                                .color(theme.ok_fg),
+                                        );
+                                        if ui.button(tr(language, "links_folder_btn")).clicked() {
+                                            if let Some(parent) = path.parent() {
+                                                links::open_folder(parent);
+                                            } else {
+                                                links::open_clips_folder();
+                                            }
+                                        }
+                                    }
+                                    DownloadState::Error(error) => {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                tr(language, "links_error"),
+                                                error
+                                            ))
+                                            .small()
+                                            .color(Color32::from_rgb(220, 38, 38)),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+        });
     }
 
     fn logs_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
@@ -2202,26 +2313,23 @@ impl ControlUi {
         }
         // Constrain the list to the card's inner width so long lines wrap
         // inside the padded card instead of stretching it past the right edge.
-        ui.set_max_width(ui.available_width());
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                ui.set_max_width(ui.available_width());
-                for line in logs.iter().rev() {
-                    let color = match line.level {
-                        crate::log::Level::Warn => Color32::from_rgb(202, 138, 4),
-                        crate::log::Level::Error => Color32::from_rgb(220, 38, 38),
-                        crate::log::Level::Chat => theme.muted,
-                        crate::log::Level::Info => theme.text,
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(&line.time).color(theme.muted));
-                        ui.add(egui::Label::new(RichText::new(&line.text).color(color)).wrap());
-                    });
-                }
-            });
+        // The scroll viewport is inset symmetrically (see `scroll_gutter`), so
+        // wrapped log lines keep the same left/right gap to the card border.
+        scrolled_region(ui, "logs_list", f32::INFINITY, true, |ui| {
+            for line in logs.iter().rev() {
+                let color = match line.level {
+                    crate::log::Level::Warn => Color32::from_rgb(202, 138, 4),
+                    crate::log::Level::Error => Color32::from_rgb(220, 38, 38),
+                    crate::log::Level::Chat => theme.muted,
+                    crate::log::Level::Info => theme.text,
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(RichText::new(&line.time).color(theme.muted));
+                    ui.add(egui::Label::new(RichText::new(&line.text).color(color)).wrap());
+                });
+            }
+        });
     }
 
     fn update_check_ui(&mut self, ui: &mut Ui, _handle: &AppHandle, language: Lang, theme: ThemePalette) {
@@ -2370,10 +2478,10 @@ impl ControlUi {
 
         // Uniform sliders: label left, slider + numeric value right, within right edge.
         let _ = settings_row(ui, tr(language, "backdrop_opacity"), theme, |ui| {
-            ui.add(egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0));
+            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0));
         });
         let scale_changed = settings_row(ui, tr(language, "overlay_scale"), theme, |ui| {
-            ui.add(egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50))
+            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50))
                 .changed()
         })
         .unwrap_or(false);
@@ -2382,13 +2490,13 @@ impl ControlUi {
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
         let _ = settings_row(ui, tr(language, "font_size"), theme, |ui| {
-            ui.add(egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72));
+            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72));
         });
         let _ = settings_row(ui, tr(language, "max_messages"), theme, |ui| {
-            ui.add(egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500));
+            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500));
         });
         let _ = settings_row(ui, tr(language, "emote_size"), theme, |ui| {
-            ui.add(egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48));
+            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48));
         });
 
         // ---- Window & Monitor -------------------------------------------
@@ -2709,69 +2817,120 @@ impl ControlUi {
         }
     }
 
-    fn alerts_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, _theme: ThemePalette) {
+    fn alerts_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
         ui.heading(tr(language, "alerts_title"));
         ui.label(tr(language, "alerts_hint"));
         ui.separator();
         ui.checkbox(&mut self.draft.alerts.enabled, tr(language, "alerts_enable"));
-        ui.add(
-            egui::Slider::new(&mut self.draft.alerts.cooldown, 0..=300)
-                .text(tr(language, "cooldown")),
-        );
+        let _ = settings_row(ui, tr(language, "cooldown"), theme, |ui| {
+            settings_slider(ui, egui::Slider::new(&mut self.draft.alerts.cooldown, 0..=300));
+        });
+        ui.add_space(6.0);
 
-        ui.horizontal_top(|ui| {
-            egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                for (index, alert) in self.draft.alerts.alerts.iter().enumerate() {
-                    let label = if alert.label.is_empty() {
-                        format!("{} #{}", tr(language, "alert"), index + 1)
-                    } else {
-                        format!("{} {}", alert.label, alert.keywords.join(", "))
-                    };
-                    if ui.selectable_value(&mut self.selected_alert, Some(index), label).clicked() {
-                        self.synced_alert = None;
-                    }
-                }
-            });
-            ui.vertical(|ui| {
-                ui.label(tr(language, "keywords"));
-                let kw = ui.text_edit_singleline(&mut self.alert_keywords_input);
-                if kw.changed() { self.alert_keywords_input = sanitize_ui_text(&self.alert_keywords_input, 300); }
-                ui.label(tr(language, "image_file"));
-                let img = ui.text_edit_singleline(&mut self.alert_image_input);
-                if img.changed() { self.alert_image_input = sanitize_ui_text(&self.alert_image_input, 512); }
-                if ui.button(tr(language, "browse")).clicked() {
-                    if let Some(path) = crate::file_picker::pick_alert_image() {
-                        self.alert_image_input = path.clone();
-                        if let Some(index) = self.selected_alert {
-                            if let Some(alert) = self.draft.alerts.alerts.get_mut(index) {
-                                alert.image_url = path.clone();
-                                crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
-                                self.last_saved_signature = Some(config_signature(&self.draft));
-                                handle.send_command(ControlCommand::FetchAlert {
-                                    index,
-                                    url: path,
-                                });
+        let row_width = ui.available_width();
+        let column_gap = 10.0;
+        let list_width = (row_width * 0.38).clamp(110.0, 180.0);
+        let editor_width = (row_width - list_width - column_gap).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(row_width, 190.0),
+            egui::Layout::left_to_right(egui::Align::Min),
+
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(column_gap, 0.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(list_width, 190.0),
+                    egui::Layout::top_down(egui::Align::Min),
+
+                    |ui| {
+                        ui.set_width(list_width);
+                        ui.set_max_width(list_width);
+                        scrolled_region(ui, "alerts_list", 190.0, false, |ui| {
+                            for (index, alert) in self.draft.alerts.alerts.iter().enumerate() {
+                                let label = if alert.label.is_empty() {
+                                    format!("{} #{}", tr(language, "alert"), index + 1)
+                                } else {
+                                    format!("{} {}", alert.label, alert.keywords.join(", "))
+                                };
+                                if ui
+                                    .selectable_value(&mut self.selected_alert, Some(index), label)
+                                    .clicked()
+                                {
+                                    self.synced_alert = None;
+                                }
+                            }
+                        });
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(editor_width, 190.0),
+                    egui::Layout::top_down(egui::Align::Min),
+
+                    |ui| {
+                        ui.set_width(editor_width);
+                        ui.set_max_width(editor_width);
+                        ui.spacing_mut().text_edit_width = editor_width;
+                        ui.label(tr(language, "keywords"));
+                        let kw = ui.add_sized(
+                            egui::vec2(editor_width, 22.0),
+                            egui::TextEdit::singleline(&mut self.alert_keywords_input),
+                        );
+                        if kw.changed() {
+                            self.alert_keywords_input = sanitize_ui_text(&self.alert_keywords_input, 300);
+                        }
+                        ui.label(tr(language, "image_file"));
+                        let img = ui.add_sized(
+                            egui::vec2(editor_width, 22.0),
+                            egui::TextEdit::singleline(&mut self.alert_image_input),
+                        );
+                        if img.changed() {
+                            self.alert_image_input = sanitize_ui_text(&self.alert_image_input, 512);
+                        }
+                        if ui.button(tr(language, "browse")).clicked() {
+                            if let Some(path) = crate::file_picker::pick_alert_image() {
+                                self.alert_image_input = path.clone();
+                                if let Some(index) = self.selected_alert {
+                                    if let Some(alert) = self.draft.alerts.alerts.get_mut(index) {
+                                        alert.image_url = path.clone();
+                                        crate::config::save(ALERTS_CONFIG_FILE, &self.draft.alerts);
+                                        self.last_saved_signature = Some(config_signature(&self.draft));
+                                        handle.send_command(ControlCommand::FetchAlert {
+                                            index,
+                                            url: path,
+                                        });
+                                    }
+                                }
+                                self.set_status(tr(language, "browse_hint"));
                             }
                         }
-                        self.set_status(tr(language, "browse_hint"));
-                    }
-                }
-                ui.label(tr(language, "label"));
-                let lbl = ui.text_edit_singleline(&mut self.alert_label_input);
-                if lbl.changed() { self.alert_label_input = sanitize_ui_text(&self.alert_label_input, 80); }
-                ui.label(tr(language, "duration"));
-                let dur = ui.text_edit_singleline(&mut self.alert_duration_input);
-                if dur.changed() { self.alert_duration_input = sanitize_duration_input(&self.alert_duration_input); }
-            });
-        });
+                        ui.label(tr(language, "label"));
+                        let lbl = ui.add_sized(
+                            egui::vec2(editor_width, 22.0),
+                            egui::TextEdit::singleline(&mut self.alert_label_input),
+                        );
+                        if lbl.changed() {
+                            self.alert_label_input = sanitize_ui_text(&self.alert_label_input, 80);
+                        }
+                        ui.label(tr(language, "duration"));
+                        let dur = ui.add_sized(
+                            egui::vec2(editor_width, 22.0),
+                            egui::TextEdit::singleline(&mut self.alert_duration_input),
+                        );
+                        if dur.changed() {
+                            self.alert_duration_input = sanitize_duration_input(&self.alert_duration_input);
+                        }
+                    },
+                );
+            },
+        );
+        ui.add_space(6.0);
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button(tr(language, "add_alert")).clicked() {
                 let alert = AlertConfig {
                     keywords: split_keywords(&self.alert_keywords_input),
                     image_url: self.alert_image_input.trim().to_owned(),
                     label: if self.alert_label_input.trim().is_empty() {
-                        "\u{410}\u{43B}\u{435}\u{440}\u{442}".to_owned()
+                        "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned()
                     } else {
                         self.alert_label_input.trim().to_owned()
                     },
