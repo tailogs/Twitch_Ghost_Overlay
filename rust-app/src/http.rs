@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.2.8";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.2.9";
 const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -155,7 +155,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 };
                 handle.send_event(UiEvent::Alert { index, bytes });
             }
-            ControlCommand::Translate { text, name_color } => {
+            ControlCommand::Translate { text } => {
                 let language = handle.state().app.language.clone();
                 // Target is Russian and the text is already Russian: never
                 // produce a `[RU->EN]` line for it.
@@ -172,7 +172,6 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     handle.send_event(UiEvent::Translation {
                         original: text,
                         translated,
-                        name_color,
                     });
                 }
             }

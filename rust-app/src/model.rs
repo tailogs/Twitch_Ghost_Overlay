@@ -122,7 +122,6 @@ pub enum UiEvent {
     Translation {
         original: String,
         translated: String,
-        name_color: String,
     },
     Clear,
     Delete {
@@ -171,7 +170,6 @@ pub enum ControlCommand {
     CheckUpdates,
     Translate {
         text: String,
-        name_color: String,
     },
     FetchEmote {
         id: String,

@@ -389,14 +389,6 @@ impl OverlayView {
         })
     }
 
-    /// True while a message is entering/leaving or an alert is on screen.
-    pub fn is_animating(&self, mode: AnimationMode) -> bool {
-        if self.active_alert.is_some() {
-            return true;
-        }
-        mode != AnimationMode::None && self.entries.iter().any(|entry| entry.is_animating(mode))
-    }
-
     /// True while a message is actively entering/leaving (not just present).
     pub fn has_active_entry_animation(&self, mode: AnimationMode) -> bool {
         mode != AnimationMode::None && self.entries.iter().any(|entry| entry.is_animating(mode))

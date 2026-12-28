@@ -24,6 +24,15 @@ mod sanitize;
 mod stats;
 mod theme;
 mod tray;
+mod ui_about;
+mod ui_alerts;
+mod ui_common;
+mod ui_connection;
+mod ui_filters;
+mod ui_links;
+mod ui_logs;
+mod ui_settings;
+mod ui_stats;
 mod win32;
 
 use eframe::egui::ViewportBuilder;

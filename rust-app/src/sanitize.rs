@@ -24,8 +24,6 @@ const MAX_REPEAT_RUN: usize = 8;
 static URL_RE: OnceLock<Option<Regex>> = OnceLock::new();
 static IP_RE: OnceLock<Option<Regex>> = OnceLock::new();
 static PROFANITY_RE: OnceLock<Option<Regex>> = OnceLock::new();
-static MENTION_RE: OnceLock<Option<Regex>> = OnceLock::new();
-static WORD_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
 fn cached(cell: &'static OnceLock<Option<Regex>>, pattern: &str) -> Option<&'static Regex> {
     cell.get_or_init(|| Regex::new(pattern).ok()).as_ref()
@@ -71,11 +69,6 @@ pub fn remove_forbidden_chars(text: &str) -> String {
 pub fn is_invisible_tag_char(c: char) -> bool {
     let cp = c as u32;
     matches!(cp, 0xE0000..=0xE007F | 0x034F | 0x200B..=0x200D | 0xFEFF)
-}
-
-/// Strip only Twitch's invisible anti-duplicate tag characters.
-pub fn strip_invisible_tag_chars(text: &str) -> String {
-    text.chars().filter(|c| !is_invisible_tag_char(*c)).collect()
 }
 
 /// Sanitise a plain-text segment between emote tokens without trimming visible
@@ -279,19 +272,6 @@ fn pseudo_random_seed() -> u64 {
         .unwrap_or(0x9E3779B97F4A7C15)
 }
 
-pub fn count_words(text: &str) -> usize {
-    match cached(&WORD_RE, r"[A-Za-z\u{410}-\u{42F}\u{430}-\u{44F}\u{401}\u{451}0-9]+") {
-        Some(re) => re.find_iter(text).count(),
-        None => text.split_whitespace().count(),
-    }
-}
-
-pub fn has_mention(text: &str) -> bool {
-    cached(&MENTION_RE, r"@[A-Za-z0-9_]{1,25}\b")
-        .map(|re| re.is_match(text))
-        .unwrap_or(false)
-}
-
 /// Every `@username` mention (3-25 characters) in a message, case-preserved.
 pub fn mention_names(text: &str) -> Vec<String> {
     use std::sync::OnceLock;
@@ -345,66 +325,19 @@ pub fn has_highlight(message: &str, enabled: bool, keywords: &[String]) -> bool 
     })
 }
 
-/// Map every UTF-8 byte offset of `message` to the corresponding Unicode
-/// scalar value (char) index, so Twitch `emotes` byte offsets can be handed to
-/// `chars()` slicing without corrupting Cyrillic text. `map[len]` is the total
-/// char count; continuation bytes map to the index of the char they belong to.
-fn byte_to_char_index(message: &str) -> Vec<usize> {
-    let mut map = vec![usize::MAX; message.len() + 1];
-    let mut idx = 0usize;
-    for (byte, _ch) in message.char_indices() {
-        map[byte] = idx;
-        idx += 1;
-    }
-    map[message.len()] = idx;
-    let mut running = 0usize;
-    for entry in map.iter_mut() {
-        if *entry == usize::MAX {
-            *entry = running;
-        } else {
-            running = *entry;
-        }
-    }
-    map
-}
-
 /// Parse the IRC `emotes` tag into (start, end_exclusive, id) triples aligned
-/// to the **raw** IRC message text `message`.
+/// to Unicode scalar (char) indices of the **raw** IRC message text `message`.
 ///
-/// Twitch reports `<start>-<end>` as UTF-8 byte offsets (with `<end>` strictly
-/// inclusive) computed on the message *before* injecting invisible
-/// anti-duplicate tag characters (`U+E0000..=U+E007F`, `U+034F`,
-/// `U+200B..=U+200D`, `U+FEFF`). We therefore map the inclusive range onto the
-/// visible-character stream of `message`, then expand it back to raw char
-/// indices so any invisible characters embedded inside an emote token are
-/// consumed together with the emote (`dearheSemaK\u{034F}rik` becomes one
-/// emote, never leaving trailing `ik` text). Invisible characters are stripped
-/// only from the remaining plain-text segments afterwards.
+/// `<start>-<end>` ranges are 0-based inclusive `char` indices in the original
+/// raw string, mapped *before* stripping any leading reply `@mention` or
+/// invisible anti-duplicate characters (`U+E0000..=U+E007F`, `U+034F`,
+/// `U+200B..=U+200D`, `U+FEFF`). Invisible characters embedded inside an emote
+/// token are consumed with the emote slice and filtered out during assembly.
 pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)> {
-    if raw.is_empty() {
+    if raw.is_empty() || message.is_empty() {
         return Vec::new();
     }
-    let clean = strip_invisible_tag_chars(message);
-    let byte_to_char = byte_to_char_index(&clean);
-    let clean_len = clean.chars().count();
-    if clean.is_empty() {
-        return Vec::new();
-    }
-    // Map each visible (non-tag) char index in `clean` to its char index in `message`.
-    let mut clean_to_raw = vec![0usize; clean_len + 1];
-    let mut clean_idx = 0usize;
     let raw_len = message.chars().count();
-    for (raw_idx, ch) in message.chars().enumerate() {
-        if is_invisible_tag_char(ch) {
-            continue;
-        }
-        if clean_idx <= clean_len {
-            clean_to_raw[clean_idx] = raw_idx;
-        }
-        clean_idx = (clean_idx + 1).min(clean_len);
-    }
-    clean_to_raw[clean_len] = raw_len;
-
     let mut result = Vec::new();
     for block in raw.split('/') {
         let Some((id, positions)) = block.split_once(':') else { continue };
@@ -412,24 +345,17 @@ pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)>
             continue;
         }
         for pos in positions.split(',') {
+            if result.len() >= MAX_EMOTES_COUNT {
+                break;
+            }
             let Some((start_s, end_s)) = pos.split_once('-') else { continue };
-            let Ok(start_byte) = start_s.trim().parse::<usize>() else { continue };
-            let Ok(end_inclusive_byte) = end_s.trim().parse::<usize>() else { continue };
-            if start_byte >= clean.len() || end_inclusive_byte < start_byte {
+            let Ok(start) = start_s.trim().parse::<usize>() else { continue };
+            let Ok(end_inclusive) = end_s.trim().parse::<usize>() else { continue };
+            if start >= raw_len || end_inclusive < start {
                 continue;
             }
-            // Strictly inclusive `<start>-<end>`, clamped to chars.len() - 1.
-            let end_byte_exclusive = end_inclusive_byte.saturating_add(1).min(clean.len());
-            let start_clean = byte_to_char[start_byte];
-            let end_clean_inclusive = byte_to_char[end_byte_exclusive]
-                .saturating_sub(1)
-                .min(clean_len - 1);
-            if start_clean > end_clean_inclusive || result.len() >= MAX_EMOTES_COUNT {
-                continue;
-            }
-            let start = clean_to_raw[start_clean];
-            let end = (clean_to_raw[end_clean_inclusive] + 1).min(raw_len);
-            if start >= raw_len || end <= start {
+            let end = end_inclusive.saturating_add(1).min(raw_len);
+            if end <= start {
                 continue;
             }
             result.push((start, end, id.to_owned()));
@@ -437,6 +363,51 @@ pub fn parse_emotes_tag(raw: &str, message: &str) -> Vec<(usize, usize, String)>
     }
     result.sort_by_key(|item| item.0);
     result
+}
+
+/// Char length of a leading `@mention` that duplicates the reply parent user.
+///
+/// Twitch prepends `@<reply-user> ` to the raw PRIVMSG body of a reply even
+/// though the overlay already renders a separate reply quote block. Returns
+/// the number of Unicode scalar values occupied by that prefix (including any
+/// leading invisible tag chars and the whitespace after the mention), or `None`
+/// when the text does not start with a matching `@<login|display-name>`.
+pub fn reply_mention_prefix_len(raw: &str, login: &str, display_name: &str) -> Option<usize> {
+    let clean_login = login.trim().trim_start_matches('@').to_lowercase();
+    let clean_display = display_name.trim().trim_start_matches('@').to_lowercase();
+    if clean_login.is_empty() && clean_display.is_empty() {
+        return None;
+    }
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() && is_invisible_tag_char(chars[i]) {
+        i += 1;
+    }
+    if i >= chars.len() || chars[i] != '@' {
+        return None;
+    }
+    i += 1;
+    let token_start = i;
+    while i < chars.len() && !chars[i].is_whitespace() && !is_invisible_tag_char(chars[i]) {
+        i += 1;
+    }
+    if i == token_start {
+        return None;
+    }
+    let token: String = chars[token_start..i].iter().collect::<String>().to_lowercase();
+    let matches_login = !clean_login.is_empty() && token == clean_login;
+    let matches_display = !clean_display.is_empty() && token == clean_display;
+    if !matches_login && !matches_display {
+        return None;
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    // Never strip a message down to empty text.
+    if i >= chars.len() {
+        return None;
+    }
+    Some(i)
 }
 
 pub fn valid_emote_id(id: &str) -> bool {

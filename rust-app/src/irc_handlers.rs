@@ -5,8 +5,8 @@ use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemS
 use crate::sanitize::{
     censor_profanity, format_duration, has_highlight, mention_names,
     is_bot_message, is_invisible_tag_char, is_user_ignored, parse_emotes_tag,
-    process_chat_commands, sanitize_color, sanitize_message, sanitize_plain_segment,
-    sanitize_username, valid_emote_id,
+    process_chat_commands, reply_mention_prefix_len, sanitize_color, sanitize_message,
+    sanitize_plain_segment, sanitize_username, valid_emote_id,
 };
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -179,13 +179,62 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     const MSG_LIMIT: usize = 500;
     let raw_text: String = line.trailing.chars().take(MSG_LIMIT * 2).collect();
     let emotes_raw = line.tag("emotes");
-    // Resolve ranges on the raw IRC text BEFORE stripping invisible tag chars.
+    // Resolve ranges on the original raw IRC text FIRST, before stripping the
+    // redundant reply mention prefix or invisible anti-duplicate tag chars.
     let raw_emotes = if emotes_raw.is_empty() {
         Vec::new()
     } else {
         parse_emotes_tag(emotes_raw, &raw_text)
     };
-    let (mut text, mut emotes) = assemble_chat_text(&raw_text, &raw_emotes);
+
+    // Reply quote metadata from IRCv3 tags (used to decide whether the overlay
+    // renders a quote block, and reused below to avoid recomputing it).
+    let reply_parent_body = line.tag("reply-parent-msg-body");
+    let tag_reply_context = if reply_parent_body.is_empty() {
+        None
+    } else {
+        let parent_name = line.tag("reply-parent-display-name");
+        let author = if parent_name.is_empty() {
+            line.tag("reply-parent-user-login")
+        } else {
+            parent_name
+        };
+        let snippet = unescape_irc_tag(reply_parent_body);
+        if author.is_empty() || snippet.is_empty() {
+            None
+        } else {
+            Some(ReplyContext {
+                author: author.to_owned(),
+                snippet: truncate_snippet(&snippet, 160),
+            })
+        }
+    };
+    let has_reply_tags = !line.tag("reply-parent-msg-id").is_empty()
+        || !line.tag("reply-parent-user-login").is_empty()
+        || !line.tag("reply-parent-display-name").is_empty();
+
+    let mut body_raw = raw_text;
+    let mut raw_emotes = raw_emotes;
+    // Strip Twitch's prepended `@<reply_user> ` ONLY when the reply quote block
+    // will actually be drawn, shifting emote ranges into the rebased text.
+    if has_reply_tags && tag_reply_context.is_some() {
+        if let Some(prefix_chars) = reply_mention_prefix_len(
+            &body_raw,
+            line.tag("reply-parent-user-login"),
+            line.tag("reply-parent-display-name"),
+        ) {
+            body_raw = body_raw.chars().skip(prefix_chars).collect();
+            let mut shifted = Vec::with_capacity(raw_emotes.len());
+            for (s, e, id) in raw_emotes {
+                if s >= prefix_chars {
+                    shifted.push((s - prefix_chars, e - prefix_chars, id));
+                }
+            }
+            raw_emotes = shifted;
+        }
+    }
+
+    let (mut text, mut emotes) = assemble_chat_text(&body_raw, &raw_emotes);
     // 7TV channel emotes: match whole words not already covered by a Twitch emote.
     let seventv_map = state.seventv_emotes.clone();
     if !seventv_map.is_empty() {
@@ -272,40 +321,23 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
 
     // Prefer IRCv3 reply tags, otherwise resolve ANY `@mention` in the text
     // against the ring buffer of the last 100 parsed messages.
-    let reply_context = {
-        let parent_body = line.tag("reply-parent-msg-body");
-        let parent_name = line.tag("reply-parent-display-name");
-        if !parent_body.is_empty() {
-            let author = if parent_name.is_empty() {
-                line.tag("reply-parent-user-login")
-            } else {
-                parent_name
-            };
-            let snippet = unescape_irc_tag(parent_body);
-            if author.is_empty() || snippet.is_empty() {
-                None
-            } else {
-                Some(ReplyContext {
-                    author: author.to_owned(),
-                    snippet: truncate_snippet(&snippet, 160),
-                })
-            }
-        } else {
-            mention_names(&text).iter().find_map(|mentioned| {
-                let target = mentioned.to_ascii_lowercase();
-                state.recent_messages.iter().rev().find_map(|prev| {
-                    let prev_login = prev.display_name.to_ascii_lowercase();
-                    if prev_login == target {
-                        Some(ReplyContext {
-                            author: prev.display_name.clone(),
-                            snippet: truncate_snippet(&prev.text, 160),
-                        })
-                    } else {
-                        None
-                    }
-                })
+    let reply_context = if reply_parent_body.is_empty() {
+        mention_names(&text).iter().find_map(|mentioned| {
+            let target = mentioned.to_ascii_lowercase();
+            state.recent_messages.iter().rev().find_map(|prev| {
+                let prev_login = prev.display_name.to_ascii_lowercase();
+                if prev_login == target {
+                    Some(ReplyContext {
+                        author: prev.display_name.clone(),
+                        snippet: truncate_snippet(&prev.text, 160),
+                    })
+                } else {
+                    None
+                }
             })
-        }
+        })
+    } else {
+        tag_reply_context
     };
 
     state.stats.record_message(
@@ -393,7 +425,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     if needs_translation {
         handle.send_command(ControlCommand::Translate {
             text: censored_text.clone(),
-            name_color: name_color.clone(),
         });
     }
     if first_msg {
