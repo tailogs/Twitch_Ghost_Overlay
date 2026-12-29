@@ -1,6 +1,8 @@
 //! Shared control-panel UI palette, symmetrical card/scroll layout helpers and widgets.
 
 use crate::app::{hex_to_srgb, srgb_to_hex};
+use crate::config::{AlertPermission, ChatRoleFilter, EmoteDisplayMode};
+use crate::i18n::{tr, Lang};
 use crate::overlay::hex_color;
 use crate::theme::ThemeFile;
 use egui::{Color32, Context, RichText, Ui};
@@ -473,4 +475,111 @@ pub(crate) fn settings_color_row(ui: &mut Ui, label: &str, value: &mut String, t
                 .color(theme.muted),
         );
     });
+}
+
+/// Localized short label for an alert permission tier.
+pub(crate) fn permission_label(permission: AlertPermission, language: Lang) -> &'static str {
+    match permission {
+        AlertPermission::All => tr(language, "perm_all"),
+        AlertPermission::FollowersPlus => tr(language, "perm_followers_plus"),
+        AlertPermission::SubscribersPlus => tr(language, "perm_subscribers_plus"),
+        AlertPermission::ModsAndBroadcaster => tr(language, "perm_mods_broadcaster"),
+        AlertPermission::BroadcasterOnly => tr(language, "perm_broadcaster_only"),
+    }
+}
+
+/// Full-width permission selector shared by the global and per-alert rows.
+pub(crate) fn alert_permission_combo(
+    ui: &mut Ui,
+    id: &str,
+    current: AlertPermission,
+    language: Lang,
+) -> Option<AlertPermission> {
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(permission_label(current, language))
+        .show_ui(ui, |ui| {
+            for option in [
+                AlertPermission::All,
+                AlertPermission::FollowersPlus,
+                AlertPermission::SubscribersPlus,
+                AlertPermission::ModsAndBroadcaster,
+                AlertPermission::BroadcasterOnly,
+            ] {
+                if ui
+                    .selectable_label(current == option, permission_label(option, language))
+                    .clicked()
+                {
+                    picked = Some(option);
+                }
+            }
+        });
+    picked
+}
+
+/// Full-width chat audience role selector for the Filters tab.
+pub(crate) fn chat_role_combo(
+    ui: &mut Ui,
+    id: &str,
+    current: ChatRoleFilter,
+    language: Lang,
+) -> Option<ChatRoleFilter> {
+    let label = |value: ChatRoleFilter| -> &'static str {
+        match value {
+            ChatRoleFilter::All => tr(language, "role_all"),
+            ChatRoleFilter::FollowersPlus => tr(language, "role_followers_plus"),
+            ChatRoleFilter::SubscribersPlus => tr(language, "role_subscribers_plus"),
+            ChatRoleFilter::ModsAndBroadcaster => tr(language, "role_mods_broadcaster"),
+        }
+    };
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(label(current))
+        .show_ui(ui, |ui| {
+            for option in [
+                ChatRoleFilter::All,
+                ChatRoleFilter::FollowersPlus,
+                ChatRoleFilter::SubscribersPlus,
+                ChatRoleFilter::ModsAndBroadcaster,
+            ] {
+                if ui.selectable_label(current == option, label(option)).clicked() {
+                    picked = Some(option);
+                }
+            }
+        });
+    picked
+}
+
+/// Full-width emote/sticker display mode selector for the Filters tab.
+pub(crate) fn emote_mode_combo(
+    ui: &mut Ui,
+    id: &str,
+    current: EmoteDisplayMode,
+    language: Lang,
+) -> Option<EmoteDisplayMode> {
+    let label = |value: EmoteDisplayMode| -> &'static str {
+        match value {
+            EmoteDisplayMode::All => tr(language, "emote_all"),
+            EmoteDisplayMode::OnlyWithEmotesOrStickers => tr(language, "emote_only_with"),
+            EmoteDisplayMode::IgnoreEmoteOnlyMessages => tr(language, "emote_ignore_only"),
+        }
+    };
+    let mut picked = None;
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .selected_text(label(current))
+        .show_ui(ui, |ui| {
+            for option in [
+                EmoteDisplayMode::All,
+                EmoteDisplayMode::OnlyWithEmotesOrStickers,
+                EmoteDisplayMode::IgnoreEmoteOnlyMessages,
+            ] {
+                if ui.selectable_label(current == option, label(option)).clicked() {
+                    picked = Some(option);
+                }
+            }
+        });
+    picked
 }

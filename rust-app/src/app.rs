@@ -759,23 +759,19 @@ impl eframe::App for OverlayApp {
         // animated GIF/WebP emote. Static messages/alerts schedule a single
         // wake-up (alert expiry) instead of per-frame repaints, and an empty
         // overlay schedules no timer at all.
-        let (fps_30, alert_duration_ms) = {
+        let (fps_30, side_gradient, alerts) = {
             let state = self.handle.state();
-            let duration = self
-                .overlay_view
-                .active_alert_index()
-                .and_then(|idx| state.alerts.alerts.get(idx).map(|a| a.duration))
-                .unwrap_or(4000);
-            (state.overlay.fps_30, duration)
+            (state.overlay.fps_30, state.overlay.card_side_gradient, state.alerts.clone())
         };
         let min_frame = Duration::from_millis(if fps_30 { 33 } else { 16 });
         let next_wake = if overlay_visible {
-            let side_gradient = {
-                let state = self.handle.state();
-                state.overlay.card_side_gradient
-            };
-            self.overlay_view
-                .next_wake(animation_mode, animate_emotes, min_frame, Some(alert_duration_ms), side_gradient)
+            self.overlay_view.next_wake(
+                animation_mode,
+                animate_emotes,
+                min_frame,
+                &alerts,
+                side_gradient,
+            )
         } else {
             None
         };
@@ -820,7 +816,9 @@ pub(crate) struct ControlUi {
     pub(crate) alert_keywords_input: String,
     pub(crate) alert_image_input: String,
     pub(crate) alert_label_input: String,
-    pub(crate) alert_duration_input: String,
+    pub(crate) alert_permission: crate::config::AlertPermission,
+    pub(crate) alert_cooldown_sec: u32,
+    pub(crate) alert_duration_ms: u64,
     pub(crate) selected_alert: Option<usize>,
     pub(crate) synced_alert: Option<usize>,
     pub(crate) update_check: UpdateCheck,
@@ -859,7 +857,9 @@ impl ControlUi {
             alert_keywords_input: String::new(),
             alert_image_input: String::new(),
             alert_label_input: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
-            alert_duration_input: "4000".to_owned(),
+            alert_permission: crate::config::AlertPermission::default(),
+            alert_cooldown_sec: 0,
+            alert_duration_ms: 4000,
             selected_alert: None,
             synced_alert: None,
             update_check: UpdateCheck::Idle,

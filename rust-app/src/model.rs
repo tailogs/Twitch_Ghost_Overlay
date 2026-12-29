@@ -20,14 +20,11 @@ pub enum SystemStyle {
     Ban,
     Timeout,
     Clear,
-    Alert,
     Whisper,
     Raid,
     Sub,
     GiftSub,
     Bits,
-    Reward,
-    Highlight,
     Announce,
     FirstMsg,
 }
@@ -45,14 +42,11 @@ impl SystemStyle {
             Self::Ban => ("BAN", "#FF5555", None),
             Self::Timeout => ("TIMEOUT", "#FF8800", None),
             Self::Clear => ("", "#FFAA00", None),
-            Self::Alert => ("ALERT", "#FFD700", None),
             Self::Whisper => ("WHISPER", "#FF88CC", None),
             Self::Raid => ("RAID", "#FF8800", Some("#1e0d00")),
             Self::Sub => ("SUB", "#00FFAA", Some("#001e0d")),
             Self::GiftSub => ("GIFT", "#FFCC44", Some("#1e1800")),
             Self::Bits => ("BITS", "#9146FF", Some("#10001e")),
-            Self::Reward => ("REWARD", "#FFD700", Some("#1e1800")),
-            Self::Highlight => ("*", "#FFFF44", Some("#1e1e00")),
             Self::Announce => ("ANN", "#44DDFF", Some("#00151e")),
             Self::FirstMsg => ("HI", "#FF88CC", Some("#1e0015")),
         }
@@ -61,8 +55,7 @@ impl SystemStyle {
     pub fn is_framed(self) -> bool {
         matches!(
             self,
-            Self::Raid | Self::Sub | Self::GiftSub | Self::Bits | Self::Reward
-                | Self::Highlight | Self::Announce | Self::FirstMsg
+            Self::Raid | Self::Sub | Self::GiftSub | Self::Bits | Self::Announce | Self::FirstMsg
         )
     }
 }
@@ -72,6 +65,24 @@ impl SystemStyle {
 pub struct ReplyContext {
     pub author: String,
     pub snippet: String,
+}
+
+/// Inline alert attached to the triggering user's chat card.
+#[derive(Debug, Clone)]
+pub struct ChatAlert {
+    pub index: usize,
+    /// Token tying the async image download back to this exact trigger.
+    pub token: u64,
+    pub started_at: Instant,
+}
+
+/// Deferred `USERNOTICE` awaiting its companion `PRIVMSG`.
+#[derive(Debug, Clone)]
+pub struct PendingNotice {
+    pub login: String,
+    pub msg_id: String,
+    pub custom_reward_id: String,
+    pub received_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -86,6 +97,9 @@ pub struct ChatMessage {
     /// True when the message was produced by a Channel Points text reward
     /// (IRCv3 `custom-reward-id` tag). Rendered with an accent card + badge.
     pub is_reward: bool,
+    /// True for Twitch's `highlighted-message` PRIVMSG. Rendered with a compact
+    /// highlighted badge and subtle accent edge inside the chat card.
+    pub is_twitch_highlight: bool,
     pub timestamp: String,
     pub command_response: Option<String>,
     pub censored: Vec<(usize, usize)>,
@@ -105,6 +119,8 @@ pub struct ChatMessage {
     pub created_at: Instant,
     /// Set when a message starts its exit animation.
     pub exiting_at: Option<Instant>,
+    /// Inline keyword alert rendered inside this card until its duration expires.
+    pub alert: Option<ChatAlert>,
 }
 
 #[derive(Debug, Clone)]
@@ -130,6 +146,8 @@ pub enum UiEvent {
     Alert {
         index: usize,
         bytes: Option<Vec<u8>>,
+        /// `0` identifies a UI test alert; positive tokens belong to a chat card.
+        token: u64,
     },
     Emote {
         id: String,
@@ -190,6 +208,7 @@ pub enum ControlCommand {
     FetchAlert {
         index: usize,
         url: String,
+        token: u64,
     },
     FetchClipPreview {
         slug: String,
@@ -227,8 +246,12 @@ pub struct SharedState {
     pub alerts: AlertsConfig,
     pub stats: Stats,
     pub connection: ConnectionState,
-    /// Keyword -> last time (epoch seconds) the alert fired.
+    /// Cooldown key (`global`, `alert_<index>`) -> last fire time (epoch seconds).
     pub alert_last_fired: std::collections::HashMap<String, u64>,
+    /// Monotonic token assigned to each keyword alert trigger (starts at 1).
+    pub next_alert_token: u64,
+    /// Recent `USERNOTICE` cards deferred until their companion `PRIVMSG`.
+    pub pending_usernotice: VecDeque<PendingNotice>,
     /// Seen message ids (bounded).
     pub seen_ids: VecDeque<String>,
     /// Ring buffer of the last 100 parsed chat messages for `@mention` reply lookup.
@@ -260,6 +283,8 @@ impl SharedState {
             stats: Stats::new(),
             connection: ConnectionState::default(),
             alert_last_fired: std::collections::HashMap::new(),
+            next_alert_token: 1,
+            pending_usernotice: VecDeque::with_capacity(12),
             seen_ids: VecDeque::with_capacity(1000),
             recent_messages: VecDeque::with_capacity(100),
             links,

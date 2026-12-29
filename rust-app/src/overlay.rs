@@ -297,11 +297,13 @@ pub struct OverlayView {
     emotes: HashMap<String, EmoteAnim>,
     emote_bytes: HashMap<String, Vec<u8>>,
     last_high_quality: Option<bool>,
-    alert_anims: HashMap<usize, EmoteAnim>,
+    /// Alert images keyed by trigger token (`0` = UI test alert).
+    alert_anims: HashMap<u64, EmoteAnim>,
     clip_thumbnails: HashMap<String, TextureHandle>,
     /// Cache for viewer media (GIF/WebP) keyed by URL.
     media_cache: HashMap<String, EmoteAnim>,
-    active_alert: Option<(usize, Instant)>,
+    /// Standalone compact test alert (keyword alerts live inside chat cards).
+    test_alert: Option<(usize, Instant)>,
     content_height: f32,
 }
 
@@ -315,19 +317,20 @@ impl OverlayView {
             alert_anims: HashMap::new(),
             clip_thumbnails: HashMap::new(),
             media_cache: HashMap::new(),
-            active_alert: None,
+            test_alert: None,
             content_height: 0.0,
         }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.active_alert = None;
+        self.test_alert = None;
+        self.alert_anims.clear();
     }
 
     /// True when the overlay has nothing on screen and needs no timer repaints.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.active_alert.is_none()
+        self.entries.is_empty() && self.test_alert.is_none()
     }
 
     /// Exact time until the soonest VISIBLE animated emote advances to its next frame.
@@ -382,7 +385,10 @@ impl OverlayView {
             }
             match entry {
                 OverlayEntry::Chat { message, .. } => {
-                    message.is_reward || message.is_bot || message.is_highlighted
+                    message.is_reward
+                        || message.is_twitch_highlight
+                        || message.is_bot
+                        || message.is_highlighted
                 }
                 OverlayEntry::System { .. } => true,
             }
@@ -394,17 +400,23 @@ impl OverlayView {
         mode != AnimationMode::None && self.entries.iter().any(|entry| entry.is_animating(mode))
     }
 
-    pub fn active_alert_index(&self) -> Option<usize> {
-        self.active_alert.map(|(index, _)| index)
-    }
-
     pub fn has_animated_alert(&self, animate_emotes: bool) -> bool {
-        let Some((index, _)) = self.active_alert else { return false; };
-        animate_emotes
-            && self
-                .alert_anims
-                .get(&index)
-                .is_some_and(|anim| anim.frames.len() > 1)
+        if !animate_emotes {
+            return false;
+        }
+        if self.test_alert.is_some()
+            && self.alert_anims.get(&0).is_some_and(|anim| anim.frames.len() > 1)
+        {
+            return true;
+        }
+        self.entries.iter().any(|entry| match entry {
+            OverlayEntry::Chat { message, .. } => message.alert.as_ref().is_some_and(|alert| {
+                self.alert_anims
+                    .get(&alert.token)
+                    .is_some_and(|anim| anim.frames.len() > 1)
+            }),
+            OverlayEntry::System { .. } => false,
+        })
     }
 
     pub fn has_visible_animated_emote(&self) -> bool {
@@ -438,13 +450,54 @@ impl OverlayView {
         false
     }
 
+    /// Deadline until an inline alert either advances its animated image or
+    /// collapses at the end of its configured duration.
+    fn inline_alert_wait(
+        &self,
+        token: u64,
+        started: Instant,
+        duration_ms: u64,
+        animate_emotes: bool,
+        min_frame: Duration,
+    ) -> Option<Duration> {
+        let total = Duration::from_millis(duration_ms.clamp(500, 60_000));
+        let elapsed = started.elapsed();
+        if elapsed >= total {
+            return Some(min_frame);
+        }
+        let until_expiry = total.saturating_sub(elapsed);
+        let animated = animate_emotes
+            && self
+                .alert_anims
+                .get(&token)
+                .is_some_and(|anim| anim.frames.len() > 1);
+        if animated {
+            Some(
+                self.alert_anims
+                    .get(&token)
+                    .and_then(next_emote_delay)
+                    .map(|d| d.max(min_frame).min(until_expiry))
+                    .unwrap_or(until_expiry),
+            )
+        } else {
+            Some(until_expiry)
+        }
+    }
+
     /// Compute the next repaint deadline. Returns None when the UI can sleep.
-    /// Continuous 30/60 FPS only during entrance/exit animations, visible alerts
+    /// Continuous 30/60 FPS only during entrance/exit animations, inline alerts
     /// with animated images, or visible multi-frame animated GIF/WebP emotes.
     /// Static messages/alerts schedule a single wake-up (e.g. alert expiry) instead
     /// of per-frame repaints. Empty overlay schedules no timer at all.
-    pub fn next_wake(&self, mode: AnimationMode, animate_emotes: bool, min_frame: Duration, alert_duration_ms: Option<u64>, card_side_gradient: bool) -> Option<Duration> {
-        if self.entries.is_empty() && self.active_alert.is_none() {
+    pub fn next_wake(
+        &self,
+        mode: AnimationMode,
+        animate_emotes: bool,
+        min_frame: Duration,
+        alerts: &AlertsConfig,
+        card_side_gradient: bool,
+    ) -> Option<Duration> {
+        if self.is_empty() {
             return None;
         }
 
@@ -461,38 +514,47 @@ impl OverlayView {
         }
 
         let mut wake: Option<Duration> = None;
-
-        // Alert banner visible: animate only when it has a multi-frame image.
-        // Otherwise wake once at expiry so it disappears without per-frame ticks.
-        if let Some((index, started)) = self.active_alert {
-            let total = Duration::from_millis(alert_duration_ms.unwrap_or(4000).clamp(500, 60_000));
-            let elapsed = started.elapsed();
-            if elapsed >= total {
-                return Some(min_frame);
+        let mut add_wait = |wait: Option<Duration>| {
+            if let Some(w) = wait {
+                wake = Some(wake.map_or(w, |cur| cur.min(w)));
             }
-            let until_expiry = total.saturating_sub(elapsed);
-            let alert_animated = animate_emotes
-                && self
-                    .alert_anims
-                    .get(&index)
-                    .is_some_and(|anim| anim.frames.len() > 1);
-            let alert_wait = if alert_animated {
-                self.alert_anims
-                    .get(&index)
-                    .and_then(next_emote_delay)
-                    .map(|d| d.max(min_frame))
-                    .unwrap_or(min_frame)
-            } else {
-                until_expiry
-            };
-            wake = Some(wake.map_or(alert_wait, |cur| cur.min(alert_wait)));
+        };
+
+        // Inline keyword alerts attached to chat cards.
+        for entry in &self.entries {
+            if let OverlayEntry::Chat { message, .. } = entry {
+                if let Some(alert) = &message.alert {
+                    let duration = alerts
+                        .alerts
+                        .get(alert.index)
+                        .map_or(4000, |a| a.duration);
+                    add_wait(self.inline_alert_wait(
+                        alert.token,
+                        alert.started_at,
+                        duration,
+                        animate_emotes,
+                        min_frame,
+                    ));
+                }
+            }
+        }
+        // Standalone test alert (no triggering chat card).
+        if let Some((index, started)) = self.test_alert {
+            let duration = alerts.alerts.get(index).map_or(4000, |a| a.duration);
+            add_wait(self.inline_alert_wait(
+                0,
+                started,
+                duration,
+                animate_emotes,
+                min_frame,
+            ));
         }
 
         // Visible multi-frame animated emotes.
         if animate_emotes {
             if let Some(delay) = self.next_emote_repaint() {
                 let d = delay.max(min_frame);
-                wake = Some(wake.map_or(d, |cur| cur.min(d)));
+                add_wait(Some(d));
             }
         }
 
@@ -544,7 +606,8 @@ impl OverlayView {
             }
             UiEvent::Clear => {
                 self.entries.clear();
-                self.active_alert = None;
+                self.test_alert = None;
+                self.alert_anims.clear();
             }
             UiEvent::Delete { id } => {
                 self.entries.retain(|entry| match entry {
@@ -552,28 +615,31 @@ impl OverlayView {
                     _ => true,
                 });
             }
-            UiEvent::Alert { index, bytes } => {
-                // An image arriving milliseconds after the initial test/keyword
-                // event must not restart the alert duration from zero.
-                let same_recent = matches!(
-                    self.active_alert,
-                    Some((active_index, started))
-                        if active_index == index && started.elapsed() < Duration::from_millis(500)
-                );
-                if !same_recent {
-                    self.active_alert = Some((index, Instant::now()));
+            UiEvent::Alert { index, bytes, token } => {
+                // For a UI test alert (`token == 0`), an image arriving
+                // milliseconds after the initial event must not restart the
+                // duration from zero. Keyword alerts (`token > 0`) carry their
+                // own start time on the triggering `ChatMessage`.
+                if token == 0 && bytes.is_none() {
+                    self.test_alert = Some((index, Instant::now()));
                 }
                 match bytes {
                     Some(bytes) => {
-                        if let Some(anim) = load_alert_anim(ctx, &format!("alert_{}", index), &bytes)
+                        if let Some(anim) =
+                            load_alert_anim(ctx, &format!("alert_{}_{}", index, token), &bytes)
                         {
-                            self.alert_anims.insert(index, anim);
+                            if self.alert_anims.len() >= 16 {
+                                if let Some(oldest) = self.alert_anims.keys().next().copied() {
+                                    self.alert_anims.remove(&oldest);
+                                }
+                            }
+                            self.alert_anims.insert(token, anim);
                         } else {
-                            self.alert_anims.remove(&index);
+                            self.alert_anims.remove(&token);
                         }
                     }
                     None => {
-                        self.alert_anims.remove(&index);
+                        self.alert_anims.remove(&token);
                     }
                 }
             }
@@ -883,6 +949,7 @@ impl OverlayView {
                                                         clip_slug.as_deref(),
                                                         clip_title.as_deref(),
                                                         config,
+                                                        alerts,
                                                         scaled_font.clone(),
                                                         palette,
                                                         language,
@@ -950,7 +1017,7 @@ impl OverlayView {
             }
         });
 
-        self.draw_alert(ui, config, alerts, palette, s);
+        self.draw_test_alert(ui, config, alerts, palette, s, card_max_width, right_side);
         self.draw_viewport_chrome(
             ui, &ctx, palette, language, s, effective_rect, resize_highlight,
             config.overlay_unlocked,
@@ -1151,16 +1218,26 @@ impl OverlayView {
         clip_slug: Option<&str>,
         clip_title: Option<&str>,
         config: &OverlayConfig,
+        alerts: &AlertsConfig,
         font: FontId,
         palette: OverlayPalette,
         language: Lang,
         ui_scale: f32,
         right_side: bool,
     ) -> f32 {
-        // Channel Points text rewards get a crisp accent border + subtle tint so
-        // they stand out from normal chat, Twitch-chat style.
-        let (frame_fill, frame_stroke) = if message.is_reward {
-            let tint = palette.reward_accent;
+        // Channel Points text rewards and Twitch highlighted messages get a
+        // crisp accent border + subtle tint so they stand out from normal chat.
+        let accented = message.is_reward || message.is_twitch_highlight;
+        let (frame_fill, frame_stroke) = if accented {
+            let tint = if message.is_reward {
+                palette.reward_accent
+            } else {
+                if palette.dark {
+                    Color32::from_rgb(255, 215, 0)
+                } else {
+                    Color32::from_rgb(161, 98, 7)
+                }
+            };
             let fill = Color32::from_rgba_unmultiplied(
                 ((palette.card_bg.r() as u16 + tint.r() as u16 * 2) / 3) as u8,
                 ((palette.card_bg.g() as u16 + tint.g() as u16 * 2) / 3) as u8,
@@ -1190,32 +1267,46 @@ impl OverlayView {
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0 * ui_scale;
 
-                        // Localized "Channel Reward" badge above the message text.
-                        if message.is_reward {
+                        // Compact localized badge above the message text for
+                        // Channel Points rewards and Twitch highlights.
+                        let badge_label = if message.is_reward {
+                            Some(tr(language, "reward_badge"))
+                        } else if message.is_twitch_highlight {
+                            Some(tr(language, "highlight_badge"))
+                        } else {
+                            None
+                        };
+                        if let Some(label) = badge_label {
                             let badge_font = bold_font((font.size * 0.82).max(9.0 * ui_scale));
-                            let label = tr(language, "reward_badge");
+                            let accent = if message.is_reward {
+                                palette.reward_accent
+                            } else if palette.dark {
+                                Color32::from_rgb(255, 215, 0)
+                            } else {
+                                Color32::from_rgb(161, 98, 7)
+                            };
                             let galley = ui.painter().layout_no_wrap(
                                 label.to_owned(),
                                 badge_font,
-                                palette.reward_accent,
+                                accent,
                             );
                             let pad = egui::vec2(7.0 * ui_scale, 2.0 * ui_scale);
                             let (badge_rect, _) =
                                 ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
                             let tint = Color32::from_rgba_unmultiplied(
-                                palette.reward_accent.r(),
-                                palette.reward_accent.g(),
-                                palette.reward_accent.b(),
+                                accent.r(),
+                                accent.g(),
+                                accent.b(),
                                 28,
                             );
                             ui.painter().rect_filled(badge_rect, 4.0 * ui_scale, tint);
                             ui.painter().rect_stroke(
                                 badge_rect,
                                 4.0 * ui_scale,
-                                egui::Stroke::new(1.0_f32, palette.reward_accent),
+                                egui::Stroke::new(1.0_f32, accent),
                                 egui::StrokeKind::Inside,
                             );
-                            ui.painter().galley(badge_rect.min + pad, galley, palette.reward_accent);
+                            ui.painter().galley(badge_rect.min + pad, galley, accent);
                         }
 
                         // Wrapped 3-line reply quote box stays strictly inside this
@@ -1310,6 +1401,21 @@ impl OverlayView {
                             },
                         );
 
+                        // Inline keyword alert attached to this message card;
+                        // collapses automatically after the alert's duration.
+                        if let Some(alert) = &message.alert {
+                            self.draw_inline_alert(
+                                ui,
+                                alert,
+                                config,
+                                alerts,
+                                font.clone(),
+                                palette,
+                                ui_scale,
+                                right_side,
+                            );
+                        }
+
                         // Compact clip preview sub-card (thumbnail + 2-line title).
                         if let Some(slug) = clip_slug {
                             let thumbnail = self.clip_thumbnails.get(slug);
@@ -1398,8 +1504,8 @@ impl OverlayView {
                 );
             });
         // Known chat bots / promo links get an amber accent bar; reward cards
-        // use the reward accent instead (bot styling wins if both apply).
-        if message.is_bot || message.is_reward {
+        // use the reward accent and Twitch highlights a gold accent edge.
+        if message.is_bot || accented {
             let rect = frame.response.rect;
             let bar_w = 3.5 * ui_scale;
             let bar_rect = if right_side {
@@ -1409,19 +1515,29 @@ impl OverlayView {
             };
             let bar = if message.is_bot {
                 palette.bot_accent
-            } else {
+            } else if message.is_reward {
                 palette.reward_accent
+            } else if palette.dark {
+                Color32::from_rgb(255, 215, 0)
+            } else {
+                Color32::from_rgb(161, 98, 7)
             };
             ui.painter().rect_filled(bar_rect, 1.5 * ui_scale, bar);
         }
         // Soft horizontal accent gradient on highlighted/accented cards.
         if config.card_side_gradient
-            && (message.is_reward || message.is_bot || message.is_highlighted)
+            && (accented || message.is_bot || message.is_highlighted)
         {
             let accent = if message.is_bot {
                 palette.bot_accent
             } else if message.is_reward {
                 palette.reward_accent
+            } else if message.is_twitch_highlight {
+                if palette.dark {
+                    Color32::from_rgb(255, 215, 0)
+                } else {
+                    Color32::from_rgb(161, 98, 7)
+                }
             } else {
                 let c = hex_color(
                     &config.translation_color,
@@ -1552,9 +1668,8 @@ impl OverlayView {
         card_side_gradient: bool,
         age: f32,
     ) -> f32 {
-        let is_bot = matches!(style, SystemStyle::Reward)
-            && (text.to_ascii_lowercase().contains("https://")
-                || text.to_ascii_lowercase().contains("http://"));
+        let is_bot = text.to_ascii_lowercase().contains("https://")
+            || text.to_ascii_lowercase().contains("http://");
         let bar = if is_bot { palette.bot_accent } else { palette.accent };
         let response = egui::Frame::default()
             .fill(palette.card_bg)
@@ -1691,83 +1806,174 @@ impl OverlayView {
         }
     }
 
-    fn draw_alert(
-        &mut self,
+    /// Compact inline alert sub-card rendered inside the triggering user's chat
+    /// card (`\u{2726} <label>` badge + smoothly scaled image/GIF), fading out
+    /// over the last 250 ms of its duration while the message stays readable.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_inline_alert(
+        &self,
+        ui: &mut Ui,
+        alert: &crate::model::ChatAlert,
+        config: &OverlayConfig,
+        alerts: &AlertsConfig,
+        font: FontId,
+        palette: OverlayPalette,
+        ui_scale: f32,
+        right_side: bool,
+    ) {
+        let Some(def) = alerts.alerts.get(alert.index) else { return; };
+        let duration = def.duration.clamp(500, 60_000);
+        let elapsed_ms = alert.started_at.elapsed().as_millis();
+        if elapsed_ms >= u128::from(duration) {
+            return;
+        }
+        let remaining_ms = (duration as u128 - elapsed_ms) as u64;
+        let fade = (remaining_ms as f32 / 250.0).clamp(0.0, 1.0);
+        let width = ui.available_width().max(40.0 * ui_scale);
+        let align = if right_side { egui::Align::Max } else { egui::Align::Min };
+        ui.scope(|ui| {
+            ui.multiply_opacity(fade);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(align).with_cross_justify(false),
+                |ui| {
+                    ui.set_max_width(width);
+                    self.draw_alert_body(
+                        ui,
+                        alert.index,
+                        alert.token,
+                        config,
+                        alerts,
+                        font,
+                        palette,
+                        ui_scale,
+                        align,
+                    );
+                },
+            );
+        });
+    }
+
+    /// Compact standalone alert used only by the control panel's "Test alert"
+    /// button (there is no triggering chat card). Anchored at the top of the
+    /// chat column at card width instead of a large centered popup.
+    fn draw_test_alert(
+        &self,
         ui: &mut Ui,
         config: &OverlayConfig,
         alerts: &AlertsConfig,
         palette: OverlayPalette,
-        s: f32,
+        ui_scale: f32,
+        card_width: f32,
+        right_side: bool,
     ) {
-        let Some((index, started)) = self.active_alert else {
-            return;
-        };
-        let Some(alert) = alerts.alerts.get(index) else {
-            self.active_alert = None;
-            return;
-        };
-        let duration_ms = alert.duration.clamp(500, 60_000);
-        if started.elapsed().as_millis() >= duration_ms as u128 {
-            self.active_alert = None;
+        let Some((index, started)) = self.test_alert else { return; };
+        let duration = alerts
+            .alerts
+            .get(index)
+            .map_or(4000, |def| def.duration.clamp(500, 60_000));
+        let elapsed_ms = started.elapsed().as_millis();
+        if elapsed_ms >= u128::from(duration) {
             return;
         }
+        let remaining_ms = (duration as u128 - elapsed_ms) as u64;
+        let fade = (remaining_ms as f32 / 250.0).clamp(0.0, 1.0);
+        let width = card_width.min(ui.available_width()).max(60.0 * ui_scale);
+        let align = if right_side { egui::Align::Max } else { egui::Align::Min };
+        ui.scope(|ui| {
+            ui.multiply_opacity(fade);
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 0.0),
+                egui::Layout::top_down(align).with_cross_justify(false),
+                |ui| {
+                    ui.set_max_width(width);
+                    self.draw_alert_body(
+                        ui,
+                        index,
+                        0,
+                        config,
+                        alerts,
+                        FontId::monospace((14.0 * ui_scale).round()),
+                        palette,
+                        ui_scale,
+                        align,
+                    );
+                },
+            );
+        });
+        ui.add_space(6.0 * ui_scale);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_alert_body(
+        &self,
+        ui: &mut Ui,
+        index: usize,
+        token: u64,
+        config: &OverlayConfig,
+        alerts: &AlertsConfig,
+        font: FontId,
+        palette: OverlayPalette,
+        ui_scale: f32,
+        align: egui::Align,
+    ) {
         let gold = if palette.dark {
             Color32::from_rgb(255, 215, 0)
         } else {
             Color32::from_rgb(161, 98, 7)
         };
-        let rect = ui.max_rect();
-        let width = rect.width().min(290.0 * s).max(180.0 * s);
-        let height = rect.height().min(240.0 * s).max(130.0 * s);
-        let banner_rect = egui::Rect::from_center_size(
-            rect.center() - egui::vec2(0.0, 24.0 * s),
-            egui::vec2(width, height),
-        )
-        .intersect(rect);
-        let image_size = egui::vec2(
-            (banner_rect.width() - 28.0 * s).max(24.0),
-            (banner_rect.height() - 82.0 * s).max(24.0),
-        );
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(banner_rect), |ui| {
-            egui::Frame::default()
-                .fill(palette.card_bg)
-                .stroke(egui::Stroke::new(2.0 * s, gold))
-                .corner_radius(10.0 * s)
-                .inner_margin(egui::Margin::symmetric(
-                    (12.0 * s).round() as i8,
-                    (10.0 * s).round() as i8,
-                ))
-                .show(ui, |ui| {
-                    ui.set_clip_rect(banner_rect);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("\u{2726} ALERT \u{2726}")
-                                .size(11.0 * s)
-                                .strong()
-                                .color(gold),
-                        );
-                        ui.add_space(5.0 * s);
-                        if let Some(anim) = self.alert_anims.get(&index) {
-                            if let Some(texture) = current_emote_texture(anim, config.animate_emotes)
-                            {
-                                ui.add(
-                                    Image::new(SizedTexture::from_handle(texture))
-                                        .fit_to_exact_size(image_size),
-                                );
-                            }
-                        } else {
-                            ui.label(RichText::new("\u{2726}").size(56.0 * s).color(gold));
+        let label = alerts
+            .alerts
+            .get(index)
+            .map(|alert| truncate_two_lines(&alert.label, 40))
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| "ALERT".to_owned());
+        egui::Frame::default()
+            .fill(palette.card_bg)
+            .stroke(egui::Stroke::new(1.2 * ui_scale, gold))
+            .corner_radius(6.0 * ui_scale)
+            .inner_margin(egui::Margin::symmetric(
+                (7.0 * ui_scale).round() as i8,
+                (5.0 * ui_scale).round() as i8,
+            ))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::top_down(align).with_cross_justify(false), |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.0 * ui_scale;
+                    let badge_font = bold_font((font.size * 0.86).max(9.0 * ui_scale));
+                    let badge_text = format!("\u{2726} {}", label);
+                    let galley = ui.painter().layout_no_wrap(badge_text, badge_font, gold);
+                    let pad = egui::vec2(6.0 * ui_scale, 2.0 * ui_scale);
+                    let (badge_rect, _) =
+                        ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
+                    let tint = Color32::from_rgba_unmultiplied(gold.r(), gold.g(), gold.b(), 28);
+                    ui.painter().rect_filled(badge_rect, 4.0 * ui_scale, tint);
+                    ui.painter().galley(badge_rect.min + pad, galley, gold);
+
+                    // Smoothly scale the image to the chat card width with a
+                    // bounded height so tall or wide alerts never dominate chat.
+                    if let Some(anim) = self.alert_anims.get(&token) {
+                        if let Some(texture) =
+                            current_emote_texture(anim, config.animate_emotes)
+                        {
+                            let tex_size = texture.size_vec2();
+                            let max_w = (ui.available_width() - 4.0 * ui_scale).max(24.0);
+                            let max_h = 130.0 * ui_scale;
+                            let scale = (max_w / tex_size.x.max(1.0))
+                                .min(max_h / tex_size.y.max(1.0))
+                                .min(1.5);
+                            let size = egui::vec2(
+                                (tex_size.x * scale).max(1.0),
+                                (tex_size.y * scale).max(1.0),
+                            );
+                            ui.add(
+                                Image::new(SizedTexture::from_handle(texture))
+                                    .fit_to_exact_size(size)
+                                    .corner_radius(4.0 * ui_scale),
+                            );
                         }
-                        ui.add_space(6.0 * s);
-                        ui.label(
-                            RichText::new(alert.label.clone())
-                                .size(17.0 * s)
-                                .strong()
-                                .color(gold),
-                        );
-                    });
+                    }
                 });
-        });
+            });
     }
 }
 
@@ -2261,9 +2467,7 @@ fn light_system_text_color(
         SystemStyle::Info | SystemStyle::Clear => return fallback,
         SystemStyle::Connect | SystemStyle::Sub => Color32::from_rgb(15, 118, 110),
         SystemStyle::Event | SystemStyle::Announce => Color32::from_rgb(3, 105, 161),
-        SystemStyle::Warn | SystemStyle::Alert | SystemStyle::Highlight => {
-            Color32::from_rgb(161, 98, 7)
-        }
+        SystemStyle::Warn => Color32::from_rgb(161, 98, 7),
         SystemStyle::Error | SystemStyle::Ban | SystemStyle::Delete => {
             Color32::from_rgb(185, 28, 28)
         }
@@ -2271,7 +2475,6 @@ fn light_system_text_color(
         SystemStyle::Whisper | SystemStyle::FirstMsg => Color32::from_rgb(190, 24, 93),
         SystemStyle::GiftSub => Color32::from_rgb(113, 63, 18),
         SystemStyle::Bits => Color32::from_rgb(107, 33, 168),
-        SystemStyle::Reward => Color32::from_rgb(51, 65, 85),
     };
     // Clamp the mapped tone as a safety net so no status can ever be pale.
     let _ = style_color;

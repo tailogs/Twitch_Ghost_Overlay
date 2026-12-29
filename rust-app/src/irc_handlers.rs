@@ -1,14 +1,18 @@
 //! Translation of parsed IRC events into overlay messages.
 
+use crate::config::{has_badge, EmoteDisplayMode};
 use crate::irc_parse::IrcLine;
-use crate::model::{AppHandle, ChatMessage, ControlCommand, ReplyContext, SystemStyle, UiEvent};
+use crate::model::{
+    AppHandle, ChatAlert, ChatMessage, ControlCommand, PendingNotice, ReplyContext, SystemStyle,
+    UiEvent,
+};
 use crate::sanitize::{
     censor_profanity, format_duration, has_highlight, mention_names,
-    is_bot_message, is_invisible_tag_char, is_user_ignored, parse_emotes_tag,
-    process_chat_commands, reply_mention_prefix_len, sanitize_color, sanitize_message,
-    sanitize_plain_segment, sanitize_username, valid_emote_id,
+    is_bot_message, is_invisible_tag_char, is_user_ignored,
+    parse_bot_list, parse_emotes_tag, process_chat_commands, reply_mention_prefix_len,
+    sanitize_color, sanitize_message, sanitize_plain_segment, sanitize_username, valid_emote_id,
 };
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_COLORS: &[&str] = &[
     "#FF6699", "#00FFAA", "#FFAA00", "#66CCFF", "#FF66CC", "#AAFF66",
@@ -146,16 +150,48 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let timestamp = clock_string();
     crate::links::record_urls(handle, &line.trailing, &display_name, &name_color, &timestamp);
 
+    let badges = line.tag("badges");
+    let is_channel_owner = has_badge(badges, "broadcaster")
+        || state.connection.channel.as_deref().is_some_and(|channel| {
+            channel.trim().trim_start_matches('#').eq_ignore_ascii_case(&login)
+        });
+
+    // A companion `PRIVMSG` cancels the deferred `USERNOTICE` card for Twitch
+    // highlights and text-input Channel Points rewards, so the two never stack.
+    {
+        let now = Instant::now();
+        let msg_id = line.tag("msg-id");
+        let reward_id = line.tag("custom-reward-id");
+        state.pending_usernotice.retain(|notice| {
+            now.duration_since(notice.received_at) < Duration::from_secs(2)
+        });
+        if let Some(pos) = state.pending_usernotice.iter().position(|notice| {
+            notice.login == login
+                && ((msg_id == "highlighted-message" && notice.msg_id == "highlighted-message")
+                    || (!reward_id.is_empty()
+                        && !notice.custom_reward_id.is_empty()
+                        && notice.custom_reward_id == reward_id))
+        }) {
+            state.pending_usernotice.remove(pos);
+        }
+    }
+
+    let custom_bots = parse_bot_list(&state.overlay.custom_ignored_bots);
+    let hide_bots = state.overlay.hide_known_bots;
+    let role_filter = state.overlay.chat_role_filter;
     if is_user_ignored(
         &login,
         &state.filters.ignored_users,
-        state.filters.auto_filter_bots,
-    ) {
+        hide_bots,
+        &custom_bots,
+        is_channel_owner,
+    ) || (!is_channel_owner && !role_filter.allows(badges))
+    {
         state.stats.filtered_messages = state.stats.filtered_messages.saturating_add(1);
         return;
     }
 
-    let badge = if line.tag("badges").starts_with("broadcaster") {
+    let badge = if badges.starts_with("broadcaster") {
         Some("[LIVE]".to_owned())
     } else if line.tag("mod") == "1" {
         Some("[MOD]".to_owned())
@@ -216,8 +252,9 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let mut body_raw = raw_text;
     let mut raw_emotes = raw_emotes;
     // Strip Twitch's prepended `@<reply_user> ` ONLY when the reply quote block
-    // will actually be drawn, shifting emote ranges into the rebased text.
-    if has_reply_tags && tag_reply_context.is_some() {
+    // will actually be drawn and the user did not opt to keep the mention,
+    // shifting emote ranges into the rebased text.
+    if !state.overlay.keep_reply_mention && has_reply_tags && tag_reply_context.is_some() {
         if let Some(prefix_chars) = reply_mention_prefix_len(
             &body_raw,
             line.tag("reply-parent-user-login"),
@@ -292,26 +329,41 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     // rewards reach IRC: click-only rewards are never delivered to chat.
     let custom_reward = !line.tag("custom-reward-id").is_empty();
     let twitch_highlight = line.tag("msg-id") == "highlighted-message";
-    if custom_reward && text.is_empty() {
+    if (custom_reward || twitch_highlight) && text.is_empty() {
         // Twitch normally omits these, but keep a readable marker just in case.
         text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
     } else if twitch_highlight {
-        if text.is_empty() {
-            text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
-        } else {
-            text = format!("* {}", text);
+        // Twitch prepends `* ` to highlighted messages; the compact badge in the
+        // chat card replaces that marker.
+        if let Some(stripped) = text.strip_prefix("* ") {
+            text = stripped.to_owned();
         }
     }
-    if custom_reward || twitch_highlight {
-        drop(state);
-        if custom_reward {
-            system(handle, format!("{} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43B} \u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{443}", display_name), SystemStyle::Reward);
-        } else {
-            system(handle, format!("{} \u{43F}\u{43E}\u{434}\u{441}\u{432}\u{435}\u{442}\u{438}\u{43B} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{435}", display_name), SystemStyle::Highlight);
+
+    let viewer_media_enabled = state.overlay.viewer_media_enabled;
+    let clip_slug = crate::links::extract_urls(&line.trailing)
+        .into_iter()
+        .find_map(|url| crate::links::parse_clip_slug(&url));
+    let media_url = if is_privileged && viewer_media_enabled {
+        crate::links::extract_urls(&line.trailing)
+            .into_iter()
+            .find(|url| is_media_url(url))
+    } else {
+        None
+    };
+
+    // Emote/sticker display modes run on the assembled text + resolved emotes.
+    let emote_mode = state.overlay.emote_display_mode;
+    let has_emote_or_sticker = !emotes.is_empty() || builtin_gif.is_some() || media_url.is_some();
+    let skip_by_emote_mode = match emote_mode {
+        EmoteDisplayMode::All => false,
+        EmoteDisplayMode::OnlyWithEmotesOrStickers => !has_emote_or_sticker,
+        EmoteDisplayMode::IgnoreEmoteOnlyMessages => {
+            has_emote_or_sticker && !has_regular_words(&text, &emotes)
         }
-        state = handle.state();
-    }
-    if text.is_empty() {
+    };
+    if skip_by_emote_mode || text.is_empty() {
+        state.stats.filtered_messages = state.stats.filtered_messages.saturating_add(1);
         return;
     }
 
@@ -358,7 +410,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let auto_translate = state.app.auto_translate;
     let language_ru = state.app.language == "ru";
 
-    let viewer_media_enabled = state.overlay.viewer_media_enabled;
     let (censored_text, censored_ranges) = if emotes.is_empty() && censor_enabled {
         censor_profanity(&text)
     } else {
@@ -369,43 +420,73 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         && !is_reply
         && crate::http::should_translate(&processed, &state.app.language);
 
-    // Alerts are checked on the original text (before commands/censoring).
+    // Alerts are checked on the original text (before commands/censoring). Both
+    // the global permission/cooldown and the per-alert ones must pass.
     let alerts_config = state.alerts.clone();
-    let alert_match = if alerts_config.enabled {
-        let lower = text.to_lowercase();
-        alerts_config.alerts.iter().enumerate().find_map(|(index, alert)| {
-            alert.keywords.iter().find(|keyword| {
-                let key = keyword.trim().to_ascii_lowercase();
-                !key.is_empty() && lower.contains(&key)
-            }).map(|keyword| (index, keyword.to_ascii_lowercase()))
-        })
-    } else {
-        None
-    };
-    if let Some((index, key)) = alert_match {
-        let cooldown = alerts_config.cooldown;
-        let last = state.alert_last_fired.get(&key).copied().unwrap_or(0);
-        if now_secs().saturating_sub(last) >= cooldown {
-            state.alert_last_fired.insert(key, now_secs());
-            if state.alert_last_fired.len() > 500 {
-                if let Some(oldest) = state.alert_last_fired.keys().next().cloned() {
-                    state.alert_last_fired.remove(&oldest);
+    let mut inline_alert = None;
+    if alerts_config.enabled
+        && alerts_config
+            .global_alert_permission
+            .allows(badges, is_channel_owner)
+    {
+        let now = now_secs();
+        let global_ready = state
+            .alert_last_fired
+            .get("global")
+            .copied()
+            .map_or(true, |last| now.saturating_sub(last) >= alerts_config.cooldown);
+        if global_ready {
+            let lower = text.to_lowercase();
+            let matched = alerts_config
+                .alerts
+                .iter()
+                .enumerate()
+                .find(|(index, alert)| {
+                    if !alert.permission.allows(badges, is_channel_owner) {
+                        return false;
+                    }
+                    let alert_ready = alert.cooldown_sec == 0
+                        || state
+                            .alert_last_fired
+                            .get(&format!("alert_{}", index))
+                            .copied()
+                            .map_or(true, |last| {
+                                now.saturating_sub(last) >= u64::from(alert.cooldown_sec)
+                            });
+                    if !alert_ready {
+                        return false;
+                    }
+                    alert
+                        .keywords
+                        .iter()
+                        .any(|keyword| {
+                            let key = keyword.trim().to_ascii_lowercase();
+                            !key.is_empty() && lower.contains(&key)
+                        })
+                })
+                .map(|(index, _)| index);
+            if let Some(index) = matched {
+                let token = state.next_alert_token;
+                state.next_alert_token = state.next_alert_token.wrapping_add(1).max(1);
+                state.alert_last_fired.insert("global".to_owned(), now);
+                state.alert_last_fired.insert(format!("alert_{}", index), now);
+                if state.alert_last_fired.len() > 500 {
+                    if let Some(oldest) = state.alert_last_fired.keys().next().cloned() {
+                        state.alert_last_fired.remove(&oldest);
+                    }
                 }
-            }
-            let alert = alerts_config.alerts.get(index).cloned();
-            if let Some(alert) = alert {
-                let url = alert.image_url.clone();
-                drop(state);
-                handle.send_event(UiEvent::Alert { index, bytes: None });
-                handle.send_command(ControlCommand::FetchAlert { index, url });
-                system(
-                    handle,
-                    format!("\u{410}\u{43B}\u{435}\u{440}\u{442}: {}", alert.label),
-                    SystemStyle::Alert,
-                );
-                state = handle.state();
+                inline_alert = Some((index, token));
             }
         }
+    }
+    if let Some((index, token)) = inline_alert {
+        let url = alerts_config.alerts[index].image_url.clone();
+        drop(state);
+        handle.send_event(UiEvent::Alert { index, bytes: None, token });
+        if !url.is_empty() {
+            handle.send_command(ControlCommand::FetchAlert { index, url, token });
+        }
+        state = handle.state();
     }
 
     let unique_emote_ids: Vec<String> = {
@@ -440,17 +521,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         format!("{}: {}", display_name, censored_text),
     );
 
-    let clip_slug = crate::links::extract_urls(&line.trailing)
-        .into_iter()
-        .find_map(|url| crate::links::parse_clip_slug(&url));
-    let media_url = if is_privileged && viewer_media_enabled {
-        crate::links::extract_urls(&line.trailing)
-            .into_iter()
-            .find(|url| is_media_url(url))
-    } else {
-        None
-    };
-
     let message = ChatMessage {
         id: line.tags.get("id").cloned(),
         display_name,
@@ -460,6 +530,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         emotes,
         is_highlighted,
         is_reward: custom_reward,
+        is_twitch_highlight: twitch_highlight,
         timestamp,
         command_response,
         censored: censored_ranges,
@@ -470,6 +541,11 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         builtin_gif: builtin_gif.clone(),
         created_at: Instant::now(),
         exiting_at: None,
+        alert: inline_alert.map(|(index, token)| ChatAlert {
+            index,
+            token,
+            started_at: Instant::now(),
+        }),
     };
     if let Some(url) = media_url {
         handle.send_command(ControlCommand::FetchViewerMedia { url });
@@ -491,6 +567,27 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     handle.send_event(UiEvent::Chat(message));
 }
 
+/// True when the visible text still has at least one regular word outside the
+/// resolved Twitch/7TV emote ranges (used to discard emote-only messages).
+fn has_regular_words(text: &str, emotes: &[(usize, usize, String)]) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let mut covered = vec![false; chars.len()];
+    for (s, e, _) in emotes {
+        for i in (*s).min(chars.len())..(*e).min(chars.len()) {
+            covered[i] = true;
+        }
+    }
+    let plain: String = chars
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !covered[*i])
+        .map(|(_, c)| *c)
+        .collect();
+    plain
+        .split_whitespace()
+        .any(|word| word.chars().any(|c| c.is_alphanumeric()))
+}
+
 pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
     let mut state = handle.state();
     if !state.app.show_events {
@@ -498,6 +595,7 @@ pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
     }
     let language = crate::i18n::Lang::from_str(&state.app.language);
     let msg_id = line.tag("msg-id");
+    let reward_id = line.tag("custom-reward-id");
     let raw_system = line.tag("system-msg");
     // When the UI is Russian, always build clean localized text for the known
     // alert types instead of echoing Twitch's raw English `system-msg`.
@@ -507,6 +605,63 @@ pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
         None => raw_system.replace("\\s", " "),
     };
     if text.is_empty() {
+        return;
+    }
+    // Highlights and text-input Channel Points rewards are always followed by a
+    // PRIVMSG from the same user, which already carries a compact badge inside
+    // the chat card. Defer this system card briefly and let `privmsg` cancel it.
+    if msg_id == "highlighted-message" || !reward_id.is_empty() {
+        let received_at = Instant::now();
+        state
+            .pending_usernotice
+            .retain(|notice| received_at.duration_since(notice.received_at) < Duration::from_secs(10));
+        while state.pending_usernotice.len() >= 12 {
+            state.pending_usernotice.pop_front();
+        }
+        let login = {
+            let value = line.tag("login");
+            if value.is_empty() {
+                line.tag("display-name").to_ascii_lowercase()
+            } else {
+                value.to_ascii_lowercase()
+            }
+        };
+        state.pending_usernotice.push_back(PendingNotice {
+            login,
+            msg_id: msg_id.to_owned(),
+            custom_reward_id: reward_id.to_owned(),
+            received_at,
+        });
+        drop(state);
+        let notify_handle = handle.clone();
+        let notice_text = text;
+        let style = usernotice_style(msg_id);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if notify_handle.is_shutting_down() {
+                return;
+            }
+            let still_pending = {
+                let mut state = notify_handle.state();
+                let found = state
+                    .pending_usernotice
+                    .iter()
+                    .position(|notice| notice.received_at == received_at);
+                if let Some(pos) = found {
+                    state.pending_usernotice.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            };
+            if still_pending {
+                {
+                    let mut state = notify_handle.state();
+                    state.stats.events = state.stats.events.saturating_add(1);
+                }
+                system(&notify_handle, notice_text, style);
+            }
+        });
         return;
     }
     state.stats.events = state.stats.events.saturating_add(1);

@@ -326,6 +326,12 @@ impl ControlUi {
             tr(language, "safe_emote_fallback"),
             theme,
         );
+        let _ = settings_checkbox(
+            ui,
+            &mut self.draft.overlay.keep_reply_mention,
+            tr(language, "keep_reply_mention"),
+            theme,
+        );
         // Other chat toggles, kept clean without subtitles.
         let _ = settings_checkbox(
             ui,

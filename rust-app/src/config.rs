@@ -68,6 +68,90 @@ pub enum OverlaySide {
     Right,
 }
 
+/// Role-based chat visibility filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRoleFilter {
+    #[default]
+    All,
+    FollowersPlus,
+    SubscribersPlus,
+    ModsAndBroadcaster,
+}
+
+/// Emote/sticker visibility filter for chat messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmoteDisplayMode {
+    #[default]
+    All,
+    OnlyWithEmotesOrStickers,
+    IgnoreEmoteOnlyMessages,
+}
+
+/// Minimum viewer role allowed to trigger a keyword alert.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlertPermission {
+    #[default]
+    All,
+    FollowersPlus,
+    SubscribersPlus,
+    ModsAndBroadcaster,
+    BroadcasterOnly,
+}
+
+/// True when IRC `badges` contains the named badge (exact id or `id/...`).
+pub fn has_badge(badges: &str, name: &str) -> bool {
+    badges.split(',').any(|entry| {
+        let trimmed = entry.trim();
+        trimmed == name || trimmed.starts_with(&format!("{}/", name))
+    })
+}
+
+impl ChatRoleFilter {
+    /// Whether a viewer with these IRC badges passes this role filter.
+    pub fn allows(self, badges: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::FollowersPlus => {
+                has_badge(badges, "broadcaster")
+                    || has_badge(badges, "moderator")
+                    || has_badge(badges, "vip")
+                    || has_badge(badges, "subscriber")
+                    || has_badge(badges, "founder")
+                    || has_badge(badges, "follower")
+            }
+            Self::SubscribersPlus => {
+                has_badge(badges, "broadcaster")
+                    || has_badge(badges, "moderator")
+                    || has_badge(badges, "vip")
+                    || has_badge(badges, "subscriber")
+                    || has_badge(badges, "founder")
+            }
+            Self::ModsAndBroadcaster => {
+                has_badge(badges, "broadcaster") || has_badge(badges, "moderator")
+            }
+        }
+    }
+}
+
+impl AlertPermission {
+    /// Whether a viewer with these IRC badges may fire an alert.
+    pub fn allows(self, badges: &str, is_channel_owner: bool) -> bool {
+        if is_channel_owner || has_badge(badges, "broadcaster") {
+            return true;
+        }
+        match self {
+            Self::All => true,
+            Self::BroadcasterOnly => false,
+            Self::FollowersPlus => ChatRoleFilter::FollowersPlus.allows(badges),
+            Self::SubscribersPlus => ChatRoleFilter::SubscribersPlus.allows(badges),
+            Self::ModsAndBroadcaster => ChatRoleFilter::ModsAndBroadcaster.allows(badges),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OverlayConfig {
@@ -115,6 +199,21 @@ pub struct OverlayConfig {
     /// (click-through disabled and a drag header / resize border are shown).
     #[serde(default)]
     pub overlay_unlocked: bool,
+    /// Hide messages from built-in known Twitch bots.
+    #[serde(default = "default_true")]
+    pub hide_known_bots: bool,
+    /// Extra bot logins to hide (comma, semicolon or newline separated).
+    #[serde(default)]
+    pub custom_ignored_bots: String,
+    /// Show only messages from the selected role tier and above.
+    #[serde(default)]
+    pub chat_role_filter: ChatRoleFilter,
+    /// Filter messages by presence of Twitch/7TV emotes or GIF/WebP stickers.
+    #[serde(default)]
+    pub emote_display_mode: EmoteDisplayMode,
+    /// Preserve the leading `@<reply_user> ` mention on Twitch reply messages.
+    #[serde(default)]
+    pub keep_reply_mention: bool,
 }
 
 impl Default for OverlayConfig {
@@ -147,6 +246,11 @@ impl Default for OverlayConfig {
             safe_emote_fallback: true,
             monitor_index: 0,
             overlay_unlocked: false,
+            hide_known_bots: true,
+            custom_ignored_bots: String::new(),
+            chat_role_filter: ChatRoleFilter::All,
+            emote_display_mode: EmoteDisplayMode::All,
+            keep_reply_mention: false,
         }
     }
 }
@@ -306,6 +410,11 @@ pub struct AlertConfig {
     pub image_url: String,
     pub label: String,
     pub duration: u64,
+    /// Per-alert cooldown in seconds; `0` means only the global cooldown applies.
+    #[serde(default)]
+    pub cooldown_sec: u32,
+    #[serde(default)]
+    pub permission: AlertPermission,
 }
 
 impl Default for AlertConfig {
@@ -315,6 +424,8 @@ impl Default for AlertConfig {
             image_url: String::new(),
             label: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
             duration: 4000,
+            cooldown_sec: 0,
+            permission: AlertPermission::All,
         }
     }
 }
@@ -325,6 +436,8 @@ pub struct AlertsConfig {
     pub alerts: Vec<AlertConfig>,
     pub cooldown: u64,
     pub enabled: bool,
+    #[serde(default)]
+    pub global_alert_permission: AlertPermission,
 }
 
 impl Default for AlertsConfig {
@@ -333,6 +446,7 @@ impl Default for AlertsConfig {
             alerts: Vec::new(),
             cooldown: 10,
             enabled: true,
+            global_alert_permission: AlertPermission::All,
         }
     }
 }
@@ -353,6 +467,7 @@ impl AlertsConfig {
                 alert.label = "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned();
             }
             alert.duration = alert.duration.clamp(500, 60_000);
+            alert.cooldown_sec = alert.cooldown_sec.clamp(0, 300);
         }
     }
 }

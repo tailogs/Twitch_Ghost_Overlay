@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.2.9";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.0";
 const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -140,7 +140,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     }
                 });
             }
-            ControlCommand::FetchAlert { index, url } => {
+            ControlCommand::FetchAlert { index, url, token } => {
                 let bytes = if url.is_empty() {
                     None
                 } else if url.starts_with("http://") || url.starts_with("https://") {
@@ -153,7 +153,7 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                         _ => None,
                     }
                 };
-                handle.send_event(UiEvent::Alert { index, bytes });
+                handle.send_event(UiEvent::Alert { index, bytes, token });
             }
             ControlCommand::Translate { text } => {
                 let language = handle.state().app.language.clone();

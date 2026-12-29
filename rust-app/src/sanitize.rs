@@ -8,11 +8,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Built-in Twitch bot logins, matched case-insensitively.
 pub const KNOWN_BOTS: &[&str] = &[
-    "nightbot", "streamelements", "streamlabs", "moobot", "fossabot", "wizebot",
-    "sery_bot", "soundalerts", "stay_hydrated_bot", "commanderroot", "logviewer",
-    "kofistreambot", "pretzelrocks", "creatisbot", "botrixoficial", "own3d",
-    "tangiabot", "slanderbot",
+    "nightbot", "streamelements", "moobot", "fossabot", "wizebot",
+    "streamlabs", "botrix", "commanderroot", "soundalerts", "kofistreambot",
+    "creatisbot", "sery_bot", "pretzelrocks",
 ];
 
 const MAX_MSG_LEN: usize = 500;
@@ -294,24 +294,50 @@ pub fn is_bot_message(login: &str, text: &str) -> bool {
     low_text.contains("https://") || low_text.contains("http://")
 }
 
-pub fn is_user_ignored(login: &str, ignored: &[String], auto_bots: bool) -> bool {
-    if login.is_empty() {
+/// Parse comma, semicolon or newline separated custom bot logins.
+pub fn parse_bot_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in raw.split([',', ';', '\n', '\r']) {
+        let login = piece.trim().trim_start_matches('@').to_ascii_lowercase();
+        if login.is_empty()
+            || login.len() > 25
+            || !login.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            continue;
+        }
+        if !out.contains(&login) {
+            out.push(login);
+        }
+        if out.len() >= 200 {
+            break;
+        }
+    }
+    out
+}
+
+/// Never hide the broadcaster or channel owner, even if listed manually.
+/// Custom bot logins are always hidden; the built-in list is gated by `hide_known_bots`.
+pub fn is_user_ignored(
+    login: &str,
+    ignored: &[String],
+    hide_known_bots: bool,
+    custom_bots: &[String],
+    is_owner: bool,
+) -> bool {
+    if is_owner || login.is_empty() {
         return false;
     }
-    let lower = login.trim().to_ascii_lowercase();
-    for user in ignored {
-        if user.trim().eq_ignore_ascii_case(&lower) {
-            return true;
-        }
+    let lower = login.trim().trim_start_matches('@').to_ascii_lowercase();
+    if ignored
+        .iter()
+        .any(|user| user.trim().eq_ignore_ascii_case(&lower))
+    {
+        return true;
     }
-    if auto_bots {
-        for bot in KNOWN_BOTS {
-            if lower == *bot || (lower.ends_with("bot") && lower.contains(bot)) {
-                return true;
-            }
-        }
+    if custom_bots.iter().any(|bot| bot == &lower) {
+        return true;
     }
-    false
+    hide_known_bots && KNOWN_BOTS.contains(&lower.as_str())
 }
 
 pub fn has_highlight(message: &str, enabled: bool, keywords: &[String]) -> bool {
