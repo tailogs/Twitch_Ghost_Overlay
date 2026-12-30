@@ -1,4 +1,4 @@
-//! Outbound HTTP work: emote images, alert images and offline translation.
+//! Outbound HTTP work: emote/media images, clip previews and offline translation.
 //!
 //! Downloads run on the Tokio runtime. Results are sent back as UI events, so
 //! decoding textures never blocks the network or the tray thread.
@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.3.0";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.1";
 const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -139,21 +139,6 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                         handle.send_event(UiEvent::ViewerMedia { url: url_clone, bytes });
                     }
                 });
-            }
-            ControlCommand::FetchAlert { index, url, token } => {
-                let bytes = if url.is_empty() {
-                    None
-                } else if url.starts_with("http://") || url.starts_with("https://") {
-                    download(&client, &url).await
-                } else {
-                    match fs::metadata(&url) {
-                        Ok(meta) if meta.is_file() && meta.len() <= MAX_IMAGE_BYTES as u64 => {
-                            fs::read(&url).ok().filter(|bytes| valid_image(bytes))
-                        }
-                        _ => None,
-                    }
-                };
-                handle.send_event(UiEvent::Alert { index, bytes, token });
             }
             ControlCommand::Translate { text } => {
                 let language = handle.state().app.language.clone();

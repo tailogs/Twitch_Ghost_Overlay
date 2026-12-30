@@ -1,11 +1,12 @@
 //! Shared control-panel UI palette, symmetrical card/scroll layout helpers and widgets.
 
 use crate::app::{hex_to_srgb, srgb_to_hex};
-use crate::config::{AlertPermission, ChatRoleFilter, EmoteDisplayMode};
+use crate::config::{ChatRoleFilter, EmoteDisplayMode};
 use crate::i18n::{tr, Lang};
 use crate::overlay::hex_color;
 use crate::theme::ThemeFile;
-use egui::{Color32, Context, RichText, Ui};
+use egui::{Color32, Context, CursorIcon, RichText, Ui};
+use std::time::Duration;
 
 /// Theme palette shared by the control panel and overlay cards.
 #[derive(Clone, Copy)]
@@ -222,27 +223,78 @@ pub(crate) fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
     )
 }
 
-/// Advances a 0..1 value stored in egui temp memory toward `target` using
-/// wall-clock time, so hover/active transitions are frame-rate independent.
-pub(crate) fn animated_t(ui: &Ui, id: egui::Id, target: f32, secs: f32) -> f32 {
-    let current: f32 = ui.ctx().data(|data| data.get_temp(id).unwrap_or(0.0));
-    let dt = ui.ctx().input(|input| input.stable_dt).clamp(0.0, 0.05);
-    let step = if secs > 0.0 { dt / secs } else { 1.0 };
-    let next = if current < target {
-        (current + step).min(target)
-    } else if current > target {
-        (current - step).max(target)
-    } else {
-        current
-    };
-    if (next - current).abs() > 0.0005 {
-        ui.ctx().data_mut(|data| data.insert_temp(id, next));
-        ui.ctx().request_repaint();
-    }
-    next
+/// Smooth 0..1 hover progress for a widget, driven by egui's time-based
+/// animation. Hover state from the previous frame is recorded in temp memory
+/// so the animated fill can be computed *before* the widget is laid out.
+pub(crate) fn animated_hover(ui: &Ui, id: egui::Id, secs: f32) -> f32 {
+    let hovered: bool = ui
+        .ctx()
+        .data(|data| data.get_temp(id.with("hover_prev")).unwrap_or(false));
+    ui.ctx()
+        .animate_bool_with_time(id.with("hover_t"), hovered, secs)
 }
 
-/// Flat button with a smoothly animated background fill (~0.12 s) and no
+/// Smooth 0..1 value toward `target`, driven by egui's time-based animation.
+/// Public helper shared with the About window.
+pub fn animated_t(ui: &Ui, id: egui::Id, target: f32, secs: f32) -> f32 {
+    ui.ctx().animate_value_with_time(id, target, secs)
+}
+
+/// Store the current hover state of a widget for the next frame's animation.
+pub(crate) fn store_hover(ui: &Ui, id: egui::Id, response: &egui::Response) {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id.with("hover_prev"), response.hovered()));
+}
+
+/// Delayed, styled tooltip card shown after 1.8 s of continuous hover over a
+/// setting. Uses the current theme's palette and explains what the setting does,
+/// with concrete examples and its visible effect on the overlay.
+pub fn rich_tooltip(response: &egui::Response, title: &str, description: &str) {
+    const TOOLTIP_DELAY: f32 = 1.8;
+    let ctx = &response.ctx;
+    let id = response.id.with("rich_tooltip_hover");
+    let elapsed: f32 = if response.hovered() {
+        let next = ctx.data(|data| data.get_temp::<f32>(id).unwrap_or(0.0))
+            + ctx.input(|input| input.stable_dt);
+        ctx.data_mut(|data| data.insert_temp(id, next));
+        if next < TOOLTIP_DELAY {
+            ctx.request_repaint_after(Duration::from_secs_f32(
+                (TOOLTIP_DELAY - next).max(0.04),
+            ));
+        }
+        next
+    } else {
+        ctx.data_mut(|data| data.remove_temp::<f32>(id));
+        0.0
+    };
+    if response.hovered() {
+        response.ctx.set_cursor_icon(egui::CursorIcon::Help);
+    }
+    if elapsed < TOOLTIP_DELAY {
+        return;
+    }
+    let visuals = ctx.style().visuals.clone();
+    response.clone().on_hover_ui(move |ui| {
+        ui.set_max_width(320.0);
+        egui::Frame::default()
+            .fill(visuals.window_fill)
+            .stroke(egui::Stroke::new(1.0_f32, visuals.window_stroke.color))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(300.0);
+                ui.label(RichText::new(title).size(13.0).strong().color(visuals.hyperlink_color));
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(description)
+                        .size(11.5)
+                        .color(visuals.widgets.noninteractive.fg_stroke.color),
+                );
+            });
+    });
+}
+
+/// Flat button with a smoothly animated background fill (~0.16 s) and no
 /// default hover stroke jump.
 pub(crate) fn flat_button(ui: &mut Ui, id: &str, text: RichText, theme: ThemePalette) -> egui::Response {
     flat_button_sized(ui, id, text, theme, egui::Vec2::ZERO)
@@ -258,14 +310,10 @@ pub(crate) fn flat_button_sized(
     size: egui::Vec2,
 ) -> egui::Response {
     let base = ui.id().with(id);
-    let hover_id = base.with("hover");
-    let active_id = base.with("active");
-    // Read the interaction state recorded on the previous frame so the fill
-    // can be computed *before* the button is laid out.
-    let hovered: bool = ui.ctx().data(|data| data.get_temp(hover_id).unwrap_or(false));
-    let pressed: bool = ui.ctx().data(|data| data.get_temp(active_id).unwrap_or(false));
-    let hover_t = animated_t(ui, base.with("hover_t"), if hovered { 1.0 } else { 0.0 }, 0.12);
-    let active_t = animated_t(ui, base.with("active_t"), if pressed { 1.0 } else { 0.0 }, 0.12);
+    let hover_t = animated_hover(ui, base, 0.16);
+    let active_t = ui
+        .ctx()
+        .animate_bool_with_time(base.with("active_t"), ui.ctx().data(|data| data.get_temp(base.with("active_prev")).unwrap_or(false)), 0.12);
     let fill = lerp_color(
         lerp_color(theme.button_inactive, theme.button_hovered, hover_t),
         theme.button_active,
@@ -279,10 +327,10 @@ pub(crate) fn flat_button_sized(
             .min_size(size),
     );
     ui.ctx().data_mut(|data| {
-        data.insert_temp(hover_id, response.hovered());
-        data.insert_temp(active_id, response.is_pointer_button_down_on());
+        data.insert_temp(base.with("active_prev"), response.is_pointer_button_down_on());
     });
-    response
+    store_hover(ui, base, &response);
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Read UTF-16 text from the Windows clipboard using `GetClipboardData(CF_UNICODETEXT)`.
@@ -333,12 +381,14 @@ pub(crate) fn settings_section_header(ui: &mut Ui, title: &str, theme: ThemePale
     ui.add_space(4.0);
 }
 
-/// Uniform two-column settings row: label on the left, control on the right.
-/// Both columns are derived from `ui.available_width()` so the control always
-/// ends flush with the card's inner right margin (never clipped).
-pub(crate) fn settings_row<R>(
+/// Uniform two-column settings row: label on the left, control on the right,
+/// with an optional delayed rich tooltip attached to the label
+/// (`(title, description)`). Both columns are derived from `ui.available_width()`
+/// so the control always ends flush with the card's inner right margin (never clipped).
+pub(crate) fn settings_row_tooltip<R>(
     ui: &mut Ui,
     label: &str,
+    tooltip: Option<(&str, &str)>,
     theme: ThemePalette,
     add_control: impl FnOnce(&mut Ui) -> R,
 ) -> Option<R> {
@@ -357,7 +407,10 @@ pub(crate) fn settings_row<R>(
                 egui::vec2(left_w, 20.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.label(RichText::new(label).size(12.5).color(theme.text));
+                    let label_resp = ui.label(RichText::new(label).size(12.5).color(theme.text));
+                    if let Some((title, description)) = tooltip {
+                        rich_tooltip(&label_resp, title, description);
+                    }
                 },
             );
             ui.add_space(gap);
@@ -452,13 +505,30 @@ pub(crate) fn choice_pair(
     (left_clicked, right_clicked)
 }
 
-pub(crate) fn settings_checkbox(ui: &mut Ui, value: &mut bool, label: &str, theme: ThemePalette) -> bool {
-    ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text))
-        .changed()
+/// Checkbox row with an optional delayed rich tooltip on its label.
+pub(crate) fn settings_checkbox_tip(
+    ui: &mut Ui,
+    value: &mut bool,
+    label: &str,
+    tooltip: Option<(&str, &str)>,
+    theme: ThemePalette,
+) -> bool {
+    let response = ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text));
+    if let Some((title, description)) = tooltip {
+        rich_tooltip(&response, title, description);
+    }
+    response.changed()
 }
 
-pub(crate) fn settings_color_row(ui: &mut Ui, label: &str, value: &mut String, theme: ThemePalette) {
-    let _ = settings_row(ui, label, theme, |ui| {
+/// Color row with an optional delayed rich tooltip on its label.
+pub(crate) fn settings_color_row_tip(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: Option<(&str, &str)>,
+    value: &mut String,
+    theme: ThemePalette,
+) {
+    let _ = settings_row_tooltip(ui, label, tooltip, theme, |ui| {
         let mut rgb = hex_to_srgb(value);
         ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
         let changed = ui
@@ -477,45 +547,44 @@ pub(crate) fn settings_color_row(ui: &mut Ui, label: &str, value: &mut String, t
     });
 }
 
-/// Localized short label for an alert permission tier.
-pub(crate) fn permission_label(permission: AlertPermission, language: Lang) -> &'static str {
-    match permission {
-        AlertPermission::All => tr(language, "perm_all"),
-        AlertPermission::FollowersPlus => tr(language, "perm_followers_plus"),
-        AlertPermission::SubscribersPlus => tr(language, "perm_subscribers_plus"),
-        AlertPermission::ModsAndBroadcaster => tr(language, "perm_mods_broadcaster"),
-        AlertPermission::BroadcasterOnly => tr(language, "perm_broadcaster_only"),
-    }
+/// Build a `(title, description)` tooltip pair from i18n keys for the language.
+pub(crate) fn tip(language: Lang, setting: &str) -> (&'static str, &'static str) {
+    (tr(language, &format!("{}_title", setting)), tr(language, &format!("{}_desc", setting)))
 }
 
-/// Full-width permission selector shared by the global and per-alert rows.
-pub(crate) fn alert_permission_combo(
+/// Navigation tab button with a smoothly animated active pill and hover fill.
+/// The active state uses `animate_value_with_time` so switching tabs glides
+/// instead of snapping, and idle frames never request extra repaints.
+pub(crate) fn animated_tab_button(
     ui: &mut Ui,
-    id: &str,
-    current: AlertPermission,
-    language: Lang,
-) -> Option<AlertPermission> {
-    let mut picked = None;
-    egui::ComboBox::from_id_salt(id)
-        .width(ui.available_width())
-        .selected_text(permission_label(current, language))
-        .show_ui(ui, |ui| {
-            for option in [
-                AlertPermission::All,
-                AlertPermission::FollowersPlus,
-                AlertPermission::SubscribersPlus,
-                AlertPermission::ModsAndBroadcaster,
-                AlertPermission::BroadcasterOnly,
-            ] {
-                if ui
-                    .selectable_label(current == option, permission_label(option, language))
-                    .clicked()
-                {
-                    picked = Some(option);
-                }
-            }
-        });
-    picked
+    id: egui::Id,
+    label: &str,
+    active: bool,
+    theme: ThemePalette,
+) -> egui::Response {
+    let active_t = ui.ctx().animate_value_with_time(
+        id.with("active_t"),
+        if active { 1.0 } else { 0.0 },
+        0.22,
+    );
+    let hover_t = animated_hover(ui, id, 0.16);
+    let inactive_fill = lerp_color(theme.tab_bg, theme.button_hovered, hover_t * 0.65);
+    let fill = lerp_color(inactive_fill, theme.accent, active_t);
+    let text_color = lerp_color(theme.muted, theme.accent_text, active_t.max(hover_t * 0.45));
+    let button = egui::Button::new(
+        RichText::new(label).size(12.0).color(text_color).strong(),
+    )
+    .fill(fill)
+    .stroke(if active_t > 0.5 {
+        egui::Stroke::new(1.0_f32, theme.card_border)
+    } else {
+        egui::Stroke::NONE
+    })
+    .corner_radius(6.0)
+    .min_size(egui::vec2(0.0, 28.0));
+    let response = ui.add(button);
+    store_hover(ui, id, &response);
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// Full-width chat audience role selector for the Filters tab.

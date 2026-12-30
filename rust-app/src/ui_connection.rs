@@ -1,11 +1,11 @@
 //! Connection tab: channel input/paste/clear, connect/disconnect actions, and update banner.
 
 use crate::app::{ControlUi, UpdateCheck};
-use crate::ui_common::{flat_button_sized, read_clipboard_text, ThemePalette};
+use crate::ui_common::{flat_button_sized, read_clipboard_text, rich_tooltip, ThemePalette};
 use crate::i18n::{fmt, tr, Lang};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
-use egui::{Color32, RichText, Ui};
+use egui::{Color32, CursorIcon, RichText, Ui};
 
 impl ControlUi {
     fn do_connect(&mut self, handle: &AppHandle, language: Lang) {
@@ -56,7 +56,12 @@ impl ControlUi {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
             ui.spacing_mut().button_padding = egui::vec2(5.0, 4.0);
             ui.set_max_width(ui.available_width());
-            ui.label(tr(language, "channel_label"));
+            let label_resp = ui.label(tr(language, "channel_label"));
+            rich_tooltip(
+                &label_resp,
+                tr(language, "tip_channel_label_title"),
+                tr(language, "tip_channel_label_desc"),
+            );
             let avail = ui.available_width();
             let btn_w = 64.0_f32.min(avail * 0.24);
             let edit_w = (avail - 2.0 * btn_w - 12.0).max(120.0);
@@ -113,34 +118,44 @@ impl ControlUi {
             ui.columns(2, |columns| {
                 let w0 = columns[0].available_width();
                 let w1 = columns[1].available_width();
-                if columns[0]
-                    .add_sized(
-                        egui::vec2(w0, row_height),
-                        egui::Button::new(tr(language, "connect")),
-                    )
-                    .clicked()
+                if flat_button_sized(
+                    &mut columns[0],
+                    "conn_connect",
+                    RichText::new(tr(language, "connect")).size(12.5),
+                    theme,
+                    egui::vec2(w0, row_height),
+                )
+                .clicked()
                 {
                     do_connect = true;
                 }
-                if columns[1]
-                    .add_sized(
-                        egui::vec2(w1, row_height),
-                        egui::Button::new(tr(language, "disconnect")),
-                    )
-                    .clicked()
+                if flat_button_sized(
+                    &mut columns[1],
+                    "conn_disconnect",
+                    RichText::new(tr(language, "disconnect")).size(12.5),
+                    theme,
+                    egui::vec2(w1, row_height),
+                )
+                .clicked()
                 {
                     do_disconnect = true;
                 }
             });
             // Row 2: full-width Clear overlay.
             ui.add_space(6.0);
-            if ui
-                .add_sized(
-                    egui::vec2(ui.available_width(), row_height),
-                    egui::Button::new(tr(language, "clear_overlay")),
-                )
-                .clicked()
-            {
+            let clear_resp = flat_button_sized(
+                ui,
+                "conn_clear_overlay",
+                RichText::new(tr(language, "clear_overlay")).size(12.5),
+                theme,
+                egui::vec2(ui.available_width(), row_height),
+            );
+            rich_tooltip(
+                &clear_resp,
+                tr(language, "tip_clear_overlay_title"),
+                tr(language, "tip_clear_overlay_desc"),
+            );
+            if clear_resp.clicked() {
                 clear_overlay = true;
             }
             (do_connect, do_disconnect, clear_overlay)
@@ -170,6 +185,7 @@ impl ControlUi {
         .corner_radius(6.0);
         if ui
             .add_sized(egui::vec2(ui.available_width(), row_height), exit_btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
             .clicked()
         {
             write_log(&handle.logs, Level::Info, "quit requested from control panel");

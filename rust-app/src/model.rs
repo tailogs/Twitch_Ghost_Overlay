@@ -1,6 +1,6 @@
 //! Shared types and handles connecting the IRC, UI, tray and HTTP tasks.
 
-use crate::config::{AlertsConfig, AppState, FiltersConfig, OverlayConfig};
+use crate::config::{AppState, FiltersConfig, OverlayConfig};
 use crate::links::{DownloadState, SavedLink};
 use crate::log::LogBuffer;
 use crate::stats::Stats;
@@ -67,15 +67,6 @@ pub struct ReplyContext {
     pub snippet: String,
 }
 
-/// Inline alert attached to the triggering user's chat card.
-#[derive(Debug, Clone)]
-pub struct ChatAlert {
-    pub index: usize,
-    /// Token tying the async image download back to this exact trigger.
-    pub token: u64,
-    pub started_at: Instant,
-}
-
 /// Deferred `USERNOTICE` awaiting its companion `PRIVMSG`.
 #[derive(Debug, Clone)]
 pub struct PendingNotice {
@@ -119,8 +110,6 @@ pub struct ChatMessage {
     pub created_at: Instant,
     /// Set when a message starts its exit animation.
     pub exiting_at: Option<Instant>,
-    /// Inline keyword alert rendered inside this card until its duration expires.
-    pub alert: Option<ChatAlert>,
 }
 
 #[derive(Debug, Clone)]
@@ -142,12 +131,6 @@ pub enum UiEvent {
     Clear,
     Delete {
         id: String,
-    },
-    Alert {
-        index: usize,
-        bytes: Option<Vec<u8>>,
-        /// `0` identifies a UI test alert; positive tokens belong to a chat card.
-        token: u64,
     },
     Emote {
         id: String,
@@ -205,11 +188,6 @@ pub enum ControlCommand {
         key: String,
         title: String,
     },
-    FetchAlert {
-        index: usize,
-        url: String,
-        token: u64,
-    },
     FetchClipPreview {
         slug: String,
     },
@@ -243,13 +221,8 @@ pub struct SharedState {
     pub overlay: OverlayConfig,
     pub app: AppState,
     pub filters: FiltersConfig,
-    pub alerts: AlertsConfig,
     pub stats: Stats,
     pub connection: ConnectionState,
-    /// Cooldown key (`global`, `alert_<index>`) -> last fire time (epoch seconds).
-    pub alert_last_fired: std::collections::HashMap<String, u64>,
-    /// Monotonic token assigned to each keyword alert trigger (starts at 1).
-    pub next_alert_token: u64,
     /// Recent `USERNOTICE` cards deferred until their companion `PRIVMSG`.
     pub pending_usernotice: VecDeque<PendingNotice>,
     /// Seen message ids (bounded).
@@ -271,7 +244,6 @@ impl SharedState {
         overlay: OverlayConfig,
         app: AppState,
         filters: FiltersConfig,
-        alerts: AlertsConfig,
         links: VecDeque<SavedLink>,
     ) -> Self {
         let next_link_id = links.back().map(|link| link.id.saturating_add(1)).unwrap_or(1);
@@ -279,11 +251,8 @@ impl SharedState {
             overlay,
             app,
             filters,
-            alerts,
             stats: Stats::new(),
             connection: ConnectionState::default(),
-            alert_last_fired: std::collections::HashMap::new(),
-            next_alert_token: 1,
             pending_usernotice: VecDeque::with_capacity(12),
             seen_ids: VecDeque::with_capacity(1000),
             recent_messages: VecDeque::with_capacity(100),

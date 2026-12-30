@@ -1,7 +1,7 @@
 //! Links tab: saved chat/clip links with thumbnails and download actions.
 
 use crate::app::{ControlUi, LinksFilter};
-use crate::ui_common::{scrolled_region, ThemePalette};
+use crate::ui_common::{flat_button_sized, rich_tooltip, scrolled_region, tip, ThemePalette};
 use crate::i18n::{tr, Lang};
 use crate::links::{self, DownloadState, SavedLink};
 use crate::model::AppHandle;
@@ -13,16 +13,34 @@ impl ControlUi {
         ui.heading(tr(language, "links_title"));
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.links_filter, LinksFilter::All, tr(language, "links_all"));
-            ui.selectable_value(
+            let all = ui.selectable_value(&mut self.links_filter, LinksFilter::All, tr(language, "links_all"));
+            rich_tooltip(&all, tr(language, "tip_links_all_title"), tr(language, "tip_links_all_desc"));
+            let clips = ui.selectable_value(
                 &mut self.links_filter,
                 LinksFilter::ClipsOnly,
                 tr(language, "links_clips_only"),
             );
-            if ui.button(tr(language, "links_clear")).clicked() {
+            rich_tooltip(&clips, tr(language, "tip_links_clips_only_title"), tr(language, "tip_links_clips_only_desc"));
+            let clear = flat_button_sized(
+                ui,
+                "links_clear_btn",
+                RichText::new(tr(language, "links_clear")).size(12.0),
+                theme,
+                egui::Vec2::ZERO,
+            );
+            rich_tooltip(&clear, tr(language, "tip_links_clear_title"), tr(language, "tip_links_clear_desc"));
+            if clear.clicked() {
                 links::clear_links(handle);
             }
-            if ui.button(tr(language, "links_folder")).clicked() {
+            let folder = flat_button_sized(
+                ui,
+                "links_folder_btn",
+                RichText::new(tr(language, "links_folder")).size(12.0),
+                theme,
+                egui::Vec2::ZERO,
+            );
+            rich_tooltip(&folder, tr(language, "tip_links_folder_title"), tr(language, "tip_links_folder_desc"));
+            if folder.clicked() {
                 links::open_clips_folder();
             }
         });
@@ -129,14 +147,32 @@ impl ControlUi {
                         });
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button(tr(language, "links_open")).clicked() {
+                            let open = flat_button_sized(
+                                ui,
+                                "link_open",
+                                RichText::new(tr(language, "links_open")).size(12.0),
+                                theme,
+                                egui::Vec2::ZERO,
+                            );
+                            let (open_t, open_d) = tip(language, "tip_links_open");
+                            rich_tooltip(&open, open_t, open_d);
+                            if open.clicked() {
                                 links::open_url_in_browser(&link.url);
                             }
                             if link.is_clip {
                                 match &link.download_state {
                                     DownloadState::Idle => {
                                         let slug = link.clip_slug.as_deref().unwrap_or("");
-                                        if ui.button(tr(language, "links_download")).clicked() {
+                                        let dl = flat_button_sized(
+                                            ui,
+                                            "link_download",
+                                            RichText::new(tr(language, "links_download")).size(12.0),
+                                            theme,
+                                            egui::Vec2::ZERO,
+                                        );
+                                        let (dl_t, dl_d) = tip(language, "tip_links_download");
+                                        rich_tooltip(&dl, dl_t, dl_d);
+                                        if dl.clicked() {
                                             links::start_download(
                                                 handle,
                                                 link.id,

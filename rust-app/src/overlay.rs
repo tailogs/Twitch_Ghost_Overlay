@@ -1,6 +1,6 @@
 //! Transparent overlay rendering and texture management.
 
-use crate::config::{AlertsConfig, AnimationMode, OverlayConfig, OverlaySide};
+use crate::config::{AnimationMode, OverlayConfig, OverlaySide};
 use crate::i18n::{fmt, tr, Lang};
 use crate::model::{ChatMessage, SystemStyle, UiEvent};
 use crate::theme::{parse_hex, parse_hex_a, ThemeFile};
@@ -297,13 +297,9 @@ pub struct OverlayView {
     emotes: HashMap<String, EmoteAnim>,
     emote_bytes: HashMap<String, Vec<u8>>,
     last_high_quality: Option<bool>,
-    /// Alert images keyed by trigger token (`0` = UI test alert).
-    alert_anims: HashMap<u64, EmoteAnim>,
     clip_thumbnails: HashMap<String, TextureHandle>,
     /// Cache for viewer media (GIF/WebP) keyed by URL.
     media_cache: HashMap<String, EmoteAnim>,
-    /// Standalone compact test alert (keyword alerts live inside chat cards).
-    test_alert: Option<(usize, Instant)>,
     content_height: f32,
 }
 
@@ -314,23 +310,19 @@ impl OverlayView {
             emotes: HashMap::new(),
             emote_bytes: HashMap::new(),
             last_high_quality: None,
-            alert_anims: HashMap::new(),
             clip_thumbnails: HashMap::new(),
             media_cache: HashMap::new(),
-            test_alert: None,
             content_height: 0.0,
         }
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.test_alert = None;
-        self.alert_anims.clear();
     }
 
     /// True when the overlay has nothing on screen and needs no timer repaints.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.test_alert.is_none()
+        self.entries.is_empty()
     }
 
     /// Exact time until the soonest VISIBLE animated emote advances to its next frame.
@@ -400,25 +392,6 @@ impl OverlayView {
         mode != AnimationMode::None && self.entries.iter().any(|entry| entry.is_animating(mode))
     }
 
-    pub fn has_animated_alert(&self, animate_emotes: bool) -> bool {
-        if !animate_emotes {
-            return false;
-        }
-        if self.test_alert.is_some()
-            && self.alert_anims.get(&0).is_some_and(|anim| anim.frames.len() > 1)
-        {
-            return true;
-        }
-        self.entries.iter().any(|entry| match entry {
-            OverlayEntry::Chat { message, .. } => message.alert.as_ref().is_some_and(|alert| {
-                self.alert_anims
-                    .get(&alert.token)
-                    .is_some_and(|anim| anim.frames.len() > 1)
-            }),
-            OverlayEntry::System { .. } => false,
-        })
-    }
-
     pub fn has_visible_animated_emote(&self) -> bool {
         let mut used = 0.0_f32;
         for entry in self.entries.iter().rev() {
@@ -450,51 +423,15 @@ impl OverlayView {
         false
     }
 
-    /// Deadline until an inline alert either advances its animated image or
-    /// collapses at the end of its configured duration.
-    fn inline_alert_wait(
-        &self,
-        token: u64,
-        started: Instant,
-        duration_ms: u64,
-        animate_emotes: bool,
-        min_frame: Duration,
-    ) -> Option<Duration> {
-        let total = Duration::from_millis(duration_ms.clamp(500, 60_000));
-        let elapsed = started.elapsed();
-        if elapsed >= total {
-            return Some(min_frame);
-        }
-        let until_expiry = total.saturating_sub(elapsed);
-        let animated = animate_emotes
-            && self
-                .alert_anims
-                .get(&token)
-                .is_some_and(|anim| anim.frames.len() > 1);
-        if animated {
-            Some(
-                self.alert_anims
-                    .get(&token)
-                    .and_then(next_emote_delay)
-                    .map(|d| d.max(min_frame).min(until_expiry))
-                    .unwrap_or(until_expiry),
-            )
-        } else {
-            Some(until_expiry)
-        }
-    }
-
     /// Compute the next repaint deadline. Returns None when the UI can sleep.
-    /// Continuous 30/60 FPS only during entrance/exit animations, inline alerts
-    /// with animated images, or visible multi-frame animated GIF/WebP emotes.
-    /// Static messages/alerts schedule a single wake-up (e.g. alert expiry) instead
-    /// of per-frame repaints. Empty overlay schedules no timer at all.
+    /// Continuous 30/60 FPS only during entrance/exit animations or visible
+    /// multi-frame animated GIF/WebP emotes. Static messages schedule no timer;
+    /// an empty overlay schedules no timer at all.
     pub fn next_wake(
         &self,
         mode: AnimationMode,
         animate_emotes: bool,
         min_frame: Duration,
-        alerts: &AlertsConfig,
         card_side_gradient: bool,
     ) -> Option<Duration> {
         if self.is_empty() {
@@ -513,53 +450,15 @@ impl OverlayView {
             return Some(min_frame);
         }
 
-        let mut wake: Option<Duration> = None;
-        let mut add_wait = |wait: Option<Duration>| {
-            if let Some(w) = wait {
-                wake = Some(wake.map_or(w, |cur| cur.min(w)));
-            }
-        };
-
-        // Inline keyword alerts attached to chat cards.
-        for entry in &self.entries {
-            if let OverlayEntry::Chat { message, .. } = entry {
-                if let Some(alert) = &message.alert {
-                    let duration = alerts
-                        .alerts
-                        .get(alert.index)
-                        .map_or(4000, |a| a.duration);
-                    add_wait(self.inline_alert_wait(
-                        alert.token,
-                        alert.started_at,
-                        duration,
-                        animate_emotes,
-                        min_frame,
-                    ));
-                }
-            }
-        }
-        // Standalone test alert (no triggering chat card).
-        if let Some((index, started)) = self.test_alert {
-            let duration = alerts.alerts.get(index).map_or(4000, |a| a.duration);
-            add_wait(self.inline_alert_wait(
-                0,
-                started,
-                duration,
-                animate_emotes,
-                min_frame,
-            ));
-        }
-
         // Visible multi-frame animated emotes.
         if animate_emotes {
             if let Some(delay) = self.next_emote_repaint() {
-                let d = delay.max(min_frame);
-                add_wait(Some(d));
+                return Some(delay.max(min_frame));
             }
         }
 
         // Static messages with no active animation/emote: no timer.
-        wake
+        None
     }
 
     pub fn apply_event(
@@ -606,42 +505,12 @@ impl OverlayView {
             }
             UiEvent::Clear => {
                 self.entries.clear();
-                self.test_alert = None;
-                self.alert_anims.clear();
             }
             UiEvent::Delete { id } => {
                 self.entries.retain(|entry| match entry {
                     OverlayEntry::Chat { message, .. } => message.id.as_deref() != Some(id.as_str()),
                     _ => true,
                 });
-            }
-            UiEvent::Alert { index, bytes, token } => {
-                // For a UI test alert (`token == 0`), an image arriving
-                // milliseconds after the initial event must not restart the
-                // duration from zero. Keyword alerts (`token > 0`) carry their
-                // own start time on the triggering `ChatMessage`.
-                if token == 0 && bytes.is_none() {
-                    self.test_alert = Some((index, Instant::now()));
-                }
-                match bytes {
-                    Some(bytes) => {
-                        if let Some(anim) =
-                            load_alert_anim(ctx, &format!("alert_{}_{}", index, token), &bytes)
-                        {
-                            if self.alert_anims.len() >= 16 {
-                                if let Some(oldest) = self.alert_anims.keys().next().copied() {
-                                    self.alert_anims.remove(&oldest);
-                                }
-                            }
-                            self.alert_anims.insert(token, anim);
-                        } else {
-                            self.alert_anims.remove(&token);
-                        }
-                    }
-                    None => {
-                        self.alert_anims.remove(&token);
-                    }
-                }
             }
             UiEvent::Emote { id, bytes } => {
                 let high_quality = self.last_high_quality.unwrap_or(false);
@@ -805,7 +674,6 @@ impl OverlayView {
         &mut self,
         ui: &mut Ui,
         config: &OverlayConfig,
-        alerts: &AlertsConfig,
         theme: &ThemeFile,
         language: Lang,
         mode: AnimationMode,
@@ -833,7 +701,7 @@ impl OverlayView {
             ui.painter().rect_filled(effective_rect.shrink(1.0), 4.0, bg);
         }
         if self.is_empty() {
-            // No messages/alerts: keep the (optional) backdrop and viewport
+            // No messages: keep the (optional) backdrop and viewport
             // chrome, skip all layout and repaint scheduling otherwise.
             self.draw_viewport_chrome(
                 ui, &ctx, palette, language, s, effective_rect, resize_highlight,
@@ -949,7 +817,6 @@ impl OverlayView {
                                                         clip_slug.as_deref(),
                                                         clip_title.as_deref(),
                                                         config,
-                                                        alerts,
                                                         scaled_font.clone(),
                                                         palette,
                                                         language,
@@ -1017,7 +884,6 @@ impl OverlayView {
             }
         });
 
-        self.draw_test_alert(ui, config, alerts, palette, s, card_max_width, right_side);
         self.draw_viewport_chrome(
             ui, &ctx, palette, language, s, effective_rect, resize_highlight,
             config.overlay_unlocked,
@@ -1218,7 +1084,6 @@ impl OverlayView {
         clip_slug: Option<&str>,
         clip_title: Option<&str>,
         config: &OverlayConfig,
-        alerts: &AlertsConfig,
         font: FontId,
         palette: OverlayPalette,
         language: Lang,
@@ -1400,21 +1265,6 @@ impl OverlayView {
                                 }
                             },
                         );
-
-                        // Inline keyword alert attached to this message card;
-                        // collapses automatically after the alert's duration.
-                        if let Some(alert) = &message.alert {
-                            self.draw_inline_alert(
-                                ui,
-                                alert,
-                                config,
-                                alerts,
-                                font.clone(),
-                                palette,
-                                ui_scale,
-                                right_side,
-                            );
-                        }
 
                         // Compact clip preview sub-card (thumbnail + 2-line title).
                         if let Some(slug) = clip_slug {
@@ -1806,175 +1656,6 @@ impl OverlayView {
         }
     }
 
-    /// Compact inline alert sub-card rendered inside the triggering user's chat
-    /// card (`\u{2726} <label>` badge + smoothly scaled image/GIF), fading out
-    /// over the last 250 ms of its duration while the message stays readable.
-    #[allow(clippy::too_many_arguments)]
-    fn draw_inline_alert(
-        &self,
-        ui: &mut Ui,
-        alert: &crate::model::ChatAlert,
-        config: &OverlayConfig,
-        alerts: &AlertsConfig,
-        font: FontId,
-        palette: OverlayPalette,
-        ui_scale: f32,
-        right_side: bool,
-    ) {
-        let Some(def) = alerts.alerts.get(alert.index) else { return; };
-        let duration = def.duration.clamp(500, 60_000);
-        let elapsed_ms = alert.started_at.elapsed().as_millis();
-        if elapsed_ms >= u128::from(duration) {
-            return;
-        }
-        let remaining_ms = (duration as u128 - elapsed_ms) as u64;
-        let fade = (remaining_ms as f32 / 250.0).clamp(0.0, 1.0);
-        let width = ui.available_width().max(40.0 * ui_scale);
-        let align = if right_side { egui::Align::Max } else { egui::Align::Min };
-        ui.scope(|ui| {
-            ui.multiply_opacity(fade);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(align).with_cross_justify(false),
-                |ui| {
-                    ui.set_max_width(width);
-                    self.draw_alert_body(
-                        ui,
-                        alert.index,
-                        alert.token,
-                        config,
-                        alerts,
-                        font,
-                        palette,
-                        ui_scale,
-                        align,
-                    );
-                },
-            );
-        });
-    }
-
-    /// Compact standalone alert used only by the control panel's "Test alert"
-    /// button (there is no triggering chat card). Anchored at the top of the
-    /// chat column at card width instead of a large centered popup.
-    fn draw_test_alert(
-        &self,
-        ui: &mut Ui,
-        config: &OverlayConfig,
-        alerts: &AlertsConfig,
-        palette: OverlayPalette,
-        ui_scale: f32,
-        card_width: f32,
-        right_side: bool,
-    ) {
-        let Some((index, started)) = self.test_alert else { return; };
-        let duration = alerts
-            .alerts
-            .get(index)
-            .map_or(4000, |def| def.duration.clamp(500, 60_000));
-        let elapsed_ms = started.elapsed().as_millis();
-        if elapsed_ms >= u128::from(duration) {
-            return;
-        }
-        let remaining_ms = (duration as u128 - elapsed_ms) as u64;
-        let fade = (remaining_ms as f32 / 250.0).clamp(0.0, 1.0);
-        let width = card_width.min(ui.available_width()).max(60.0 * ui_scale);
-        let align = if right_side { egui::Align::Max } else { egui::Align::Min };
-        ui.scope(|ui| {
-            ui.multiply_opacity(fade);
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, 0.0),
-                egui::Layout::top_down(align).with_cross_justify(false),
-                |ui| {
-                    ui.set_max_width(width);
-                    self.draw_alert_body(
-                        ui,
-                        index,
-                        0,
-                        config,
-                        alerts,
-                        FontId::monospace((14.0 * ui_scale).round()),
-                        palette,
-                        ui_scale,
-                        align,
-                    );
-                },
-            );
-        });
-        ui.add_space(6.0 * ui_scale);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_alert_body(
-        &self,
-        ui: &mut Ui,
-        index: usize,
-        token: u64,
-        config: &OverlayConfig,
-        alerts: &AlertsConfig,
-        font: FontId,
-        palette: OverlayPalette,
-        ui_scale: f32,
-        align: egui::Align,
-    ) {
-        let gold = if palette.dark {
-            Color32::from_rgb(255, 215, 0)
-        } else {
-            Color32::from_rgb(161, 98, 7)
-        };
-        let label = alerts
-            .alerts
-            .get(index)
-            .map(|alert| truncate_two_lines(&alert.label, 40))
-            .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| "ALERT".to_owned());
-        egui::Frame::default()
-            .fill(palette.card_bg)
-            .stroke(egui::Stroke::new(1.2 * ui_scale, gold))
-            .corner_radius(6.0 * ui_scale)
-            .inner_margin(egui::Margin::symmetric(
-                (7.0 * ui_scale).round() as i8,
-                (5.0 * ui_scale).round() as i8,
-            ))
-            .show(ui, |ui| {
-                ui.with_layout(egui::Layout::top_down(align).with_cross_justify(false), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0 * ui_scale;
-                    let badge_font = bold_font((font.size * 0.86).max(9.0 * ui_scale));
-                    let badge_text = format!("\u{2726} {}", label);
-                    let galley = ui.painter().layout_no_wrap(badge_text, badge_font, gold);
-                    let pad = egui::vec2(6.0 * ui_scale, 2.0 * ui_scale);
-                    let (badge_rect, _) =
-                        ui.allocate_exact_size(galley.size() + pad * 2.0, egui::Sense::hover());
-                    let tint = Color32::from_rgba_unmultiplied(gold.r(), gold.g(), gold.b(), 28);
-                    ui.painter().rect_filled(badge_rect, 4.0 * ui_scale, tint);
-                    ui.painter().galley(badge_rect.min + pad, galley, gold);
-
-                    // Smoothly scale the image to the chat card width with a
-                    // bounded height so tall or wide alerts never dominate chat.
-                    if let Some(anim) = self.alert_anims.get(&token) {
-                        if let Some(texture) =
-                            current_emote_texture(anim, config.animate_emotes)
-                        {
-                            let tex_size = texture.size_vec2();
-                            let max_w = (ui.available_width() - 4.0 * ui_scale).max(24.0);
-                            let max_h = 130.0 * ui_scale;
-                            let scale = (max_w / tex_size.x.max(1.0))
-                                .min(max_h / tex_size.y.max(1.0))
-                                .min(1.5);
-                            let size = egui::vec2(
-                                (tex_size.x * scale).max(1.0),
-                                (tex_size.y * scale).max(1.0),
-                            );
-                            ui.add(
-                                Image::new(SizedTexture::from_handle(texture))
-                                    .fit_to_exact_size(size)
-                                    .corner_radius(4.0 * ui_scale),
-                            );
-                        }
-                    }
-                });
-            });
-    }
 }
 
 fn bold_font(size: f32) -> FontId {
@@ -2202,58 +1883,6 @@ fn load_media_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
     let mut frames: Vec<EmoteFrame> = Vec::new();
     let push_frame = |frames: &mut Vec<EmoteFrame>, index: usize, img: image::DynamicImage, delay_ms: u64| {
         let img = img.thumbnail(280, 180);
-        let (w, h) = img.dimensions();
-        if w == 0 || h == 0 {
-            return;
-        }
-        let rgba = img.to_rgba8();
-        let color_image = egui::ColorImage::from_rgba_unmultiplied(
-            [w as usize, h as usize],
-            rgba.as_raw(),
-        );
-        let texture = ctx.load_texture(
-            format!("{}_{}", name, index),
-            color_image,
-            TextureOptions::LINEAR,
-        );
-        frames.push(EmoteFrame { texture, delay: Duration::from_millis(delay_ms) });
-    };
-    if is_gif {
-        if let Ok(decoder) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) {
-            for (i, frame) in decoder.into_frames().take(90).enumerate() {
-                let Ok(frame) = frame else { break; };
-                let delay_ms = frame_delay_ms(frame.delay());
-                push_frame(&mut frames, i, image::DynamicImage::ImageRgba8(frame.into_buffer()), delay_ms);
-            }
-        }
-    } else if is_webp && has_webp_anim_chunks(bytes) {
-        if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
-            for (i, frame) in decoder.into_frames().take(90).enumerate() {
-                let Ok(frame) = frame else { break; };
-                let delay_ms = frame_delay_ms(frame.delay());
-                push_frame(&mut frames, i, image::DynamicImage::ImageRgba8(frame.into_buffer()), delay_ms);
-            }
-        }
-    }
-    if frames.is_empty() {
-        let img = image::load_from_memory(bytes).ok()?;
-        push_frame(&mut frames, 0, img, 100);
-    }
-    if frames.is_empty() {
-        return None;
-    }
-    let total_ms = frames.iter().map(|f| f.delay.as_millis() as u64).sum::<u64>().max(20);
-    Some(EmoteAnim { frames, total: Duration::from_millis(total_ms) })
-}
-
-/// Decode an alert image/GIF/WebP at display resolution (up to 320x240),
-/// preserving frames and delays for animated formats.
-fn load_alert_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim> {
-    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
-    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
-    let mut frames: Vec<EmoteFrame> = Vec::new();
-    let push_frame = |frames: &mut Vec<EmoteFrame>, index: usize, img: image::DynamicImage, delay_ms: u64| {
-        let img = img.thumbnail(320, 240);
         let (w, h) = img.dimensions();
         if w == 0 || h == 0 {
             return;

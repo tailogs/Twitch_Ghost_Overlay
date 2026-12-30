@@ -3,8 +3,7 @@
 use crate::config::{has_badge, EmoteDisplayMode};
 use crate::irc_parse::IrcLine;
 use crate::model::{
-    AppHandle, ChatAlert, ChatMessage, ControlCommand, PendingNotice, ReplyContext, SystemStyle,
-    UiEvent,
+    AppHandle, ChatMessage, ControlCommand, PendingNotice, ReplyContext, SystemStyle, UiEvent,
 };
 use crate::sanitize::{
     censor_profanity, format_duration, has_highlight, mention_names,
@@ -420,75 +419,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         && !is_reply
         && crate::http::should_translate(&processed, &state.app.language);
 
-    // Alerts are checked on the original text (before commands/censoring). Both
-    // the global permission/cooldown and the per-alert ones must pass.
-    let alerts_config = state.alerts.clone();
-    let mut inline_alert = None;
-    if alerts_config.enabled
-        && alerts_config
-            .global_alert_permission
-            .allows(badges, is_channel_owner)
-    {
-        let now = now_secs();
-        let global_ready = state
-            .alert_last_fired
-            .get("global")
-            .copied()
-            .map_or(true, |last| now.saturating_sub(last) >= alerts_config.cooldown);
-        if global_ready {
-            let lower = text.to_lowercase();
-            let matched = alerts_config
-                .alerts
-                .iter()
-                .enumerate()
-                .find(|(index, alert)| {
-                    if !alert.permission.allows(badges, is_channel_owner) {
-                        return false;
-                    }
-                    let alert_ready = alert.cooldown_sec == 0
-                        || state
-                            .alert_last_fired
-                            .get(&format!("alert_{}", index))
-                            .copied()
-                            .map_or(true, |last| {
-                                now.saturating_sub(last) >= u64::from(alert.cooldown_sec)
-                            });
-                    if !alert_ready {
-                        return false;
-                    }
-                    alert
-                        .keywords
-                        .iter()
-                        .any(|keyword| {
-                            let key = keyword.trim().to_ascii_lowercase();
-                            !key.is_empty() && lower.contains(&key)
-                        })
-                })
-                .map(|(index, _)| index);
-            if let Some(index) = matched {
-                let token = state.next_alert_token;
-                state.next_alert_token = state.next_alert_token.wrapping_add(1).max(1);
-                state.alert_last_fired.insert("global".to_owned(), now);
-                state.alert_last_fired.insert(format!("alert_{}", index), now);
-                if state.alert_last_fired.len() > 500 {
-                    if let Some(oldest) = state.alert_last_fired.keys().next().cloned() {
-                        state.alert_last_fired.remove(&oldest);
-                    }
-                }
-                inline_alert = Some((index, token));
-            }
-        }
-    }
-    if let Some((index, token)) = inline_alert {
-        let url = alerts_config.alerts[index].image_url.clone();
-        drop(state);
-        handle.send_event(UiEvent::Alert { index, bytes: None, token });
-        if !url.is_empty() {
-            handle.send_command(ControlCommand::FetchAlert { index, url, token });
-        }
-        state = handle.state();
-    }
-
     let unique_emote_ids: Vec<String> = {
         let mut ids = Vec::new();
         for (_, _, id) in &emotes {
@@ -541,11 +471,6 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         builtin_gif: builtin_gif.clone(),
         created_at: Instant::now(),
         exiting_at: None,
-        alert: inline_alert.map(|(index, token)| ChatAlert {
-            index,
-            token,
-            started_at: Instant::now(),
-        }),
     };
     if let Some(url) = media_url {
         handle.send_command(ControlCommand::FetchViewerMedia { url });

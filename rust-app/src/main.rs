@@ -10,7 +10,6 @@
 
 mod app;
 mod config;
-mod file_picker;
 mod http;
 mod i18n;
 mod irc;
@@ -25,7 +24,6 @@ mod stats;
 mod theme;
 mod tray;
 mod ui_about;
-mod ui_alerts;
 mod ui_common;
 mod ui_connection;
 mod ui_filters;
@@ -51,8 +49,6 @@ fn main() -> eframe::Result<()> {
     app_state.clamp();
     let mut filters = config::load::<config::FiltersConfig>(config::FILTERS_CONFIG_FILE);
     filters.clamp();
-    let mut alerts = config::load::<config::AlertsConfig>(config::ALERTS_CONFIG_FILE);
-    alerts.clamp();
 
     let (event_tx, event_rx) = mpsc::channel(256);
     let (command_tx, command_rx) = mpsc::channel(64);
@@ -75,7 +71,6 @@ fn main() -> eframe::Result<()> {
             overlay_config.clone(),
             app_state,
             filters,
-            alerts,
             links::load_recent_links(),
         ))),
         logs: Arc::new(Mutex::new(log::LogBuffer::new())),
@@ -208,7 +203,6 @@ fn run_network(
                 | ControlCommand::FetchChannelEmotes { .. }
                 | ControlCommand::FetchViewerMedia { .. }
                 | ControlCommand::ResolveBuiltinGif { .. }
-                | ControlCommand::FetchAlert { .. }
                 | ControlCommand::FetchClipPreview { .. }
                 | ControlCommand::DownloadClip { .. }
                 | ControlCommand::CheckUpdates => http_tx.send(command).await,

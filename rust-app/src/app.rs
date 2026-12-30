@@ -1,8 +1,8 @@
 //! eframe application: transparent overlay viewport plus control panel viewport.
 
 use crate::config::{
-    AlertsConfig, AppState, FiltersConfig, OverlayConfig, OverlaySide, APP_STATE_FILE,
-    ALERTS_CONFIG_FILE, FILTERS_CONFIG_FILE, OVERLAY_CONFIG_FILE,
+    AppState, FiltersConfig, OverlayConfig, OverlaySide, APP_STATE_FILE, FILTERS_CONFIG_FILE,
+    OVERLAY_CONFIG_FILE,
 };
 use crate::i18n::{tr, Lang};
 use crate::links;
@@ -10,9 +10,9 @@ use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
 use crate::overlay::{hex_color, load_thumbnail, OverlayView};
 use crate::theme;
-use crate::ui_common::{elevated_card, scroll_gutter, ThemePalette};
+use crate::ui_common::{animated_tab_button, elevated_card, rich_tooltip, scroll_gutter, ThemePalette};
 use egui::{
-    Color32, Context, Pos2, RichText, TextureHandle, Ui, Vec2, ViewportBuilder, ViewportClass,
+    Color32, Context, Id, Pos2, RichText, TextureHandle, Ui, Vec2, ViewportBuilder, ViewportClass,
     ViewportCommand, ViewportId,
 };
 use std::collections::HashMap;
@@ -32,7 +32,6 @@ pub(crate) enum Tab {
     Logs,
     Settings,
     Statistics,
-    Alerts,
     Filters,
 }
 
@@ -56,7 +55,6 @@ pub(crate) struct Draft {
     pub(crate) overlay: OverlayConfig,
     pub(crate) app: AppState,
     pub(crate) filters: FiltersConfig,
-    pub(crate) alerts: AlertsConfig,
 }
 
 pub struct OverlayApp {
@@ -91,13 +89,12 @@ impl OverlayApp {
         handle: AppHandle,
         events: mpsc::Receiver<UiEvent>,
     ) -> Self {
-        let (overlay, app, filters, alerts) = {
+        let (overlay, app, filters) = {
             let state = handle.state();
             (
                 state.overlay.clone(),
                 state.app.clone(),
                 state.filters.clone(),
-                state.alerts.clone(),
             )
         };
         let opacity = overlay.opacity;
@@ -108,7 +105,6 @@ impl OverlayApp {
                 overlay: overlay.clone(),
                 app,
                 filters,
-                alerts,
             }),
             handle: handle.clone(),
             events: Mutex::new(events),
@@ -202,9 +198,9 @@ impl OverlayApp {
             let unlocked = !self.control.draft.overlay.overlay_unlocked;
             self.control.draft.overlay.overlay_unlocked = unlocked;
             crate::tray::set_overlay_unlocked(unlocked);
-            let (mut overlay, app, filters, alerts) = {
+            let (mut overlay, app, filters) = {
                 let st = self.handle.state();
-                (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                (st.overlay.clone(), st.app.clone(), st.filters.clone())
             };
             overlay.overlay_unlocked = unlocked;
             {
@@ -215,7 +211,6 @@ impl OverlayApp {
                 crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
                 crate::config::save(APP_STATE_FILE, &app);
                 crate::config::save(FILTERS_CONFIG_FILE, &filters);
-                crate::config::save(ALERTS_CONFIG_FILE, &alerts);
             });
             self.control.last_saved_signature = Some(config_signature(&self.control.draft));
             ctx.request_repaint_of(ViewportId::ROOT);
@@ -256,9 +251,9 @@ impl OverlayApp {
                         ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Visible(true));
                     }
                     // Persist immediately (background) so tray-only toggles survive restarts.
-                    let (mut overlay, app, filters, alerts) = {
+                    let (mut overlay, app, filters) = {
                         let st = self.handle.state();
-                        (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                        (st.overlay.clone(), st.app.clone(), st.filters.clone())
                     };
                     overlay.overlay_visible = visible;
                     overlay.click_through = self.handle.click_through.load(Ordering::Relaxed);
@@ -266,7 +261,6 @@ impl OverlayApp {
                         crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
                         crate::config::save(APP_STATE_FILE, &app);
                         crate::config::save(FILTERS_CONFIG_FILE, &filters);
-                        crate::config::save(ALERTS_CONFIG_FILE, &alerts);
                     });
                     // Keep control draft/autosave signature in sync.
                     self.control.draft.overlay.overlay_visible = visible;
@@ -289,9 +283,9 @@ impl OverlayApp {
                         set_click_through(hwnd, passthrough);
                     }
                     // Persist immediately (background) so tray-only toggles survive restarts.
-                    let (mut overlay, app, filters, alerts) = {
+                    let (mut overlay, app, filters) = {
                         let st = self.handle.state();
-                        (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                        (st.overlay.clone(), st.app.clone(), st.filters.clone())
                     };
                     overlay.click_through = click_through;
                     overlay.overlay_visible = self.handle.overlay_visible.load(Ordering::Relaxed);
@@ -299,7 +293,6 @@ impl OverlayApp {
                         crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
                         crate::config::save(APP_STATE_FILE, &app);
                         crate::config::save(FILTERS_CONFIG_FILE, &filters);
-                        crate::config::save(ALERTS_CONFIG_FILE, &alerts);
                     });
                     self.control.draft.overlay.click_through = click_through;
                     self.control.last_saved_click_through = click_through;
@@ -317,15 +310,14 @@ impl OverlayApp {
                     self.control.draft.app.dark_theme = dark_theme;
                     self.control.draft.app.theme_name = theme::theme_name_for(dark_theme).to_owned();
                     theme::apply_theme(&self.handle, dark_theme);
-                    let (overlay, app, filters, alerts) = {
+                    let (overlay, app, filters) = {
                         let st = self.handle.state();
-                        (st.overlay.clone(), st.app.clone(), st.filters.clone(), st.alerts.clone())
+                        (st.overlay.clone(), st.app.clone(), st.filters.clone())
                     };
                     std::thread::spawn(move || {
                         crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
                         crate::config::save(APP_STATE_FILE, &app);
                         crate::config::save(FILTERS_CONFIG_FILE, &filters);
-                        crate::config::save(ALERTS_CONFIG_FILE, &alerts);
                     });
                     self.control.last_saved_signature = Some(config_signature(&self.control.draft));
                     // Force-refresh both viewports so the new palette is visible
@@ -584,8 +576,8 @@ impl eframe::App for OverlayApp {
             }
         };
         for event in events {
-            // Any overlay-visible event (chat, system, translation, alert,
-            // emote, media) must wake the secondary viewport so its font atlas
+            // Any overlay-visible event (chat, system, translation, emote,
+            // media) must wake the secondary viewport so its font atlas
             // is never left stale on an uninitialized first frame.
             let repaint_overlay = matches!(
                 event,
@@ -594,7 +586,6 @@ impl eframe::App for OverlayApp {
                     | UiEvent::Translation { .. }
                     | UiEvent::Clear
                     | UiEvent::Delete { .. }
-                    | UiEvent::Alert { .. }
                     | UiEvent::Emote { .. }
                     | UiEvent::ViewerMedia { .. }
                     | UiEvent::Fatal(_)
@@ -655,15 +646,11 @@ impl eframe::App for OverlayApp {
                     .show(ctx, |ui| {
                         // Overlay is display-only: never capture/select text with mouse.
                         ui.style_mut().interaction.selectable_labels = false;
-                        let (config, alerts) = {
-                            let state = self.handle.state();
-                            (state.overlay.clone(), state.alerts.clone())
-                        };
+                        let config = self.handle.state().overlay.clone();
                         animate_emotes = config.animate_emotes;
                         self.overlay_view.ui(
                             ui,
                             &config,
-                            &alerts,
                             &active_theme,
                             language,
                             animation_mode,
@@ -754,14 +741,12 @@ impl eframe::App for OverlayApp {
         }
 
         // Smart repaint scheduler: capped at 30 FPS (or 60 FPS when selected)
-        // only while entrance/exit animations run, an alert banner is visible
-        // with an animated image, or a visible message contains a multi-frame
-        // animated GIF/WebP emote. Static messages/alerts schedule a single
-        // wake-up (alert expiry) instead of per-frame repaints, and an empty
-        // overlay schedules no timer at all.
-        let (fps_30, side_gradient, alerts) = {
+        // only while entrance/exit animations run or a visible message contains
+        // a multi-frame animated GIF/WebP emote. Static messages schedule no
+        // timer at all, and an empty overlay schedules no timer either.
+        let (fps_30, side_gradient) = {
             let state = self.handle.state();
-            (state.overlay.fps_30, state.overlay.card_side_gradient, state.alerts.clone())
+            (state.overlay.fps_30, state.overlay.card_side_gradient)
         };
         let min_frame = Duration::from_millis(if fps_30 { 33 } else { 16 });
         let next_wake = if overlay_visible {
@@ -769,7 +754,6 @@ impl eframe::App for OverlayApp {
                 animation_mode,
                 animate_emotes,
                 min_frame,
-                &alerts,
                 side_gradient,
             )
         } else {
@@ -778,14 +762,12 @@ impl eframe::App for OverlayApp {
         let animating_entries = overlay_visible
             && !self.overlay_view.is_empty()
             && self.overlay_view.has_active_entry_animation(animation_mode);
-        let animating_alert = overlay_visible
-            && self.overlay_view.has_animated_alert(animate_emotes);
         let animating_emotes = overlay_visible
             && animate_emotes
             && self.overlay_view.has_visible_animated_emote();
         self.handle
             .animation_ticker
-            .store(animating_entries || animating_alert || animating_emotes, Ordering::Relaxed);
+            .store(animating_entries || animating_emotes, Ordering::Relaxed);
         if let Some(wait) = next_wake {
             ctx.request_repaint_after(wait);
         }
@@ -813,14 +795,6 @@ pub(crate) struct ControlUi {
     pub(crate) status: Option<(String, Instant)>,
     pub(crate) ignored_input: String,
     pub(crate) highlight_input: String,
-    pub(crate) alert_keywords_input: String,
-    pub(crate) alert_image_input: String,
-    pub(crate) alert_label_input: String,
-    pub(crate) alert_permission: crate::config::AlertPermission,
-    pub(crate) alert_cooldown_sec: u32,
-    pub(crate) alert_duration_ms: u64,
-    pub(crate) selected_alert: Option<usize>,
-    pub(crate) synced_alert: Option<usize>,
     pub(crate) update_check: UpdateCheck,
     pub(crate) links_filter: LinksFilter,
     pub(crate) clip_thumbnails: HashMap<String, TextureHandle>,
@@ -854,14 +828,6 @@ impl ControlUi {
             status: None,
             ignored_input: String::new(),
             highlight_input,
-            alert_keywords_input: String::new(),
-            alert_image_input: String::new(),
-            alert_label_input: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
-            alert_permission: crate::config::AlertPermission::default(),
-            alert_cooldown_sec: 0,
-            alert_duration_ms: 4000,
-            selected_alert: None,
-            synced_alert: None,
             update_check: UpdateCheck::Idle,
             links_filter: LinksFilter::All,
             clip_thumbnails: HashMap::new(),
@@ -924,19 +890,16 @@ impl ControlUi {
         let mut overlay = self.draft.overlay.clone();
         let mut app = self.draft.app.clone();
         let mut filters = self.draft.filters.clone();
-        let mut alerts = self.draft.alerts.clone();
         overlay.overlay_visible = overlay_visible;
         overlay.click_through = click_through;
         overlay.clamp();
         app.clamp();
         filters.clamp();
-        alerts.clamp();
 
         std::thread::spawn(move || {
             crate::config::save(OVERLAY_CONFIG_FILE, &overlay);
             crate::config::save(APP_STATE_FILE, &app);
             crate::config::save(FILTERS_CONFIG_FILE, &filters);
-            crate::config::save(ALERTS_CONFIG_FILE, &alerts);
         });
     }
 
@@ -962,7 +925,6 @@ impl ControlUi {
         self.geometry_slider_changed = false;
         self.draft.filters.highlight_keywords = split_keywords(&self.highlight_input);
         self.draft.filters.clamp();
-        self.draft.alerts.clamp();
         self.draft.overlay.clamp();
         self.draft.app.clamp();
         // Tray toggles are the source of truth for these runtime flags.
@@ -973,9 +935,7 @@ impl ControlUi {
             state.overlay = self.draft.overlay.clone();
             state.app = self.draft.app.clone();
             state.filters = self.draft.filters.clone();
-            state.alerts = self.draft.alerts.clone();
         }
-        self.sync_alert_fields();
         self.maybe_auto_save(handle);
 
         let theme = ThemePalette::from_theme(&theme::load_theme(&self.draft.app.theme_name));
@@ -1032,7 +992,8 @@ impl ControlUi {
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(egui::Stroke::NONE)
                                 .corner_radius(4.0);
-                            if ui.add(about_btn).clicked() {
+                            let about_resp = ui.add(about_btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if about_resp.clicked() {
                                 self.open_about();
                             }
                             ui.add_space(2.0);
@@ -1042,10 +1003,16 @@ impl ControlUi {
                                 tr(language, "theme_light")
                             };
                             let icon = if self.draft.app.dark_theme { "\u{263D}" } else { "\u{2600}" };
-                            if ui
-                                .button(RichText::new(format!("{} {}", icon, theme_hint)).size(11.5))
-                                .clicked()
-                            {
+                            let theme_btn = egui::Button::new(
+                                RichText::new(format!("{} {}", icon, theme_hint)).size(11.5),
+                            );
+                            let theme_resp = ui.add(theme_btn).on_hover_cursor(egui::CursorIcon::PointingHand);
+                            rich_tooltip(
+                                &theme_resp,
+                                tr(language, "tip_settings_theme_title"),
+                                tr(language, "tip_settings_theme_desc"),
+                            );
+                            if theme_resp.clicked() {
                                 let next_dark = !self.draft.app.dark_theme;
                                 self.draft.app.dark_theme = next_dark;
                                 self.draft.app.theme_name = theme::theme_name_for(next_dark).to_owned();
@@ -1090,7 +1057,6 @@ impl ControlUi {
                 (Tab::Settings, tr(language, "tab_settings")),
                 (Tab::Filters, tr(language, "tab_filters")),
                 (Tab::Statistics, tr(language, "tab_stats")),
-                (Tab::Alerts, tr(language, "tab_alerts")),
             ];
             let tabs_width = ui.available_width();
             egui::Frame::default()
@@ -1106,21 +1072,8 @@ impl ControlUi {
                         ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
                         for (tab, label) in tabs {
                             let active = self.tab == tab;
-                            let button = egui::Button::new(
-                                RichText::new(label)
-                                    .size(12.0)
-                                    .color(if active { theme.accent_text } else { theme.muted })
-                                    .strong(),
-                            )
-                            .fill(if active { theme.accent } else { Color32::TRANSPARENT })
-                            .stroke(if active {
-                                egui::Stroke::new(1.0_f32, theme.card_border)
-                            } else {
-                                egui::Stroke::NONE
-                            })
-                            .corner_radius(6.0)
-                            .min_size(egui::vec2(0.0, 28.0));
-                            if ui.add(button).clicked() {
+                            let id = Id::new("tab_nav").with(tab as u8);
+                            if animated_tab_button(ui, id, label, active, theme).clicked() {
                                 self.tab = tab;
                             }
                         }
@@ -1137,6 +1090,24 @@ impl ControlUi {
         let status_height = if status_line.is_some() { 30.0 } else { 0.0 };
         let scroll_height = (ui.available_height() - status_height).max(0.0);
         let content_width = ui.available_width();
+        // Smooth tab-content transition: fade + subtle slide while switching,
+        // with no extra repaints once the animated value reaches its target.
+        let tab_index = match self.tab {
+            Tab::Connection => 0.0_f32,
+            Tab::Links => 1.0,
+            Tab::Logs => 2.0,
+            Tab::Settings => 3.0,
+            Tab::Statistics => 4.0,
+            Tab::Filters => 5.0,
+        };
+        let ctx = ui.ctx().clone();
+        let transition = ctx.animate_value_with_time(Id::new("tab_transition"), tab_index, 0.22);
+        let distance = (tab_index - transition).abs().clamp(0.0, 1.0);
+        if distance > 0.001 {
+            ctx.request_repaint();
+        }
+        let alpha = 1.0 - distance;
+        let slide = distance * 6.0;
         ui.allocate_ui_with_layout(
             egui::vec2(content_width, scroll_height),
             egui::Layout::top_down(egui::Align::Min),
@@ -1145,6 +1116,10 @@ impl ControlUi {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.set_opacity(alpha);
+                        if slide.abs() > 0.01 {
+                            ui.add_space(slide);
+                        }
                         scroll_gutter(ui, |ui| {
                             elevated_card(ui, theme, |ui| match self.tab {
                                 Tab::Connection => self.connection_tab(ui, handle, language, theme),
@@ -1152,7 +1127,6 @@ impl ControlUi {
                                 Tab::Logs => self.logs_tab(ui, handle, language, theme),
                                 Tab::Settings => self.settings_tab(ui, handle, language, theme),
                                 Tab::Statistics => self.stats_tab(ui, handle, language, theme),
-                                Tab::Alerts => self.alerts_tab(ui, handle, language, theme),
                                 Tab::Filters => self.filters_tab(ui, handle, language, theme),
                             });
                         });
@@ -1206,11 +1180,6 @@ pub(crate) fn config_signature(draft: &Draft) -> String {
     let f = &draft.filters;
     parts.push(format!("f:{}:{}:{}:{}", f.auto_filter_bots, norm(&f.highlight_color), f.highlight_enabled, f.highlight_keywords.join("|")));
     parts.push(format!("iu:{}", f.ignored_users.join("|")));
-    let al = &draft.alerts;
-    parts.push(format!("al:{}:{}", al.cooldown, al.enabled));
-    for x in &al.alerts {
-        parts.push(format!("ai:{}:{}:{}:{}", x.keywords.join("|"), norm(&x.image_url), norm(&x.label), x.duration));
-    }
     parts.join("\n")
 }
 

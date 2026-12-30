@@ -2,8 +2,8 @@
 
 use crate::app::{apply_overlay_geometry_now, config_signature, ControlUi};
 use crate::ui_common::{
-    choice_pair, flat_button_sized, settings_checkbox, settings_color_row, settings_row,
-    settings_section_header, settings_slider, ThemePalette,
+    choice_pair, flat_button_sized, settings_checkbox_tip, settings_color_row_tip,
+    settings_row_tooltip, settings_section_header, settings_slider, tip, ThemePalette,
 };
 use crate::config::{
     AnimationMode, OverlayConfig, OverlaySide, APP_STATE_FILE, OVERLAY_CONFIG_FILE,
@@ -40,7 +40,12 @@ impl ControlUi {
         settings_section_header(ui, tr(language, "appearance"), theme);
 
         // Single theme ComboBox: Dark / Light / any custom ./themes/*.json file.
-        let picked_theme = settings_row(ui, tr(language, "settings_theme"), theme, |ui| {
+        let picked_theme = settings_row_tooltip(
+            ui,
+            tr(language, "settings_theme"),
+            Some(tip(language, "tip_settings_theme")),
+            theme,
+            |ui| {
             let current = self.draft.app.theme_name.clone();
             let mut names = theme::list_theme_names();
             if !names.iter().any(|n| n.eq_ignore_ascii_case(&current)) {
@@ -84,9 +89,10 @@ impl ControlUi {
             AnimationMode::FadeOnly => "anim_fade_only",
             AnimationMode::None => "anim_none",
         };
-        let picked_anim = settings_row(
+        let picked_anim = settings_row_tooltip(
             ui,
             tr(language, "settings_animation"),
+            Some(tip(language, "tip_animation_mode")),
             theme,
             |ui| {
                 let mut picked: Option<AnimationMode> = None;
@@ -117,7 +123,12 @@ impl ControlUi {
         }
 
         // Frame rate segmented toggle.
-        let _ = settings_row(ui, tr(language, "frame_rate"), theme, |ui| {
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "frame_rate"),
+            Some(tip(language, "tip_fps_30")),
+            theme,
+            |ui| {
             let fps_30 = self.draft.overlay.fps_30;
             let (pick_30, pick_60) = choice_pair(
                 ui,
@@ -135,41 +146,78 @@ impl ControlUi {
         });
 
         // Uniform sliders: label left, slider + numeric value right, within right edge.
-        let _ = settings_row(ui, tr(language, "backdrop_opacity"), theme, |ui| {
-            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0));
-        });
-        let scale_changed = settings_row(ui, tr(language, "overlay_scale"), theme, |ui| {
-            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50))
-                .changed()
-        })
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "backdrop_opacity"),
+            Some(tip(language, "tip_opacity")),
+            theme,
+            |ui| {
+                settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.opacity, 0.0..=1.0));
+            },
+        );
+        let scale_changed = settings_row_tooltip(
+            ui,
+            tr(language, "overlay_scale"),
+            Some(tip(language, "tip_overlay_scale")),
+            theme,
+            |ui| {
+                settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.ui_scale, 0.75..=1.50))
+                    .changed()
+            },
+        )
         .unwrap_or(false);
         if scale_changed {
             self.geometry_slider_changed = true;
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
-        let _ = settings_row(ui, tr(language, "font_size"), theme, |ui| {
-            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72));
-        });
-        let _ = settings_row(ui, tr(language, "max_messages"), theme, |ui| {
-            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500));
-        });
-        let _ = settings_row(ui, tr(language, "emote_size"), theme, |ui| {
-            settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48));
-        });
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "font_size"),
+            Some(tip(language, "tip_font_size")),
+            theme,
+            |ui| {
+                settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.font_size, 6..=72));
+            },
+        );
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "max_messages"),
+            Some(tip(language, "tip_max_messages")),
+            theme,
+            |ui| {
+                settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.max_messages, 10..=500));
+            },
+        );
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "emote_size"),
+            Some(tip(language, "tip_emote_size")),
+            theme,
+            |ui| {
+                settings_slider(ui, egui::Slider::new(&mut self.draft.overlay.emote_size, 14..=48));
+            },
+        );
 
         // ---- Window & Monitor -------------------------------------------
         settings_section_header(ui, tr(language, "window_monitor_section"), theme);
 
         let mut overlay_visible = handle.overlay_visible.load(Ordering::Relaxed);
-        if settings_checkbox(ui, &mut overlay_visible, tr(language, "show_overlay"), theme) {
+        if settings_checkbox_tip(
+            ui,
+            &mut overlay_visible,
+            tr(language, "show_overlay"),
+            Some(tip(language, "tip_show_overlay")),
+            theme,
+        ) {
             handle.overlay_visible.store(overlay_visible, Ordering::Relaxed);
             self.draft.overlay.overlay_visible = overlay_visible;
             ui.ctx().request_repaint_of(ViewportId::ROOT);
         }
-        if settings_checkbox(
+        if settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.overlay_unlocked,
             tr(language, "overlay_unlock_control"),
+            Some(tip(language, "tip_overlay_unlock_control")),
             theme,
         ) {
             let unlocked = self.draft.overlay.overlay_unlocked;
@@ -186,7 +234,12 @@ impl ControlUi {
             ui.ctx().request_repaint();
         }
 
-        let _ = settings_row(ui, tr(language, "overlay_side"), theme, |ui| {
+        let _ = settings_row_tooltip(
+            ui,
+            tr(language, "overlay_side"),
+            Some(tip(language, "tip_overlay_side")),
+            theme,
+            |ui| {
             let mut side = self.draft.overlay.overlay_side;
             let (pick_left, pick_right) = choice_pair(
                 ui,
@@ -204,7 +257,12 @@ impl ControlUi {
             self.draft.overlay.overlay_side = side;
         });
 
-        let picked_monitor = settings_row(ui, tr(language, "monitor"), theme, |ui| {
+        let picked_monitor = settings_row_tooltip(
+            ui,
+            tr(language, "monitor"),
+            Some(tip(language, "tip_monitor")),
+            theme,
+            |ui| {
             let total = ui.available_width();
             let gap = 6.0;
             let refresh_w = (total * 0.28)
@@ -293,69 +351,134 @@ impl ControlUi {
             }
         }
 
+        let mut click_through = handle.click_through.load(Ordering::Relaxed);
+        if settings_checkbox_tip(
+            ui,
+            &mut click_through,
+            tr(language, "click_through"),
+            Some(tip(language, "tip_click_through")),
+            theme,
+        ) {
+            let unlocked = !click_through;
+            handle.click_through.store(click_through, Ordering::Relaxed);
+            self.draft.overlay.click_through = click_through;
+            self.draft.overlay.overlay_unlocked = unlocked;
+            crate::tray::set_overlay_unlocked(unlocked);
+            if let Ok(mut state) = handle.state.lock() {
+                state.overlay.click_through = click_through;
+                state.overlay.overlay_unlocked = unlocked;
+            }
+            ui.ctx().request_repaint_of(ViewportId::ROOT);
+            ui.ctx().request_repaint();
+        }
+
         // ---- Chat & Emotes ----------------------------------------------
         settings_section_header(ui, tr(language, "chat_emotes_section"), theme);
-        let _ = settings_checkbox(ui, &mut self.draft.overlay.bg_enabled, tr(language, "show_bg"), theme);
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
+            ui,
+            &mut self.draft.overlay.bg_enabled,
+            tr(language, "show_bg"),
+            Some(tip(language, "tip_show_bg")),
+            theme,
+        );
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.high_quality_emotes,
             tr(language, "high_quality_emotes"),
+            Some(tip(language, "tip_high_quality_emotes")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.animate_emotes,
             tr(language, "animate_emotes"),
+            Some(tip(language, "tip_animate_emotes")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.twitch_builtin_gifs,
             tr(language, "twitch_builtin_gifs"),
+            Some(tip(language, "tip_twitch_builtin_gifs")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.card_side_gradient,
             tr(language, "card_side_gradient"),
+            Some(tip(language, "tip_card_side_gradient")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.safe_emote_fallback,
             tr(language, "safe_emote_fallback"),
+            Some(tip(language, "tip_safe_emote_fallback")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.keep_reply_mention,
             tr(language, "keep_reply_mention"),
+            Some(tip(language, "tip_keep_reply_mention")),
             theme,
         );
-        // Other chat toggles, kept clean without subtitles.
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.show_timestamps,
             tr(language, "show_timestamps"),
+            Some(tip(language, "tip_show_timestamps")),
             theme,
         );
-        let _ = settings_checkbox(
+        let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.viewer_media_enabled,
             tr(language, "viewer_media"),
+            Some(tip(language, "tip_viewer_media")),
             theme,
         );
-        let _ = settings_checkbox(ui, &mut self.draft.app.show_events, tr(language, "show_events"), theme);
-        let _ = settings_checkbox(ui, &mut self.draft.app.censor_enabled, tr(language, "censor"), theme);
-        let _ = settings_checkbox(ui, &mut self.draft.app.auto_translate, tr(language, "auto_translate"), theme);
+        let _ = settings_checkbox_tip(
+            ui,
+            &mut self.draft.app.show_events,
+            tr(language, "show_events"),
+            Some(tip(language, "tip_show_events")),
+            theme,
+        );
+        let _ = settings_checkbox_tip(
+            ui,
+            &mut self.draft.app.censor_enabled,
+            tr(language, "censor"),
+            Some(tip(language, "tip_censor")),
+            theme,
+        );
+        let _ = settings_checkbox_tip(
+            ui,
+            &mut self.draft.app.auto_translate,
+            tr(language, "auto_translate"),
+            Some(tip(language, "tip_auto_translate")),
+            theme,
+        );
 
         // ---- Colors -----------------------------------------------------
         settings_section_header(ui, tr(language, "colors_section"), theme);
-        settings_color_row(ui, tr(language, "text_color"), &mut self.draft.overlay.text_color, theme);
-        settings_color_row(ui, tr(language, "bg_color"), &mut self.draft.overlay.bg_color, theme);
-        settings_color_row(
+        settings_color_row_tip(
+            ui,
+            tr(language, "text_color"),
+            Some(tip(language, "tip_text_color")),
+            &mut self.draft.overlay.text_color,
+            theme,
+        );
+        settings_color_row_tip(
+            ui,
+            tr(language, "bg_color"),
+            Some(tip(language, "tip_bg_color")),
+            &mut self.draft.overlay.bg_color,
+            theme,
+        );
+        settings_color_row_tip(
             ui,
             tr(language, "translation_color"),
+            Some(tip(language, "tip_translation_color")),
             &mut self.draft.overlay.translation_color,
             theme,
         );
@@ -386,15 +509,25 @@ impl ControlUi {
             let w1 = cols[1].available_width();
             let mut do_save = false;
             let mut do_reset = false;
-            if cols[0]
-                .add_sized(egui::vec2(w0, 30.0), egui::Button::new(tr(language, "save")))
-                .clicked()
+            if flat_button_sized(
+                &mut cols[0],
+                "settings_save",
+                RichText::new(tr(language, "save")).size(12.5),
+                theme,
+                egui::vec2(w0, 30.0),
+            )
+            .clicked()
             {
                 do_save = true;
             }
-            if cols[1]
-                .add_sized(egui::vec2(w1, 30.0), egui::Button::new(tr(language, "reset")))
-                .clicked()
+            if flat_button_sized(
+                &mut cols[1],
+                "settings_reset",
+                RichText::new(tr(language, "reset")).size(12.5).color(theme.muted),
+                theme,
+                egui::vec2(w1, 30.0),
+            )
+            .clicked()
             {
                 do_reset = true;
             }

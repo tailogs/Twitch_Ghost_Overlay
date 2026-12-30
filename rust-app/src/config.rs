@@ -24,7 +24,6 @@ pub const DEFAULT_OVERLAY_WIDTH: i32 = 380;
 pub const OVERLAY_CONFIG_FILE: &str = "overlay_config.json";
 pub const APP_STATE_FILE: &str = "app_state.json";
 pub const FILTERS_CONFIG_FILE: &str = "filters_config.json";
-pub const ALERTS_CONFIG_FILE: &str = "alerts_config.json";
 pub const LOG_FILE: &str = "app.log";
 pub const LOG_OLD_FILE: &str = "app.log.old";
 pub const STATS_DIR: &str = "chat_logs";
@@ -89,18 +88,6 @@ pub enum EmoteDisplayMode {
     IgnoreEmoteOnlyMessages,
 }
 
-/// Minimum viewer role allowed to trigger a keyword alert.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlertPermission {
-    #[default]
-    All,
-    FollowersPlus,
-    SubscribersPlus,
-    ModsAndBroadcaster,
-    BroadcasterOnly,
-}
-
 /// True when IRC `badges` contains the named badge (exact id or `id/...`).
 pub fn has_badge(badges: &str, name: &str) -> bool {
     badges.split(',').any(|entry| {
@@ -132,22 +119,6 @@ impl ChatRoleFilter {
             Self::ModsAndBroadcaster => {
                 has_badge(badges, "broadcaster") || has_badge(badges, "moderator")
             }
-        }
-    }
-}
-
-impl AlertPermission {
-    /// Whether a viewer with these IRC badges may fire an alert.
-    pub fn allows(self, badges: &str, is_channel_owner: bool) -> bool {
-        if is_channel_owner || has_badge(badges, "broadcaster") {
-            return true;
-        }
-        match self {
-            Self::All => true,
-            Self::BroadcasterOnly => false,
-            Self::FollowersPlus => ChatRoleFilter::FollowersPlus.allows(badges),
-            Self::SubscribersPlus => ChatRoleFilter::SubscribersPlus.allows(badges),
-            Self::ModsAndBroadcaster => ChatRoleFilter::ModsAndBroadcaster.allows(badges),
         }
     }
 }
@@ -399,75 +370,6 @@ impl FiltersConfig {
         self.highlight_keywords.truncate(100);
         if !is_hex_color(&self.highlight_color) {
             self.highlight_color = "#FFFF00".to_owned();
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AlertConfig {
-    pub keywords: Vec<String>,
-    pub image_url: String,
-    pub label: String,
-    pub duration: u64,
-    /// Per-alert cooldown in seconds; `0` means only the global cooldown applies.
-    #[serde(default)]
-    pub cooldown_sec: u32,
-    #[serde(default)]
-    pub permission: AlertPermission,
-}
-
-impl Default for AlertConfig {
-    fn default() -> Self {
-        Self {
-            keywords: Vec::new(),
-            image_url: String::new(),
-            label: "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned(),
-            duration: 4000,
-            cooldown_sec: 0,
-            permission: AlertPermission::All,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AlertsConfig {
-    pub alerts: Vec<AlertConfig>,
-    pub cooldown: u64,
-    pub enabled: bool,
-    #[serde(default)]
-    pub global_alert_permission: AlertPermission,
-}
-
-impl Default for AlertsConfig {
-    fn default() -> Self {
-        Self {
-            alerts: Vec::new(),
-            cooldown: 10,
-            enabled: true,
-            global_alert_permission: AlertPermission::All,
-        }
-    }
-}
-
-impl AlertsConfig {
-    /// Bound hand-edited configs so alerts cannot freeze the UI.
-    pub fn clamp(&mut self) {
-        self.cooldown = self.cooldown.clamp(0, 300);
-        self.alerts.truncate(64);
-        for alert in &mut self.alerts {
-            for word in &mut alert.keywords {
-                word.truncate(100);
-            }
-            alert.keywords.truncate(50);
-            alert.image_url.truncate(4096);
-            alert.label.truncate(64);
-            if alert.label.is_empty() {
-                alert.label = "\u{0410}\u{043B}\u{0435}\u{0440}\u{0442}".to_owned();
-            }
-            alert.duration = alert.duration.clamp(500, 60_000);
-            alert.cooldown_sec = alert.cooldown_sec.clamp(0, 300);
         }
     }
 }
