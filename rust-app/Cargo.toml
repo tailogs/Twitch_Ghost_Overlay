@@ -1,6 +1,6 @@
 [package]
 name = "twitch-ghost-overlay"
-version = "2.3.2"
+version = "2.3.3"
 edition = "2021"
 authors = ["Tailogs"]
 description = "Transparent, click-through Twitch chat overlay for Windows"

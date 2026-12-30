@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.3.2";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.3";
 /// Fast public Twitch user lookup (no token). Used to reject non-existent
 /// channels before opening an IRC session.
 const TWITCH_USER_LOOKUP_URL: &str = "https://api.ivr.fi/v2/twitch/user?login=";

@@ -246,36 +246,57 @@ pub(crate) fn store_hover(ui: &Ui, id: egui::Id, response: &egui::Response) {
         .data_mut(|data| data.insert_temp(id.with("hover_prev"), response.hovered()));
 }
 
-/// Delayed, styled tooltip card shown after 0.25 s of continuous hover over a
-/// setting. Uses the current theme's palette and explains what the setting does,
-/// with concrete examples and its visible effect on the overlay.
+/// Styled tooltip card shown after 0.15 s of continuous hover over a setting.
+/// Uses the current theme's palette and explains what the setting does, with
+/// concrete examples and its visible effect on the overlay.
+///
+/// The hover timer is keyed by the tooltip *content* rather than by the widget,
+/// so a label and its `(?)` badge share one state: moving the pointer 1 px
+/// between them never restarts the delay (the card simply stays open).
 pub fn rich_tooltip(response: &egui::Response, title: &str, description: &str) {
-    const TOOLTIP_DELAY: f32 = 0.25;
-    const TOOLTIP_FADE: f32 = 0.12;
+    const TOOLTIP_DELAY: f32 = 0.15;
+    const TOOLTIP_FADE: f32 = 0.10;
+    // How long the shared hover state survives after the pointer leaves the
+    // label/badge pair (lets it travel between the two adjacent widgets).
+    const HOVER_GRACE: f64 = 0.35;
     let ctx = &response.ctx;
-    let id = response.id.with("rich_tooltip_hover");
+    let group_id = egui::Id::new(("rich_tooltip_group", title));
+    let dt = ctx.input(|input| input.stable_dt);
+    let now = ctx.input(|input| input.time);
+    let (held_elapsed, last_hover_time) = ctx
+        .data(|data| data.get_temp::<(f32, f64)>(group_id))
+        .unwrap_or((0.0, f64::NEG_INFINITY));
     let elapsed: f32 = if response.hovered() {
-        let next = ctx.data(|data| data.get_temp::<f32>(id).unwrap_or(0.0))
-            + ctx.input(|input| input.stable_dt);
-        ctx.data_mut(|data| data.insert_temp(id, next));
-        if next < TOOLTIP_DELAY + TOOLTIP_FADE {
-            ctx.request_repaint_after(Duration::from_secs_f32(
-                (TOOLTIP_DELAY + TOOLTIP_FADE - next).max(0.016),
-            ));
-        }
+        let base = if now - last_hover_time > HOVER_GRACE {
+            0.0
+        } else {
+            held_elapsed
+        };
+        let next = base + dt;
+        ctx.data_mut(|data| data.insert_temp(group_id, (next, now)));
         next
-    } else {
-        ctx.data_mut(|data| data.remove_temp::<f32>(id));
+    } else if now - last_hover_time > HOVER_GRACE {
+        ctx.data_mut(|data| data.remove_temp::<(f32, f64)>(group_id));
         0.0
+    } else {
+        held_elapsed
     };
+    // Smooth 0.10 s fade-in right after the 0.15 s hover trigger.
+    let alpha = ((elapsed - TOOLTIP_DELAY) / TOOLTIP_FADE).clamp(0.0, 1.0);
+    if response.hovered() && alpha < 1.0 {
+        // eframe sleeps until the next input event when no repaint is scheduled,
+        // which made the card appear 10-15 s late on a completely still mouse.
+        // Wake the frame loop immediately *and* keep a 16 ms tick while the card
+        // is still fading in.
+        ctx.request_repaint();
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
     if response.hovered() {
         response.ctx.set_cursor_icon(egui::CursorIcon::Help);
     }
     if elapsed < TOOLTIP_DELAY {
         return;
     }
-    // Smooth 0.12 s fade-in right after the 0.25 s hover trigger.
-    let alpha = ((elapsed - TOOLTIP_DELAY) / TOOLTIP_FADE).clamp(0.0, 1.0);
     let visuals = ctx.style().visuals.clone();
     response.clone().on_hover_ui(move |ui| {
         ui.set_opacity(alpha);
