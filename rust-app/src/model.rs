@@ -161,6 +161,13 @@ pub enum UiEvent {
     },
     /// A fatal network condition that needs the UI to react (rare).
     Fatal(String),
+    /// Result of the pre-connect Twitch channel existence check.
+    ChannelCheck {
+        channel: String,
+        /// `None` means the lookup itself failed (offline/timeout) and the
+        /// connection should proceed normally.
+        exists: Option<bool>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +176,10 @@ pub enum ControlCommand {
     Disconnect,
     Stop,
     CheckUpdates,
+    /// Validate that a Twitch channel exists before opening the IRC session.
+    CheckChannel {
+        channel: String,
+    },
     Translate {
         text: String,
     },

@@ -1,27 +1,45 @@
-//! Connection tab: channel input/paste/clear, connect/disconnect actions, and update banner.
+//! Connection tab: channel input/paste/clear, single connect/disconnect toggle,
+//! update banner and the centered bottom status pill.
 
-use crate::app::{ControlUi, UpdateCheck};
-use crate::ui_common::{flat_button_sized, read_clipboard_text, rich_tooltip, ThemePalette};
+use crate::app::{ChannelCheck, ControlUi, UpdateCheck};
 use crate::i18n::{fmt, tr, Lang};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
+use crate::ui_common::{
+    animated_hover, flat_button_sized, lerp_color, read_clipboard_text, rich_tooltip, store_hover,
+    ThemePalette,
+};
 use egui::{Color32, CursorIcon, RichText, Ui};
 
+/// Width of the single centered connect/disconnect toggle.
+const TOGGLE_WIDTH: f32 = 220.0;
+/// Height of the single centered connect/disconnect toggle.
+const TOGGLE_HEIGHT: f32 = 34.0;
+
 impl ControlUi {
+    /// Validates the typed channel and starts the background Twitch existence
+    /// probe. IRC is only contacted once the probe confirms the channel exists
+    /// (or when the lookup service itself is unreachable).
     fn do_connect(&mut self, handle: &AppHandle, language: Lang) {
+        self.channel = self.channel.trim().to_owned();
         match crate::sanitize::validate_channel(&self.channel) {
-            Ok(channel) => {
-                self.channel = channel.clone();
-                self.draft.app.last_channel = channel.clone();
+            Ok(_) => {
+                // Keep the typed casing for the UI/error text; the lookup and
+                // the IRC join normalise it to lowercase themselves.
+                let typed = self.channel.clone();
                 write_log(
                     &handle.logs,
                     Level::Info,
-                    format!("connect requested: #{}", channel),
+                    format!("validating channel: #{}", typed.to_lowercase()),
                 );
-                handle.send_command(ControlCommand::Connect(channel.clone()));
-                self.set_status(fmt(language, "connect_ok", &[&channel]));
+                self.channel_check = ChannelCheck::Checking {
+                    channel: typed.clone(),
+                    since: std::time::Instant::now(),
+                };
+                self.set_notice(tr(language, "connect_checking"));
+                handle.send_command(ControlCommand::CheckChannel { channel: typed });
             }
-            Err(error) => self.set_status(tr(language, error)),
+            Err(error) => self.set_error(tr(language, error)),
         }
     }
 
@@ -70,7 +88,10 @@ impl ControlUi {
                 egui::TextEdit::singleline(&mut self.channel),
             );
             if channel_edit.changed() {
+                // Uppercase is allowed while typing; only the API/IRC calls
+                // normalise the name to lowercase.
                 self.channel = sanitize_channel_input(&self.channel);
+                self.channel_check = ChannelCheck::Idle;
             }
             connect_on_enter =
                 channel_edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -98,57 +119,63 @@ impl ControlUi {
         if paste_clicked {
             // Trim, strip twitch.tv URLs, and keep only a valid channel name.
             self.channel = sanitize_channel_input(&read_clipboard_text());
+            self.channel_check = ChannelCheck::Idle;
         }
         if clear_clicked {
             self.channel.clear();
+            self.channel_check = ChannelCheck::Idle;
         }
 
-        // Symmetrical 2-column grid for the two paired actions, plus full-width
-        // rows below (Clear overlay / Exit), so nothing looks ragged and there
-        // is no empty gap left where "Clear log" used to live (it moved to Logs).
-        let gap = 8.0;
-        let row_height = 26.0;
-
-        ui.add_space(gap);
-        let (do_connect, do_disconnect, clear_overlay) = {
-            let mut do_connect = connect_on_enter;
-            let mut do_disconnect = false;
-            let mut clear_overlay = false;
-            // Row 1: Connect | Disconnect (equal halves, flush with card edges).
-            ui.columns(2, |columns| {
-                let w0 = columns[0].available_width();
-                let w1 = columns[1].available_width();
-                if flat_button_sized(
-                    &mut columns[0],
-                    "conn_connect",
-                    RichText::new(tr(language, "connect")).size(12.5),
-                    theme,
-                    egui::vec2(w0, row_height),
-                )
-                .clicked()
-                {
-                    do_connect = true;
-                }
-                if flat_button_sized(
-                    &mut columns[1],
-                    "conn_disconnect",
-                    RichText::new(tr(language, "disconnect")).size(12.5),
-                    theme,
-                    egui::vec2(w1, row_height),
-                )
-                .clicked()
-                {
-                    do_disconnect = true;
-                }
-            });
-            // Row 2: full-width Clear overlay.
+        let connected = handle.state().connection.connected;
+        // Treat an in-flight IRC handshake as "active" too, so the toggle turns
+        // into a red Disconnect that can cancel a hanging connection attempt.
+        let connecting = handle.state().connection.connecting;
+        let active = connected || connecting;
+        // Persistent inline error for a channel that does not exist on Twitch.
+        if let ChannelCheck::NotFound { channel } = &self.channel_check {
             ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(fmt(language, "channel_not_found", &[channel]))
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(248, 113, 113)),
+                );
+            });
+        }
+        // Safety net: if the background probe never answers, re-enable the
+        // toggle instead of leaving it disabled forever.
+        if let ChannelCheck::Checking { since, .. } = &self.channel_check {
+            if since.elapsed() > std::time::Duration::from_secs(9) {
+                self.channel_check = ChannelCheck::Idle;
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
+        let checking = matches!(self.channel_check, ChannelCheck::Checking { .. });
+
+        ui.add_space(10.0);
+        let mut toggle_clicked = connect_on_enter && !checking && !active;
+        let mut clear_overlay = false;
+        let mut exit_clicked = false;
+
+        // Single centered boolean toggle: Connect / Checking... / Disconnect.
+        ui.vertical_centered(|ui| {
+            if toggle_button(ui, theme, active, checking, language).clicked() {
+                toggle_clicked = true;
+            }
+        });
+
+        ui.add_space(8.0);
+        ui.vertical_centered(|ui| {
             let clear_resp = flat_button_sized(
                 ui,
                 "conn_clear_overlay",
-                RichText::new(tr(language, "clear_overlay")).size(12.5),
+                RichText::new(tr(language, "clear_overlay"))
+                    .size(12.0)
+                    .color(theme.text),
                 theme,
-                egui::vec2(ui.available_width(), row_height),
+                egui::vec2(TOGGLE_WIDTH, 28.0),
             );
             rich_tooltip(
                 &clear_resp,
@@ -158,36 +185,35 @@ impl ControlUi {
             if clear_resp.clicked() {
                 clear_overlay = true;
             }
-            (do_connect, do_disconnect, clear_overlay)
-        };
+            ui.add_space(6.0);
+            let exit_btn = egui::Button::new(
+                RichText::new(tr(language, "exit")).size(12.0).color(theme.muted),
+            )
+            .fill(Color32::TRANSPARENT)
+            .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+            .corner_radius(6.0)
+            .min_size(egui::vec2(TOGGLE_WIDTH, 28.0));
+            if ui
+                .add(exit_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                exit_clicked = true;
+            }
+        });
 
-        if do_connect {
-            self.do_connect(handle, language);
-        }
-        if do_disconnect {
-            handle.send_command(ControlCommand::Disconnect);
-            self.set_status(tr(language, "log_disconnect_request"));
+        if toggle_clicked {
+            if active {
+                handle.send_command(ControlCommand::Disconnect);
+                self.set_notice(tr(language, "log_disconnect_request"));
+            } else if !checking {
+                self.do_connect(handle, language);
+            }
         }
         if clear_overlay {
             handle.send_event(UiEvent::Clear);
         }
-
-        // Bottom row (Row 3), cleanly separated from the action rows: one
-        // full-width button flush with the same left/right edges as the rows above.
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(12.0);
-        let exit_btn = egui::Button::new(
-            RichText::new(tr(language, "exit"))
-                .size(12.5)
-                .color(theme.muted),
-        )
-        .corner_radius(6.0);
-        if ui
-            .add_sized(egui::vec2(ui.available_width(), row_height), exit_btn)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-        {
+        if exit_clicked {
             write_log(&handle.logs, Level::Info, "quit requested from control panel");
             handle.request_shutdown();
         }
@@ -238,10 +264,78 @@ impl ControlUi {
     }
 }
 
+/// Single centered toggle button with three visual states: accent "Connect",
+/// disabled "Checking channel..." and red accent "Disconnect".
+fn toggle_button(
+    ui: &mut Ui,
+    theme: ThemePalette,
+    connected: bool,
+    checking: bool,
+    language: Lang,
+) -> egui::Response {
+    let size = egui::vec2(TOGGLE_WIDTH, TOGGLE_HEIGHT);
+    if checking {
+        let button = egui::Button::new(
+            RichText::new(tr(language, "connect_checking"))
+                .size(13.0)
+                .color(theme.muted),
+        )
+        .fill(theme.button_inactive)
+        .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
+        .corner_radius(8.0)
+        .min_size(size);
+        return ui.add_enabled(false, button);
+    }
+
+    // Distinct red accent for the disconnect action, purple accent otherwise.
+    let base = if connected {
+        Color32::from_rgb(185, 28, 28)
+    } else {
+        theme.accent
+    };    let hovered = if connected {
+        Color32::from_rgb(220, 38, 38)
+    } else {
+        lerp_color(theme.accent, Color32::WHITE, 0.18)
+    };
+    let pressed = if connected {
+        Color32::from_rgb(153, 27, 27)
+    } else {
+        lerp_color(theme.accent, Color32::BLACK, 0.16)
+    };
+
+    let id = ui.id().with("conn_toggle");
+    let hover_t = animated_hover(ui, id, 0.14);
+    let fill = lerp_color(base, hovered, hover_t);
+    let label = if connected {
+        tr(language, "disconnect")
+    } else {
+        tr(language, "connect")
+    };
+    let response = ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .size(13.0)
+                .strong()
+                .color(theme.accent_text),
+        )
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, pressed))
+        .corner_radius(8.0)
+        .min_size(size),
+    );
+    store_hover(ui, id, &response);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Keeps only valid channel characters while the user types. Case is preserved
+/// (`A-Z` is allowed freely); the name is lowercased only for API/IRC calls.
 fn sanitize_channel_input(value: &str) -> String {
-    let mut raw = value.trim().to_ascii_lowercase();
-    if let Some(rest) = raw.strip_prefix('@') { raw = rest.to_owned(); }
-    if let Some(pos) = raw.find("twitch.tv/") {
+    let mut raw = value.trim().to_owned();
+    if let Some(rest) = raw.strip_prefix('@') {
+        raw = rest.to_owned();
+    }
+    let lowered = raw.to_ascii_lowercase();
+    if let Some(pos) = lowered.find("twitch.tv/") {
         raw = raw[(pos + "twitch.tv/".len())..].to_owned();
     }
     raw = raw.trim_matches('/').to_owned();
@@ -249,7 +343,9 @@ fn sanitize_channel_input(value: &str) -> String {
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch);
-            if out.len() >= 25 { break; }
+            if out.len() >= 25 {
+                break;
+            }
         }
     }
     out

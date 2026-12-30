@@ -246,20 +246,21 @@ pub(crate) fn store_hover(ui: &Ui, id: egui::Id, response: &egui::Response) {
         .data_mut(|data| data.insert_temp(id.with("hover_prev"), response.hovered()));
 }
 
-/// Delayed, styled tooltip card shown after 1.8 s of continuous hover over a
+/// Delayed, styled tooltip card shown after 0.25 s of continuous hover over a
 /// setting. Uses the current theme's palette and explains what the setting does,
 /// with concrete examples and its visible effect on the overlay.
 pub fn rich_tooltip(response: &egui::Response, title: &str, description: &str) {
-    const TOOLTIP_DELAY: f32 = 1.8;
+    const TOOLTIP_DELAY: f32 = 0.25;
+    const TOOLTIP_FADE: f32 = 0.12;
     let ctx = &response.ctx;
     let id = response.id.with("rich_tooltip_hover");
     let elapsed: f32 = if response.hovered() {
         let next = ctx.data(|data| data.get_temp::<f32>(id).unwrap_or(0.0))
             + ctx.input(|input| input.stable_dt);
         ctx.data_mut(|data| data.insert_temp(id, next));
-        if next < TOOLTIP_DELAY {
+        if next < TOOLTIP_DELAY + TOOLTIP_FADE {
             ctx.request_repaint_after(Duration::from_secs_f32(
-                (TOOLTIP_DELAY - next).max(0.04),
+                (TOOLTIP_DELAY + TOOLTIP_FADE - next).max(0.016),
             ));
         }
         next
@@ -273,8 +274,11 @@ pub fn rich_tooltip(response: &egui::Response, title: &str, description: &str) {
     if elapsed < TOOLTIP_DELAY {
         return;
     }
+    // Smooth 0.12 s fade-in right after the 0.25 s hover trigger.
+    let alpha = ((elapsed - TOOLTIP_DELAY) / TOOLTIP_FADE).clamp(0.0, 1.0);
     let visuals = ctx.style().visuals.clone();
     response.clone().on_hover_ui(move |ui| {
+        ui.set_opacity(alpha);
         ui.set_max_width(320.0);
         egui::Frame::default()
             .fill(visuals.window_fill)
@@ -407,10 +411,24 @@ pub(crate) fn settings_row_tooltip<R>(
                 egui::vec2(left_w, 20.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    let label_resp = ui.label(RichText::new(label).size(12.5).color(theme.text));
-                    if let Some((title, description)) = tooltip {
-                        rich_tooltip(&label_resp, title, description);
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.set_max_width(left_w);
+                        let label_w = if tooltip.is_some() {
+                            (left_w - 22.0).max(40.0)
+                        } else {
+                            left_w
+                        };
+                        let label_resp = ui.add_sized(
+                            egui::vec2(label_w, 20.0),
+                            egui::Label::new(RichText::new(label).size(12.5).color(theme.text))
+                                .truncate(),
+                        );
+                        if let Some((title, description)) = tooltip {
+                            rich_tooltip(&label_resp, title, description);
+                            tooltip_badge(ui, title, description, theme);
+                        }
+                    });
                 },
             );
             ui.add_space(gap);
@@ -505,6 +523,21 @@ pub(crate) fn choice_pair(
     (left_clicked, right_clicked)
 }
 
+/// Subtle muted `(?)` badge drawn next to labels that carry a rich tooltip.
+/// The badge is hoverable itself and shows the same tooltip card.
+pub(crate) fn tooltip_badge(
+    ui: &mut Ui,
+    title: &str,
+    description: &str,
+    theme: ThemePalette,
+) -> egui::Response {
+    let response = ui
+        .add(egui::Label::new(RichText::new("(?)").size(10.5).color(theme.muted)).selectable(false))
+        .on_hover_cursor(CursorIcon::Help);
+    rich_tooltip(&response, title, description);
+    response
+}
+
 /// Checkbox row with an optional delayed rich tooltip on its label.
 pub(crate) fn settings_checkbox_tip(
     ui: &mut Ui,
@@ -513,11 +546,17 @@ pub(crate) fn settings_checkbox_tip(
     tooltip: Option<(&str, &str)>,
     theme: ThemePalette,
 ) -> bool {
-    let response = ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text));
-    if let Some((title, description)) = tooltip {
-        rich_tooltip(&response, title, description);
-    }
-    response.changed()
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let response = ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text));
+        if let Some((title, description)) = tooltip {
+            rich_tooltip(&response, title, description);
+            tooltip_badge(ui, title, description, theme);
+        }
+        changed = response.changed();
+    });
+    changed
 }
 
 /// Color row with an optional delayed rich tooltip on its label.

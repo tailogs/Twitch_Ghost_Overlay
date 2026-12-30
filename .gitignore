@@ -54,3 +54,6 @@ target/
 
 # Local Obsidian notes (do not commit)
 obsidian_notes/
+
+legacy-python/
+*.tmp

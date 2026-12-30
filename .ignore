@@ -1,1 +1,7 @@
 legacy-python/
+
+*.log
+*.tmp
+*.zip
+app_state.json
+chat_logs/

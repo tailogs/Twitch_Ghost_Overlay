@@ -609,6 +609,9 @@ impl OverlayView {
             UiEvent::UpdateStatus { .. } => {
                 // Handled by control panel.
             }
+            UiEvent::ChannelCheck { .. } => {
+                // Handled by control panel (pre-connect validation).
+            }
             UiEvent::Fatal(text) => {
                 self.entries.push(OverlayEntry::System {
                     text,

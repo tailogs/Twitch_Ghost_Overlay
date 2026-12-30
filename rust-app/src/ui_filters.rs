@@ -9,7 +9,7 @@ use crate::log::{log as write_log, Level};
 use crate::model::AppHandle;
 use crate::ui_common::{
     chat_role_combo, elevated_card, emote_mode_combo, rich_tooltip, settings_checkbox_tip,
-    settings_row_tooltip, settings_section_header, tip, ThemePalette,
+    settings_row_tooltip, settings_section_header, tip, tooltip_badge, ThemePalette,
 };
 use egui::{RichText, Ui};
 
@@ -24,10 +24,11 @@ impl ControlUi {
         ui.heading(tr(language, "filters_title"));
         ui.label(RichText::new(tr(language, "filters_hint")).size(11.5).color(theme.muted));
         ui.add_space(6.0);
-
+        // The first card has its own header, so the page title above must stay
+        // a distinct "Chat Filters" heading and never duplicate it.
         // ---- Bot & audience filters -------------------------------------
         elevated_card(ui, theme, |ui| {
-            settings_section_header(ui, tr(language, "filters_title"), theme);
+            settings_section_header(ui, tr(language, "filters_bots_header"), theme);
             let _ = settings_checkbox_tip(
                 ui,
                 &mut self.draft.overlay.hide_known_bots,
@@ -36,9 +37,21 @@ impl ControlUi {
                 theme,
             );
             ui.add_space(4.0);
-            let bots_label = ui.label(
-                RichText::new(tr(language, "custom_bots")).size(12.5).color(theme.text),
-            );
+            let bots_label = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let resp = ui.label(
+                        RichText::new(tr(language, "custom_bots")).size(12.5).color(theme.text),
+                    );
+                    tooltip_badge(
+                        ui,
+                        tr(language, "tip_custom_bots_title"),
+                        tr(language, "tip_custom_bots_desc"),
+                        theme,
+                    );
+                    resp
+                })
+                .inner;
             rich_tooltip(&bots_label, tr(language, "tip_custom_bots_title"), tr(language, "tip_custom_bots_desc"));
             let w = ui.available_width();
             let custom = ui.add_sized(
@@ -80,7 +93,19 @@ impl ControlUi {
         // ---- Ignored users ----------------------------------------------
         elevated_card(ui, theme, |ui| {
             settings_section_header(ui, tr(language, "ignored_section"), theme);
-            let hint = ui.label(RichText::new(tr(language, "ignored_hint")).size(11.5).color(theme.muted));
+            let hint = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let resp = ui.label(RichText::new(tr(language, "ignored_hint")).size(11.5).color(theme.muted));
+                    tooltip_badge(
+                        ui,
+                        tr(language, "tip_ignored_users_title"),
+                        tr(language, "tip_ignored_users_desc"),
+                        theme,
+                    );
+                    resp
+                })
+                .inner;
             rich_tooltip(&hint, tr(language, "tip_ignored_users_title"), tr(language, "tip_ignored_users_desc"));
             ui.horizontal(|ui| {
                 let ign = ui.text_edit_singleline(&mut self.ignored_input);
@@ -127,8 +152,21 @@ impl ControlUi {
                 tr(language, "highlight_color"),
                 Some(tip(language, "tip_highlight_color")),
                 &mut self.draft.filters.highlight_color,
+                theme,
             );
-            let kw_label = ui.label(tr(language, "highlight_keywords"));
+            let kw_label = ui
+                .horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let resp = ui.label(tr(language, "highlight_keywords"));
+                    tooltip_badge(
+                        ui,
+                        tr(language, "tip_highlight_keywords_title"),
+                        tr(language, "tip_highlight_keywords_desc"),
+                        theme,
+                    );
+                    resp
+                })
+                .inner;
             rich_tooltip(
                 &kw_label,
                 tr(language, "tip_highlight_keywords_title"),
@@ -166,7 +204,13 @@ fn sanitize_username_input(value: &str) -> String {
     out
 }
 
-fn color_field(ui: &mut Ui, label: &str, tooltip: Option<(&str, &str)>, value: &mut String) {
+fn color_field(
+    ui: &mut Ui,
+    label: &str,
+    tooltip: Option<(&str, &str)>,
+    value: &mut String,
+    theme: ThemePalette,
+) {
     let mut rgb = hex_to_srgb(value);
     ui.horizontal(|ui| {
         ui.push_id(("color_field", label), |ui| {
@@ -177,6 +221,7 @@ fn color_field(ui: &mut Ui, label: &str, tooltip: Option<(&str, &str)>, value: &
         let resp = ui.label(label);
         if let Some((title, description)) = tooltip {
             rich_tooltip(&resp, title, description);
+            tooltip_badge(ui, title, description, theme);
         }
         ui.label(RichText::new(value.clone()).monospace());
     });

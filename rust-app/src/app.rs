@@ -50,6 +50,30 @@ pub(crate) enum UpdateCheck {
     Error { message: String, url: String },
 }
 
+/// Progress of the pre-connect Twitch channel existence probe.
+#[derive(Clone, Debug)]
+pub(crate) enum ChannelCheck {
+    Idle,
+    Checking { channel: String, since: Instant },
+    NotFound { channel: String },
+}
+
+/// Colour coding of the transient bottom status banner.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusKind {
+    Info,
+    Ok,
+    Error,
+}
+
+/// A transient status line shown in a centered pill at the bottom of the panel.
+#[derive(Clone)]
+pub(crate) struct StatusLine {
+    pub(crate) text: String,
+    pub(crate) kind: StatusKind,
+    pub(crate) at: Instant,
+}
+
 #[derive(Clone)]
 pub(crate) struct Draft {
     pub(crate) overlay: OverlayConfig,
@@ -576,6 +600,19 @@ impl eframe::App for OverlayApp {
             }
         };
         for event in events {
+            // The bottom banner turns green once the IRC session is established.
+            if let UiEvent::Status {
+                connected: true,
+                channel: Some(channel),
+                ..
+            } = &event
+            {
+                self.control.set_status(crate::i18n::fmt(
+                    language,
+                    "log_connected",
+                    &[channel.as_str()],
+                ));
+            }
             // Any overlay-visible event (chat, system, translation, emote,
             // media) must wake the secondary viewport so its font atlas
             // is never left stale on an uninitialized first frame.
@@ -594,6 +631,10 @@ impl eframe::App for OverlayApp {
             match &event {
                 UiEvent::UpdateStatus { latest, url, newer, error } => {
                     self.control.apply_update_status(latest.clone(), url.clone(), *newer, error.clone());
+                }
+                UiEvent::ChannelCheck { channel, exists } => {
+                    self.control
+                        .apply_channel_check(&self.handle, language, channel, *exists);
                 }
                 UiEvent::ClipPreview { .. } | UiEvent::LinkDownload { .. } => {
                     links::apply_ui_event(&self.handle, &event);
@@ -792,7 +833,8 @@ pub(crate) struct ControlUi {
     pub(crate) tab: Tab,
     pub(crate) channel: String,
     pub(crate) draft: Draft,
-    pub(crate) status: Option<(String, Instant)>,
+    pub(crate) status: Option<StatusLine>,
+    pub(crate) channel_check: ChannelCheck,
     pub(crate) ignored_input: String,
     pub(crate) highlight_input: String,
     pub(crate) update_check: UpdateCheck,
@@ -826,6 +868,7 @@ impl ControlUi {
             last_saved_click_through: draft.overlay.click_through,
             draft,
             status: None,
+            channel_check: ChannelCheck::Idle,
             ignored_input: String::new(),
             highlight_input,
             update_check: UpdateCheck::Idle,
@@ -904,7 +947,80 @@ impl ControlUi {
     }
 
     pub(crate) fn set_status(&mut self, text: impl Into<String>) {
-        self.status = Some((text.into(), Instant::now()));
+        self.status = Some(StatusLine {
+            text: text.into(),
+            kind: StatusKind::Ok,
+            at: Instant::now(),
+        });
+    }
+
+    /// Error variant of the bottom banner (red tint + border).
+    pub(crate) fn set_error(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusLine {
+            text: text.into(),
+            kind: StatusKind::Error,
+            at: Instant::now(),
+        });
+    }
+
+    /// Neutral variant of the bottom banner (in-progress notice).
+    pub(crate) fn set_notice(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusLine {
+            text: text.into(),
+            kind: StatusKind::Info,
+            at: Instant::now(),
+        });
+    }
+
+    /// Applies the result of the background Twitch channel existence probe.
+    /// Only a definitive "user does not exist" blocks the IRC connection; a
+    /// failed lookup (offline/timeout) lets the connection proceed normally.
+    pub(crate) fn apply_channel_check(
+        &mut self,
+        handle: &AppHandle,
+        language: Lang,
+        channel: &str,
+        exists: Option<bool>,
+    ) {
+        let pending = match &self.channel_check {
+            ChannelCheck::Checking { channel, .. } => channel.clone(),
+            _ => return,
+        };
+        if !pending.eq_ignore_ascii_case(channel) {
+            return;
+        }
+        self.channel_check = ChannelCheck::Idle;
+        if exists == Some(false) {
+            self.channel_check = ChannelCheck::NotFound {
+                channel: channel.to_owned(),
+            };
+            write_log(
+                &handle.logs,
+                Level::Warn,
+                format!("channel does not exist on Twitch: {}", channel),
+            );
+            self.set_error(crate::i18n::fmt(language, "channel_not_found", &[channel]));
+            return;
+        }
+        self.connect_channel(handle, language, channel);
+    }
+
+    /// Sends the validated channel to the IRC task and reports it in the banner.
+    pub(crate) fn connect_channel(&mut self, handle: &AppHandle, language: Lang, channel: &str) {
+        // IRC/API always use the canonical lowercase login; the input field keeps
+        // whatever the user typed (uppercase letters are allowed there).
+        let channel = channel
+            .trim()
+            .trim_start_matches('#')
+            .to_lowercase();
+        self.draft.app.last_channel = channel.clone();
+        write_log(
+            &handle.logs,
+            Level::Info,
+            format!("connect requested: #{}", channel),
+        );
+        handle.send_command(ControlCommand::Connect(channel.clone()));
+        self.set_status(crate::i18n::fmt(language, "connect_ok", &[&channel]));
     }
 
     fn update(&mut self, ctx: &Context, handle: &AppHandle, language: Lang) {
@@ -1084,10 +1200,10 @@ impl ControlUi {
 
         // Reserve room for the transient status line *before* the scroll area
         // so its fixed height never squeezes the text off the bottom edge.
-        let status_line = self.status.as_ref().and_then(|(text, when)| {
-            (when.elapsed() < Duration::from_secs(5)).then(|| text.clone())
+        let status_line = self.status.as_ref().and_then(|status| {
+            (status.at.elapsed() < Duration::from_secs(5)).then(|| status.clone())
         });
-        let status_height = if status_line.is_some() { 30.0 } else { 0.0 };
+        let status_height = if status_line.is_some() { 40.0 } else { 0.0 };
         let scroll_height = (ui.available_height() - status_height).max(0.0);
         let content_width = ui.available_width();
         // Smooth tab-content transition: fade + subtle slide while switching,
@@ -1134,14 +1250,35 @@ impl ControlUi {
                     });
             },
         );
-        if let Some(text) = status_line {
-            // Bottom padding keeps the text fully inside the panel edge.
+        if let Some(status) = status_line {
+            // Centered bottom pill with clear color coding: red tint + border
+            // for errors (empty field, unknown channel), green tint when the
+            // action succeeded (connected / saved).
+            let (bg, border, fg) = match status.kind {
+                StatusKind::Error => (
+                    Color32::from_rgba_unmultiplied(127, 29, 29, 150),
+                    Color32::from_rgb(239, 68, 68),
+                    Color32::from_rgb(254, 202, 202),
+                ),
+                StatusKind::Ok => (
+                    Color32::from_rgba_unmultiplied(20, 83, 45, 150),
+                    theme.ok_fg,
+                    Color32::from_rgb(220, 252, 231),
+                ),
+                StatusKind::Info => (theme.neutral_bg, theme.card_border, theme.text),
+            };
             ui.add_space(4.0);
-            ui.scope(|ui| {
-                ui.set_width(content_width);
-                ui.label(RichText::new(text).color(theme.ok_fg));
+            ui.vertical_centered(|ui| {
+                egui::Frame::default()
+                    .fill(bg)
+                    .stroke(egui::Stroke::new(1.0_f32, border))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&status.text).size(12.0).strong().color(fg));
+                    });
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
         }
     }
 }

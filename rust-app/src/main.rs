@@ -205,6 +205,7 @@ fn run_network(
                 | ControlCommand::ResolveBuiltinGif { .. }
                 | ControlCommand::FetchClipPreview { .. }
                 | ControlCommand::DownloadClip { .. }
+                | ControlCommand::CheckChannel { .. }
                 | ControlCommand::CheckUpdates => http_tx.send(command).await,
             };
             if result.is_err() || stop {

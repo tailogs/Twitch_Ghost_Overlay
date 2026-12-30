@@ -15,7 +15,10 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.3.1";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.2";
+/// Fast public Twitch user lookup (no token). Used to reject non-existent
+/// channels before opening an IRC session.
+const TWITCH_USER_LOOKUP_URL: &str = "https://api.ivr.fi/v2/twitch/user?login=";
 const SEVENTV_USER_URL: &str = "https://7tv.io/v3/users/twitch/";
 const SEVENTV_CDN: &str = "https://cdn.7tv.app/emote/";
 const GITHUB_LATEST_RELEASE_URL: &str =
@@ -159,6 +162,16 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                         translated,
                     });
                 }
+            }
+            ControlCommand::CheckChannel { channel } => {
+                // Fast non-blocking existence check on the Tokio runtime so the
+                // UI thread never waits on the network.
+                let client = client.clone();
+                let handle = handle.clone();
+                tokio::spawn(async move {
+                    let exists = check_channel_exists(&client, &channel).await;
+                    handle.send_event(UiEvent::ChannelCheck { channel, exists });
+                });
             }
             ControlCommand::CheckUpdates => {
                 // Spawn so the startup check never stalls IRC/HTTP handling
@@ -773,6 +786,55 @@ const RU_EN: &[(&str, &str)] = &[
     ("\u{434}\u{430}\u{432}\u{430}\u{439}", "let's"), ("\u{43F}\u{43E}\u{433}\u{43D}\u{430}\u{43B}\u{438}", "let's go"), ("\u{432}\u{430}\u{443}", "wow"), ("\u{43B}\u{43E}\u{43B}", "lol"),
 ];
 
+/// Fast (4 s) Twitch channel existence probe.
+///
+/// Returns `Some(true)` when the channel exists, `Some(false)` when the public
+/// lookup explicitly reports "no such user", and `None` when the lookup service
+/// itself failed (offline, timeout, 5xx) - in that case the caller connects to
+/// IRC normally instead of blocking the user.
+async fn check_channel_exists(client: &reqwest::Client, channel: &str) -> Option<bool> {
+    #[derive(serde::Deserialize)]
+    struct TwitchUser {
+        #[serde(default)]
+        login: String,
+    }
+
+    let login = channel.trim().trim_start_matches('#').to_lowercase();
+    if login.is_empty() {
+        return Some(false);
+    }
+    let url = format!("{}{}", TWITCH_USER_LOOKUP_URL, login);
+
+    let response = match tokio::time::timeout(
+        Duration::from_secs(4),
+        client
+            .get(&url)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(response)) => response,
+        // Timeout or transport error: unknown, connect anyway.
+        _ => return None,
+    };
+
+    if response.status().as_u16() == 404 {
+        return Some(false);
+    }
+    if !response.status().is_success() {
+        return None;
+    }
+
+    let users: Vec<TwitchUser> = match response.json().await {
+        Ok(users) => users,
+        Err(_) => return None,
+    };
+    if users.is_empty() {
+        return Some(false);
+    }
+    Some(users.iter().any(|user| user.login.eq_ignore_ascii_case(&login)))
+}
 
 async fn check_updates(client: &reqwest::Client) -> UiEvent {
     #[derive(serde::Deserialize)]
