@@ -2,7 +2,7 @@
 
 A transparent Twitch chat overlay for Windows. Chat floats over your game, and your mouse clicks go straight through it.
 
-Current version: **v2.3.5** — native Rust, portable `.exe`, no installer.
+Current version: **v2.3.6** — native Rust, portable `.exe`, no installer.
 
 [English](#english) · [Русский](#русский)
 
@@ -58,8 +58,8 @@ Rust + `egui`/`eframe` (rendering via `glow`) + Win32 API. All source lives in `
 | `app.rs` | eframe app, control panel, tabs, autosave |
 | `overlay.rs` | Transparent overlay drawing, message cards, emotes |
 | `irc.rs`, `irc_handlers.rs`, `irc_parse.rs` | Anonymous IRC client, IRCv3 tag parsing, USERNOTICE |
-| `http.rs` | Network: emotes, clips, translation, update and channel checks |
-| `ui_*.rs` | UI tabs (Connection, Filters, Settings, Links, Logs, Stats, About) |
+| `http.rs` | Network: emotes, media, translation, update and channel checks |
+| `ui_*.rs` | UI tabs (Connection, Filters, Settings, Logs, Stats, About) |
 | `ui_common.rs` | Shared palette, cards, buttons, rich tooltips |
 | `config.rs`, `theme.rs` | JSON configs and themes |
 | `win32.rs`, `tray.rs` | Win32 windows (click-through, topmost), system tray |
@@ -95,7 +95,7 @@ MIT
 
 Twitch Ghost Overlay — прозрачный оверлей Twitch-чата для Windows: чат висит поверх игры, а клики мыши проходят сквозь него в игру.
 
-Версия **v2.3.5**. Нативное приложение на Rust: portable `.exe`, около **6 МБ**, без браузерных движков. В простое почти не ест CPU/GPU.
+Версия **v2.3.6**. Нативное приложение на Rust: portable `.exe`, около **6 МБ**, без браузерных движков. В простое почти не ест CPU/GPU.
 
 - **Анонимный IRC без токенов.** Вводите имя канала — подключение к публичному Twitch IRC. Без логина, OAuth и API-ключей.
 - **Смайлы и стикеры 7TV, BTTV, FFZ.** Анимированные эмодзи и стикеры канала прямо в карточках сообщений.
@@ -141,8 +141,8 @@ Rust + `egui`/`eframe` (рендер через `glow`) + Win32 API. Исход�
 | `app.rs` | eframe-приложение, панель управления, вкладки, автосохранение |
 | `overlay.rs` | Отрисовка прозрачного оверлея, карточки сообщений, смайлы |
 | `irc.rs`, `irc_handlers.rs`, `irc_parse.rs` | Анонимный IRC-клиент, разбор тегов IRCv3, USERNOTICE |
-| `http.rs` | Сеть: эмодзи, клипы, перевод, проверка обновлений и канала |
-| `ui_*.rs` | Вкладки интерфейса (Connection, Filters, Settings, Links, Logs, Stats, About) |
+| `http.rs` | Сеть: эмодзи, медиа, перевод, проверка обновлений и канала |
+| `ui_*.rs` | Вкладки интерфейса (Connection, Filters, Settings, Logs, Stats, About) |
 | `ui_common.rs` | Общая палитра, карточки, кнопки, rich-tooltip'ы |
 | `config.rs`, `theme.rs` | JSON-конфиги и темы |
 | `win32.rs`, `tray.rs` | Win32-окна (click-through, topmost), системный трей |

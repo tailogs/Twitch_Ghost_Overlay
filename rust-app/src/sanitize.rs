@@ -145,14 +145,25 @@ fn is_emoji_cluster_extender(c: char) -> bool {
 
 /// Twemoji asset name for a codepoint sequence: lowercase hex joined by `-`.
 ///
-/// Twemoji pads short codepoints to four hex digits (`00a9`, `0031-20e3`), so
-/// `{:04x}` reproduces every published asset name exactly.
+/// Regular clusters pad every codepoint to four hex digits (`00a9`, `1f600`),
+/// which reproduces the published asset names. Keycap clusters are the only
+/// exception: the CDN publishes them unpadded (`31-20e3`, `23-20e3`, `2a-20e3`).
 ///
 /// Twemoji also strips a *standalone* `fe0f` (it is implied by the base glyph)
 /// but keeps it inside ZWJ sequences, e.g. `\u{2764}\u{FE0F}` -> `2764` while
 /// `\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F469}` ->
 /// `1f469-200d-2764-fe0f-200d-1f469`.
 fn twemoji_name(codepoints: &[u32]) -> String {
+    if is_keycap_sequence(codepoints) {
+        // `<digit|#|*>` (+ optional `fe0f`) + `20e3`: every codepoint is below
+        // `0x100`, so the published asset name uses plain lowercase hex.
+        return codepoints
+            .iter()
+            .filter(|cp| **cp != 0xFE0F)
+            .map(|cp| format!("{:x}", cp))
+            .collect::<Vec<_>>()
+            .join("-");
+    }
     let has_joiner = codepoints.contains(&0x200D);
     let mut name = String::with_capacity(codepoints.len() * 5);
     for cp in codepoints {
@@ -167,6 +178,23 @@ fn twemoji_name(codepoints: &[u32]) -> String {
     name
 }
 
+/// True for a keycap cluster: `<digit|#|*>` + optional `fe0f` + `20e3`.
+fn is_keycap_sequence(codepoints: &[u32]) -> bool {
+    let Some(base) = codepoints.first() else {
+        return false;
+    };
+    let is_keycap_base =
+        (0x30..=0x39).contains(base) || *base == 0x23 || *base == 0x2A;
+    if !is_keycap_base {
+        return false;
+    }
+    match codepoints {
+        [_, 0x20E3] => true,
+        [_, 0xFE0F, 0x20E3] => true,
+        _ => false,
+    }
+}
+
 /// Match one complete graphical emoji cluster starting at `start`.
 ///
 /// Returns the Twemoji asset name and the index just past the cluster, so
@@ -176,11 +204,21 @@ fn twemoji_name(codepoints: &[u32]) -> String {
 fn emoji_cluster_at(chars: &[char], start: usize) -> Option<(String, usize)> {
     let first = *chars.get(start)?;
     let first_cp = first as u32;
-    // Keycap sequence: `<digit|#|*>` + U+20E3.
-    if (first.is_ascii_digit() || first == '#' || first == '*')
-        && chars.get(start + 1) == Some(&'\u{20E3}')
-    {
-        return Some((twemoji_name(&[first_cp, 0x20E3]), start + 2));
+    // Keycap sequence: `<digit|#|*>` + optional VS16 + U+20E3.
+    if first.is_ascii_digit() || first == '#' || first == '*' {
+        let keycap_end = if chars.get(start + 1) == Some(&'\u{FE0F}')
+            && chars.get(start + 2) == Some(&'\u{20E3}')
+        {
+            Some(start + 3)
+        } else if chars.get(start + 1) == Some(&'\u{20E3}') {
+            Some(start + 2)
+        } else {
+            None
+        };
+        if let Some(end) = keycap_end {
+            let codepoints: Vec<u32> = chars[start..end].iter().map(|c| *c as u32).collect();
+            return Some((twemoji_name(&codepoints), end));
+        }
     }
     if !is_emoji_base(first) {
         return None;
@@ -296,6 +334,62 @@ pub fn sanitize_color(color: &str) -> String {
         return format!("#{0}{0}{1}{1}{2}{2}", chars[1], chars[2], chars[3]);
     }
     "#9146FF".to_owned()
+}
+
+/// Find `http://` and `https://` URLs in chat text, trimming trailing punctuation.
+pub fn extract_urls(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i + 7 <= bytes.len() {
+        let starts_http = bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://");
+        let starts_plain = bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://");
+        if !starts_http && !starts_plain {
+            i += 1;
+            continue;
+        }
+        if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += if starts_http { 8 } else { 7 };
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'<' && bytes[i] != b'"' {
+            i += 1;
+        }
+        let slice = &text[start..i];
+        // Preserve balanced parentheses, cut at an unmatched closing one.
+        let mut cut = i;
+        let mut open_parens = 0i32;
+        for (offset, ch) in slice.char_indices() {
+            match ch {
+                '(' => open_parens += 1,
+                ')' if open_parens > 0 => open_parens -= 1,
+                ')' => {
+                    cut = start + offset;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut trimmed = &text[start..cut];
+        while let Some(last) = trimmed.chars().last() {
+            if matches!(
+                last,
+                '.' | ',' | '!' | '?' | ';' | ':' | '\'' | '"' | ']' | '}' | '\u{BB}' | '\u{203A}'
+            ) {
+                trimmed = &trimmed[..trimmed.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+        let url = trimmed.to_owned();
+        let authority = url.split([':', '/']).nth(2).unwrap_or("");
+        if url.len() >= 8 && authority.contains('.') && !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
 }
 
 /// Mask URLs and IP addresses so the overlay never displays live links.

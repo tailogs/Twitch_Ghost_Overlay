@@ -1,21 +1,18 @@
-//! Outbound HTTP work: emote/media images, clip previews and offline translation.
+//! Outbound HTTP work: emote/media images and offline translation.
 //!
 //! Downloads run on the Tokio runtime. Results are sent back as UI events, so
 //! decoding textures never blocks the network or the tray thread.
 
-use crate::links::{self, DownloadState};
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.3.5";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.6";
 /// Fast public Twitch user lookup (no token). Used to reject non-existent
 /// channels before opening an IRC session.
 const TWITCH_USER_LOOKUP_URL: &str = "https://api.ivr.fi/v2/twitch/user?login=";
@@ -25,8 +22,6 @@ const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tailogs/Twitch_Ghost_Overlay/releases/latest";
 const GITHUB_RELEASES_PAGE: &str =
     "https://github.com/tailogs/Twitch_Ghost_Overlay/releases/latest";
-const TWITCH_GQL_URL: &str = "https://gql.twitch.tv/gql";
-const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 /// Giphy public API key used to resolve Twitch's built-in GIF picker messages.
 /// Resolution is best-effort: any failure falls back to plain chat text.
 const GIPHY_TRANSLATE_URL: &str = "https://api.giphy.com/v1/gifs/translate";
@@ -36,10 +31,6 @@ const GIPHY_MEDIA_BASE: &str = "https://media.giphy.com/media/";
 /// standard emojis look exactly like Twitch web chat. Asset names are lowercase
 /// hex codepoints joined by `-`.
 const TWEMOJI_BASE: &str = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/";
-const CLIP_METADATA_QUERY: &str =
-    "query Clip($slug: ID!) { clip(slug: $slug) { title thumbnailURL } }";
-const VIDEO_ACCESS_TOKEN_HASH: &str =
-    "36b89d2507fce29e5ca551df756d27c1cfe079e2609642b4390aa4c35796eb11";
 
 pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>) {
     let client = match reqwest::Client::builder()
@@ -55,14 +46,6 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
             return;
         }
     };
-
-    let download_client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(600))
-        .http1_only()
-        .build()
-        .unwrap_or_else(|_| client.clone());
 
     let mut emote_cache: HashMap<String, Vec<u8>> = HashMap::new();
     let cache_dir = crate::config::path_in_app_dir(crate::config::EMOTE_DIR);
@@ -195,33 +178,6 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     handle.send_event(status);
                 });
             }
-            ControlCommand::FetchClipPreview { slug } => {
-                let client = client.clone();
-                let handle = handle.clone();
-                tokio::spawn(async move {
-                    let preview = fetch_clip_preview(&client, &slug).await;
-                    handle.send_event(UiEvent::ClipPreview {
-                        slug,
-                        title: preview.as_ref().and_then(|p| p.title.clone()),
-                        thumbnail_url: preview.as_ref().and_then(|p| p.thumbnail_url.clone()),
-                        thumbnail_bytes: preview.and_then(|p| p.thumbnail_bytes),
-                    });
-                });
-            }
-            ControlCommand::DownloadClip { id, slug, title } => {
-                let client = download_client.clone();
-                let handle = handle.clone();
-                tokio::spawn(async move {
-                    let state = match download_clip_mp4(&client, &slug, &title).await {
-                        Ok(path) => DownloadState::Done(path),
-                        Err(error) => {
-                            links::log_link_error(&handle, &error);
-                            DownloadState::Error(error)
-                        }
-                    };
-                    handle.send_event(UiEvent::LinkDownload { id, state });
-                });
-            }
             ControlCommand::ResolveBuiltinGif { key, title } => {
                 // Best-effort Giphy resolution; on any failure the message stays
                 // plain text (no empty/blank animated placeholder is ever shown).
@@ -348,7 +304,7 @@ async fn resolve_builtin_gif(client: &reqwest::Client, title: &str) -> Option<Ve
         "{}?api_key={}&s={}&rating=g",
         GIPHY_TRANSLATE_URL,
         GIPHY_API_KEY,
-        links::url_encode(title)
+        url_encode(title)
     );
     let work = async {
         let response = client.get(&query).send().await.ok()?;
@@ -400,221 +356,17 @@ async fn download(client: &reqwest::Client, url: &str) -> Option<Vec<u8>> {
     }
 }
 
-struct ClipPreview {
-    title: Option<String>,
-    thumbnail_url: Option<String>,
-    thumbnail_bytes: Option<Vec<u8>>,
-}
-
-/// Fetch a Twitch clip's `title` and `thumbnailURL` directly from the public
-/// Twitch GraphQL endpoint (no SPA HTML scraping), then cache the thumbnail.
-async fn fetch_clip_preview(client: &reqwest::Client, slug: &str) -> Option<ClipPreview> {
-    let work = async {
-        let body = serde_json::json!({
-            "operationName": "Clip",
-            "query": CLIP_METADATA_QUERY,
-            "variables": { "slug": slug },
-        });
-        let response = client
-            .post(TWITCH_GQL_URL)
-            .header("Client-ID", TWITCH_CLIENT_ID)
-            .json(&body)
-            .send()
-            .await
-            .ok()?;
-        if !response.status().is_success() {
-            return None;
-        }
-        let value: serde_json::Value = response.json().await.ok()?;
-        let clip = &value["data"]["clip"];
-        let title = clip["title"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let thumbnail_url = clip["thumbnailURL"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned);
-        let thumbnail_bytes = if let Some(image_url) = &thumbnail_url {
-            download_thumbnail(client, slug, image_url).await
+/// Percent-encode a query component without adding dependencies.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
         } else {
-            None
-        };
-        if title.is_none() && thumbnail_bytes.is_none() {
-            return None;
-        }
-        Some(ClipPreview {
-            title,
-            thumbnail_url,
-            thumbnail_bytes,
-        })
-    };
-    tokio::time::timeout(Duration::from_secs(6), work).await.ok().flatten()
-}
-
-async fn bounded_bytes(mut response: reqwest::Response, max_bytes: usize) -> Option<Vec<u8>> {
-    if response
-        .content_length()
-        .map(|len| len as usize > max_bytes)
-        .unwrap_or(false)
-    {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.ok()? {
-        if bytes.len().saturating_add(chunk.len()) > max_bytes {
-            return None;
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Some(bytes)
-}
-
-async fn download_thumbnail(client: &reqwest::Client, slug: &str, url: &str) -> Option<Vec<u8>> {
-    if let Some(path) = crate::config::clip_thumbnail_path(slug) {
-        if let Ok(bytes) = fs::read(&path) {
-            if valid_image(&bytes) {
-                return Some(bytes);
-            }
+            out.push_str(&format!("%{:02X}", byte));
         }
     }
-    let response = client.get(url).send().await.ok()?;
-    if !response.status().is_success() {
-        return None;
-    }
-    let bytes = bounded_bytes(response, MAX_IMAGE_BYTES).await?;
-    let img = image::load_from_memory(&bytes).ok()?.thumbnail(160, 90);
-    let mut out = Cursor::new(Vec::new());
-    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-    let png = out.into_inner();
-    if let Some(path) = crate::config::clip_thumbnail_path(slug) {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = fs::write(path, &png);
-    }
-    Some(png)
-}
-
-fn quality_rank(quality: &serde_json::Value) -> u64 {
-    let label = quality["quality"].as_str().unwrap_or("");
-    if label.eq_ignore_ascii_case("source") {
-        return 10_000_000;
-    }
-    let resolution: u64 = label
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .unwrap_or(0);
-    let fps = if label.ends_with("60") {
-        60
-    } else {
-        quality["frameRate"].as_f64().unwrap_or(30.0) as u64
-    };
-    resolution.saturating_mul(1000).saturating_add(fps)
-}
-
-/// Resolve a Twitch clip's direct playback URL via the public player GraphQL
-/// endpoint and stream the MP4 into `./clips/`.
-async fn download_clip_mp4(
-    client: &reqwest::Client,
-    slug: &str,
-    title: &str,
-) -> Result<PathBuf, String> {
-    let body = serde_json::json!({
-        "operationName": "VideoAccessToken_Clip",
-        "variables": { "slug": slug },
-        "extensions": {
-            "persistedQuery": {
-                "version": 1,
-                "sha256Hash": VIDEO_ACCESS_TOKEN_HASH
-            }
-        }
-    });
-    let response = tokio::time::timeout(
-        Duration::from_secs(10),
-        client
-            .post(TWITCH_GQL_URL)
-            .header("Client-ID", TWITCH_CLIENT_ID)
-            .json(&body)
-            .send(),
-    )
-    .await
-    .map_err(|_| "GraphQL request timed out".to_owned())?
-    .map_err(|err| format!("GraphQL request failed: {}", err))?;
-    if !response.status().is_success() {
-        return Err(format!("GraphQL HTTP {}", response.status()));
-    }
-    let value: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|err| format!("GraphQL parse failed: {}", err))?;
-    let clip = &value["data"]["clip"];
-    let signature = clip["playbackAccessToken"]["signature"]
-        .as_str()
-        .ok_or_else(|| "missing playback signature".to_owned())?;
-    let token = clip["playbackAccessToken"]["value"]
-        .as_str()
-        .ok_or_else(|| "missing playback token".to_owned())?;
-    let qualities = clip["videoQualities"]
-        .as_array()
-        .ok_or_else(|| "missing video qualities".to_owned())?;
-    let source_url = qualities
-        .iter()
-        .max_by_key(|entry| quality_rank(entry))
-        .and_then(|entry| entry["sourceURL"].as_str())
-        .ok_or_else(|| "missing source URL".to_owned())?;
-
-    let direct_url = format!(
-        "{}?sig={}&token={}",
-        source_url,
-        links::url_encode(signature),
-        links::url_encode(token)
-    );
-    let mut media = client
-        .get(&direct_url)
-        .send()
-        .await
-        .map_err(|err| format!("download request failed: {}", err))?;
-    if !media.status().is_success() {
-        return Err(format!("download HTTP {}", media.status()));
-    }
-    if media
-        .content_length()
-        .map(|len| len > MAX_CLIP_BYTES)
-        .unwrap_or(false)
-    {
-        return Err("clip exceeds size limit".to_owned());
-    }
-
-    let dir = links::clips_dir();
-    fs::create_dir_all(&dir).map_err(|err| format!("cannot create clips folder: {}", err))?;
-    let base = if title.trim().is_empty() { slug } else { title };
-    let path = dir.join(format!("{}.mp4", links::sanitize_filename(base)));
-    let temp_path = path.with_extension("mp4.part");
-    {
-        let mut file = fs::File::create(&temp_path)
-            .map_err(|err| format!("cannot create clip file: {}", err))?;
-        let mut total: u64 = 0;
-        while let Some(chunk) = media
-            .chunk()
-            .await
-            .map_err(|err| format!("download stream failed: {}", err))?
-        {
-            total = total.saturating_add(chunk.len() as u64);
-            if total > MAX_CLIP_BYTES {
-                return Err("clip exceeds size limit".to_owned());
-            }
-            file.write_all(&chunk)
-                .map_err(|err| format!("cannot write clip file: {}", err))?;
-        }
-        file.flush()
-            .map_err(|err| format!("cannot flush clip file: {}", err))?;
-    }
-    fs::rename(&temp_path, &path)
-        .map_err(|err| format!("cannot finalize clip file: {}", err))?;
-    Ok(path)
+    out
 }
 
 /// True when the text already uses Cyrillic script (i.e. it is Russian).

@@ -600,6 +600,7 @@ pub(crate) fn animated_tab_button(
     label: &str,
     active: bool,
     theme: ThemePalette,
+    width: f32,
 ) -> egui::Response {
     let active_t = ui.ctx().animate_value_with_time(
         id.with("active_t"),
@@ -620,7 +621,7 @@ pub(crate) fn animated_tab_button(
         egui::Stroke::NONE
     })
     .corner_radius(6.0)
-    .min_size(egui::vec2(0.0, 28.0));
+    .min_size(egui::vec2(width, 28.0));
     let response = ui.add(button);
     store_hover(ui, id, &response);
     response.on_hover_cursor(CursorIcon::PointingHand)

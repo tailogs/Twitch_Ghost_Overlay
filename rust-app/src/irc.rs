@@ -251,14 +251,12 @@ async fn connect_once(
                     ControlCommand::Stop => return SessionEnd::Stop,
                     ControlCommand::Disconnect => {
                         log(handle, Level::Info, "disconnect requested");
+                        // `UiEvent::Status` alone prints the single disconnect
+                        // notice on the overlay, so no duplicate system card.
                         handle.send_event(UiEvent::Status {
                             connected: false,
                             connecting: false,
                             channel: None,
-                        });
-                        handle.send_event(UiEvent::System {
-                            text: "\u{41E}\u{442}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{43E} \u{43E}\u{442} \u{447}\u{430}\u{442}\u{430}".to_owned(),
-                            style: SystemStyle::Info,
                         });
                         return SessionEnd::Idle;
                     }
@@ -291,14 +289,14 @@ async fn connect_once(
                                 Ok(line_recovered) => {
                                     if line_recovered && !announced {
                                         announced = true;
+                                        // Mark the session connected. The overlay
+                                        // turns this single `Status` event into the
+                                        // connect notice, so no duplicate system
+                                        // card is emitted here.
                                         handle.send_event(UiEvent::Status {
                                             connected: true,
                                             connecting: false,
                                             channel: Some(channel.to_owned()),
-                                        });
-                                        handle.send_event(UiEvent::System {
-                                            text: format!("[OK] \u{41F}\u{43E}\u{434}\u{43A}\u{43B}\u{44E}\u{447}\u{435}\u{43D}\u{43E} \u{43A} #{}", channel),
-                                            style: SystemStyle::Connect,
                                         });
                                     }
                                     recovered |= line_recovered;

@@ -5,17 +5,15 @@ use crate::config::{
     OVERLAY_CONFIG_FILE,
 };
 use crate::i18n::{tr, Lang};
-use crate::links;
 use crate::log::{log as write_log, Level};
 use crate::model::{AppHandle, ControlCommand, UiEvent};
-use crate::overlay::{hex_color, load_thumbnail, OverlayView};
+use crate::overlay::{hex_color, OverlayView};
 use crate::theme;
 use crate::ui_common::{animated_tab_button, elevated_card, rich_tooltip, scroll_gutter, ThemePalette};
 use egui::{
-    Color32, Context, Id, Pos2, RichText, TextureHandle, Ui, Vec2, ViewportBuilder, ViewportClass,
+    Color32, Context, Id, Pos2, RichText, Ui, Vec2, ViewportBuilder, ViewportClass,
     ViewportCommand, ViewportId,
 };
-use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,20 +23,16 @@ pub(crate) fn control_viewport() -> ViewportId {
     ViewportId::from_hash_of("twitch_ghost_control")
 }
 
+/// Horizontal gap between control-panel nav tabs.
+pub(crate) const TAB_SPACING: f32 = 4.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Tab {
     Connection,
-    Links,
     Logs,
     Settings,
     Statistics,
     Filters,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LinksFilter {
-    All,
-    ClipsOnly,
 }
 
 #[derive(Clone, Debug)]
@@ -819,6 +813,7 @@ impl eframe::App for OverlayApp {
                     | UiEvent::Translation { .. }
                     | UiEvent::Clear
                     | UiEvent::Delete { .. }
+                    | UiEvent::DeleteUser { .. }
                     | UiEvent::Emote { .. }
                     | UiEvent::ViewerMedia { .. }
                     | UiEvent::Fatal(_)
@@ -831,21 +826,6 @@ impl eframe::App for OverlayApp {
                 UiEvent::ChannelCheck { channel, exists } => {
                     self.control
                         .apply_channel_check(&self.handle, language, channel, *exists);
-                }
-                UiEvent::ClipPreview { .. } | UiEvent::LinkDownload { .. } => {
-                    links::apply_ui_event(&self.handle, &event);
-                    if let UiEvent::ClipPreview {
-                        slug,
-                        thumbnail_bytes: Some(bytes),
-                        ..
-                    } = &event
-                    {
-                        if let Some(texture) = load_thumbnail(ctx, slug, bytes) {
-                            self.control.clip_thumbnails.insert(slug.clone(), texture);
-                        }
-                    }
-                    self.overlay_view
-                        .apply_event(ctx, event, max_messages, language, animation_mode);
                 }
                 _ => {
                     self.overlay_view
@@ -1038,8 +1018,6 @@ pub(crate) struct ControlUi {
     pub(crate) ignored_input: String,
     pub(crate) highlight_input: String,
     pub(crate) update_check: UpdateCheck,
-    pub(crate) links_filter: LinksFilter,
-    pub(crate) clip_thumbnails: HashMap<String, TextureHandle>,
     pub(crate) about_open: bool,
     /// 0..1 progress of the About modal open/close animation.
     pub(crate) about_visible: f32,
@@ -1072,8 +1050,6 @@ impl ControlUi {
             ignored_input: String::new(),
             highlight_input,
             update_check: UpdateCheck::Idle,
-            links_filter: LinksFilter::All,
-            clip_thumbnails: HashMap::new(),
             about_open: false,
             about_visible: 0.0,
             about_closing: false,
@@ -1404,11 +1380,10 @@ impl ControlUi {
 
             let tabs = [
                 (Tab::Connection, tr(language, "tab_connection")),
-                (Tab::Links, tr(language, "tab_links")),
                 (Tab::Logs, tr(language, "tab_logs")),
                 (Tab::Settings, tr(language, "tab_settings")),
-                (Tab::Filters, tr(language, "tab_filters")),
                 (Tab::Statistics, tr(language, "tab_stats")),
+                (Tab::Filters, tr(language, "tab_filters")),
             ];
             let tabs_width = ui.available_width();
             egui::Frame::default()
@@ -1420,12 +1395,28 @@ impl ControlUi {
                     ui.set_min_width((tabs_width - 10.0).max(0.0));
                     ui.set_max_width((tabs_width - 10.0).max(0.0));
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.spacing_mut().item_spacing.x = TAB_SPACING;
                         ui.spacing_mut().button_padding = egui::vec2(10.0, 6.0);
+                        // Split the available row evenly across every tab so the
+                        // active pill always spans the full width with no gap.
+                        let tab_width = ((ui.available_width() - TAB_SPACING * (tabs.len() - 1) as f32)
+                            / tabs.len() as f32)
+                            .max(0.0);
                         for (tab, label) in tabs {
                             let active = self.tab == tab;
                             let id = Id::new("tab_nav").with(tab as u8);
-                            if animated_tab_button(ui, id, label, active, theme).clicked() {
+                            let clicked = ui
+                                .allocate_ui_with_layout(
+                                    egui::vec2(tab_width, 28.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_max_width(tab_width);
+                                        animated_tab_button(ui, id, label, active, theme, tab_width)
+                                            .clicked()
+                                    },
+                                )
+                                .inner;
+                            if clicked {
                                 self.tab = tab;
                             }
                         }
@@ -1446,11 +1437,10 @@ impl ControlUi {
         // with no extra repaints once the animated value reaches its target.
         let tab_index = match self.tab {
             Tab::Connection => 0.0_f32,
-            Tab::Links => 1.0,
-            Tab::Logs => 2.0,
-            Tab::Settings => 3.0,
-            Tab::Statistics => 4.0,
-            Tab::Filters => 5.0,
+            Tab::Logs => 1.0,
+            Tab::Settings => 2.0,
+            Tab::Statistics => 3.0,
+            Tab::Filters => 4.0,
         };
         let ctx = ui.ctx().clone();
         let transition = ctx.animate_value_with_time(Id::new("tab_transition"), tab_index, 0.22);
@@ -1475,7 +1465,6 @@ impl ControlUi {
                         scroll_gutter(ui, |ui| {
                             elevated_card(ui, theme, |ui| match self.tab {
                                 Tab::Connection => self.connection_tab(ui, handle, language, theme),
-                                Tab::Links => self.links_tab(ui, handle, language, theme),
                                 Tab::Logs => self.logs_tab(ui, handle, language, theme),
                                 Tab::Settings => self.settings_tab(ui, handle, language, theme),
                                 Tab::Statistics => self.stats_tab(ui, handle, language, theme),

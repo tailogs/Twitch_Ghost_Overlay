@@ -171,10 +171,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         if color.is_empty() { &fallback_color } else { color }
     });
 
-    // Capture EVERY URL from raw IRC text before bot/user filters or empty-text
-    // checks can drop the PRIVMSG. Applies to bots and regular chat alike.
     let timestamp = clock_string();
-    crate::links::record_urls(handle, &line.trailing, &display_name, &name_color, &timestamp);
 
     let badges = line.tag("badges");
     let is_channel_owner = has_badge(badges, "broadcaster")
@@ -380,11 +377,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     }
 
     let viewer_media_enabled = state.overlay.viewer_media_enabled;
-    let clip_slug = crate::links::extract_urls(&line.trailing)
-        .into_iter()
-        .find_map(|url| crate::links::parse_clip_slug(&url));
     let media_url = if is_privileged && viewer_media_enabled {
-        crate::links::extract_urls(&line.trailing)
+        crate::sanitize::extract_urls(&line.trailing)
             .into_iter()
             .find(|url| is_media_url(url))
     } else {
@@ -497,7 +491,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
 
     let mut message = ChatMessage {
         seq: 0,
-        id: line.tags.get("id").cloned(),
+        login: login.clone(),
         display_name,
         text: processed,
         name_color,
@@ -511,7 +505,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         censored: censored_ranges,
         reply_context,
         is_bot: is_bot_message(&login, &line.trailing),
-        clip_slug,
+        msg_id: line.tag("id").to_owned(),
+        is_deleted: false,
         media_url: media_url.clone(),
         builtin_gif: builtin_gif.clone(),
         created_at: Instant::now(),
@@ -768,11 +763,18 @@ fn usernotice_style(msg_id: &str) -> SystemStyle {
 }
 
 pub fn clearchat(handle: &AppHandle, line: &IrcLine) {
+    let login = line.tag("login").to_ascii_lowercase();
+    // Twitch removes every message of a banned/timed-out user; keep the cards
+    // but mark them deleted exactly like web chat does. This runs before the
+    // `show_events` gate so moderation always shows up in the chat itself,
+    // even when system cards are hidden.
+    if !login.is_empty() {
+        handle.send_event(UiEvent::DeleteUser { login: login.clone() });
+    }
     let mut state = handle.state();
     if !state.app.show_events {
         return;
     }
-    let login = line.tag("login").to_ascii_lowercase();
     let duration = line.tag("ban-duration");
     let reason = line.tag("ban-reason");
     let text = if login.is_empty() {
@@ -800,18 +802,20 @@ pub fn clearchat(handle: &AppHandle, line: &IrcLine) {
 }
 
 pub fn clearmsg(handle: &AppHandle, line: &IrcLine) {
+    let login = fallback(line.tag("login"), "=");
+    let target = line.tag("target-msg-id");
+    // Mark the on-screen card as deleted before the `show_events` gate: the
+    // deletion marker belongs to the chat itself, not to system cards.
+    if !target.is_empty() {
+        handle.send_event(UiEvent::Delete { id: target.to_owned() });
+    }
     let mut state = handle.state();
     if !state.app.show_events {
         return;
     }
-    let login = fallback(line.tag("login"), "=");
-    let target = line.tag("target-msg-id");
     let deleted = sanitize_message(&line.trailing, false);
     state.stats.events = state.stats.events.saturating_add(1);
     drop(state);
-    if !target.is_empty() {
-        handle.send_event(UiEvent::Delete { id: target.to_owned() });
-    }
     let text = if deleted.is_empty() {
         format!("\u{421}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{435} \u{43E}\u{442} @{} \u{443}\u{434}\u{430}\u{43B}\u{435}\u{43D}\u{43E}", login)
     } else {
@@ -866,18 +870,76 @@ pub fn roomstate(handle: &AppHandle, line: &IrcLine) {
     if !state.app.show_events {
         return;
     }
-    let mut changes = Vec::new();
-    for (key, label) in [("slow", "slow"), ("subs-only", "subs-only"), ("emote-only", "emote-only"), ("followers-only", "followers-only"), ("r9k", "r9k"), ("unique-chat", "unique-chat")] {
-        let value = line.tag(key);
-        if !value.is_empty() {
-            changes.push(format!("{}={}", label, value));
-        }
-    }
+    let language = crate::i18n::Lang::from_str(&state.app.language);
     drop(state);
-    if !changes.is_empty() {
-        system(handle, format!("\u{420}\u{435}\u{436}\u{438}\u{43C} \u{447}\u{430}\u{442}\u{430}: {}", changes.join(", ")), SystemStyle::Info);
+
+    // Only modes that are actually active are reported, so a normal room never
+    // produces a line full of `slow=0, r9k=0` noise.
+    let mut modes: Vec<&'static str> = Vec::new();
+    let slow = line.tag("slow").parse::<u32>().unwrap_or(0);
+    if slow > 0 {
+        modes.push(match language {
+            crate::i18n::Lang::Ru => SLOW_RU,
+            crate::i18n::Lang::En => SLOW_EN,
+        });
     }
+    if line.tag("subs-only") == "1" {
+        modes.push(match language {
+            crate::i18n::Lang::Ru => SUBS_ONLY_RU,
+            crate::i18n::Lang::En => SUBS_ONLY_EN,
+        });
+    }
+    if line.tag("emote-only") == "1" {
+        modes.push(match language {
+            crate::i18n::Lang::Ru => EMOTE_ONLY_RU,
+            crate::i18n::Lang::En => EMOTE_ONLY_EN,
+        });
+    }
+    let followers_only = line.tag("followers-only").parse::<i64>().unwrap_or(-1);
+    if followers_only >= 0 {
+        modes.push(match language {
+            crate::i18n::Lang::Ru => FOLLOWERS_ONLY_RU,
+            crate::i18n::Lang::En => FOLLOWERS_ONLY_EN,
+        });
+    }
+    if line.tag("r9k") == "1" {
+        modes.push(match language {
+            crate::i18n::Lang::Ru => R9K_RU,
+            crate::i18n::Lang::En => R9K_EN,
+        });
+    }
+
+    let prefix = match language {
+        crate::i18n::Lang::Ru => ROOM_PREFIX_RU,
+        crate::i18n::Lang::En => ROOM_PREFIX_EN,
+    };
+    let text = if modes.is_empty() {
+        let standard = match language {
+            crate::i18n::Lang::Ru => STANDARD_RU,
+            crate::i18n::Lang::En => STANDARD_EN,
+        };
+        format!("{}{}", prefix, standard)
+    } else {
+        format!("{}{}", prefix, modes.join(", "))
+    };
+    system(handle, text, SystemStyle::Info);
 }
+
+// Room-mode labels. Kept as plain constants so both languages share one path.
+const ROOM_PREFIX_RU: &str = "\u{420}\u{435}\u{436}\u{438}\u{43C} \u{447}\u{430}\u{442}\u{430}: ";
+const ROOM_PREFIX_EN: &str = "Chat mode: ";
+const STANDARD_RU: &str = "\u{41E}\u{431}\u{44B}\u{447}\u{43D}\u{44B}\u{439}";
+const STANDARD_EN: &str = "Standard";
+const SLOW_RU: &str = "\u{43C}\u{435}\u{434}\u{43B}\u{435}\u{43D}\u{43D}\u{44B}\u{439} \u{440}\u{435}\u{436}\u{438}\u{43C}";
+const SLOW_EN: &str = "slow mode";
+const SUBS_ONLY_RU: &str = "\u{442}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E} \u{434}\u{43B}\u{44F} \u{441}\u{430}\u{431}\u{441}\u{43A}\u{440}\u{438}\u{431}\u{435}\u{440}\u{43E}\u{432}";
+const SUBS_ONLY_EN: &str = "subscribers only";
+const EMOTE_ONLY_RU: &str = "\u{442}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E} \u{441}\u{43C}\u{430}\u{439}\u{43B}\u{44B}";
+const EMOTE_ONLY_EN: &str = "emotes only";
+const FOLLOWERS_ONLY_RU: &str = "\u{442}\u{43E}\u{43B}\u{44C}\u{43A}\u{43E} \u{434}\u{43B}\u{44F} \u{444}\u{43E}\u{43B}\u{43B}\u{43E}\u{432}\u{435}\u{440}\u{43E}\u{432}";
+const FOLLOWERS_ONLY_EN: &str = "followers only";
+const R9K_RU: &str = "\u{443}\u{43D}\u{438}\u{43A}\u{430}\u{43B}\u{44C}\u{43D}\u{44B}\u{435} \u{441}\u{43E}\u{43E}\u{431}\u{449}\u{435}\u{43D}\u{438}\u{44F}";
+const R9K_EN: &str = "unique messages only";
 
 pub fn notice(handle: &AppHandle, line: &IrcLine) {
     let state = handle.state();

@@ -170,8 +170,6 @@ enum OverlayEntry {
     Chat {
         message: ChatMessage,
         translation: Option<String>,
-        clip_slug: Option<String>,
-        clip_title: Option<String>,
         height: f32,
     },
     System {
@@ -319,7 +317,6 @@ pub struct OverlayView {
     emotes: HashMap<String, EmoteAnim>,
     emote_bytes: HashMap<String, Vec<u8>>,
     last_high_quality: Option<bool>,
-    clip_thumbnails: HashMap<String, TextureHandle>,
     /// Cache for viewer media (GIF/WebP) keyed by URL.
     media_cache: HashMap<String, EmoteAnim>,
     /// Decoded colorful Twemoji PNGs keyed by their `twemoji:<name>` id. Kept
@@ -340,7 +337,6 @@ impl OverlayView {
             emotes: HashMap::new(),
             emote_bytes: HashMap::new(),
             last_high_quality: None,
-            clip_thumbnails: HashMap::new(),
             media_cache: HashMap::new(),
             emoji_cache: HashMap::new(),
             emoji_requested: std::collections::HashSet::new(),
@@ -523,12 +519,9 @@ impl OverlayView {
     ) {
         match event {
             UiEvent::Chat(message) => {
-                let clip_slug = message.clip_slug.clone();
                 self.entries.push(OverlayEntry::Chat {
                     message,
                     translation: None,
-                    clip_slug,
-                    clip_title: None,
                     height: 0.0,
                 });
                 self.trim(max_messages, mode);
@@ -553,10 +546,24 @@ impl OverlayView {
                 self.entries.clear();
             }
             UiEvent::Delete { id } => {
-                self.entries.retain(|entry| match entry {
-                    OverlayEntry::Chat { message, .. } => message.id.as_deref() != Some(id.as_str()),
-                    _ => true,
-                });
+                // Twitch-style deletion: the card stays on screen but switches
+                // to a trash icon + strikethrough instead of disappearing.
+                for entry in &mut self.entries {
+                    if let OverlayEntry::Chat { message, .. } = entry {
+                        if message.msg_id == id {
+                            message.is_deleted = true;
+                        }
+                    }
+                }
+            }
+            UiEvent::DeleteUser { login } => {
+                for entry in &mut self.entries {
+                    if let OverlayEntry::Chat { message, .. } = entry {
+                        if message.login.eq_ignore_ascii_case(&login) {
+                            message.is_deleted = true;
+                        }
+                    }
+                }
             }
             UiEvent::Emote { id, bytes } => {
                 // Inline Unicode emojis (Twemoji PNGs) live in their own small
@@ -602,33 +609,6 @@ impl OverlayView {
                     }
                 }
             }
-            UiEvent::ClipPreview {
-                slug,
-                title,
-                thumbnail_bytes,
-                ..
-            } => {
-                if let Some(bytes) = thumbnail_bytes {
-                    if let Some(texture) = load_thumbnail(ctx, &slug, &bytes) {
-                        self.clip_thumbnails.insert(slug.clone(), texture);
-                    }
-                }
-                for entry in &mut self.entries {
-                    if let OverlayEntry::Chat {
-                        clip_slug,
-                        clip_title,
-                        ..
-                    } = entry
-                    {
-                        if clip_slug.as_deref() == Some(slug.as_str()) {
-                            if let Some(value) = &title {
-                                *clip_title = Some(value.clone());
-                            }
-                        }
-                    }
-                }
-                ctx.request_repaint();
-            }
             UiEvent::ViewerMedia { url, bytes } => {
                 if !self.media_cache.contains_key(&url) {
                     // Store in bounded texture cache by sharing the emote cache budget.
@@ -651,19 +631,25 @@ impl OverlayView {
                     }
                 }
             }
-            UiEvent::LinkDownload { .. } => {}
             UiEvent::Status { connected, connecting, channel } => {
                 let channel_name = channel.unwrap_or_else(|| "=".to_owned());
-                let (text, style) = match (connected, connecting) {
-                    (true, _) => (
-                        fmt(language, "ov_status_connected", &[&channel_name]),
-                        SystemStyle::Connect,
-                    ),
-                    (false, true) => (tr(language, "ov_status_connecting").to_owned(), SystemStyle::Warn),
-                    (false, false) => (tr(language, "ov_status_disconnected").to_owned(), SystemStyle::Info),
-                };
-                self.push_system(text, style);
-                self.trim(max_messages, mode);
+                // Exactly one card per transition: the transient "connecting"
+                // state is shown in the control panel only (the reconnect path
+                // pushes its own warn card), so a connect or disconnect never
+                // produces two stacked notices.
+                match (connected, connecting) {
+                    (true, _) => {
+                        let text = fmt(language, "ov_status_connected", &[&channel_name]);
+                        self.push_system(text, SystemStyle::Connect);
+                        self.trim(max_messages, mode);
+                    }
+                    (false, true) => {}
+                    (false, false) => {
+                        let text = tr(language, "ov_status_disconnected").to_owned();
+                        self.push_system(text, SystemStyle::Info);
+                        self.trim(max_messages, mode);
+                    }
+                }
             }
             UiEvent::UpdateStatus { .. } => {
                 // Handled by control panel.
@@ -812,17 +798,6 @@ impl OverlayView {
         // Fetch any inline Unicode emoji PNG that is visible but not cached yet.
         self.request_missing_emojis(handle, config.graphical_emojis);
 
-        // Restore persisted clip thumbnails that are not yet in GPU memory.
-        for entry in &self.entries {
-            if let OverlayEntry::Chat { clip_slug: Some(slug), .. } = entry {
-                if !self.clip_thumbnails.contains_key(slug) {
-                    if let Some(texture) = load_cached_clip_thumbnail(&ctx, slug) {
-                        self.clip_thumbnails.insert(slug.clone(), texture);
-                    }
-                }
-            }
-        }
-
         // Top-down cards pinned to the bottom via stick_to_bottom: the newest
         // message always sits at the bottom and wrapped/translation lines can
         // never overlap or be clipped by fixed line-height math.
@@ -846,8 +821,6 @@ impl OverlayView {
                                 OverlayEntry::Chat {
                                     message,
                                     translation,
-                                    clip_slug,
-                                    clip_title,
                                     ..
                                 } => {
                                     // Reply cards keep the exact same horizontal edge as
@@ -879,8 +852,6 @@ impl OverlayView {
                                                             ui,
                                                             message,
                                                             translation.as_deref(),
-                                                            clip_slug.as_deref(),
-                                                            clip_title.as_deref(),
                                                             config,
                                                             scaled_font.clone(),
                                                             palette,
@@ -1139,16 +1110,15 @@ impl OverlayView {
     }
 
     /// Sleek chat card: wrapped reply quote box, username pill + role badges,
-    /// clean message text with inline emotes, optional clip preview and a
-    /// tinted translation sub-block inside.
+    /// clean message text with inline emotes and a tinted translation sub-block
+    /// inside. Deleted messages keep their layout but gain a trash icon and
+    /// struck-through, muted text exactly like Twitch web chat.
     #[allow(clippy::too_many_arguments)]
     fn draw_chat_card(
         &self,
         ui: &mut Ui,
         message: &ChatMessage,
         translation: Option<&str>,
-        clip_slug: Option<&str>,
-        clip_title: Option<&str>,
         config: &OverlayConfig,
         font: FontId,
         palette: OverlayPalette,
@@ -1293,12 +1263,18 @@ impl OverlayView {
                                     let (label, color) = role_badge(badge);
                                     self.draw_pill(ui, label, color, font.clone(), (font.size * 0.78).max(9.0 * ui_scale), ui_scale);
                                 }
+                                if message.is_deleted {
+                                    self.draw_trash_icon(ui, palette, ui_scale);
+                                }
                                 self.draw_pill(ui, &message.display_name, name_color, font.clone(), font.size, ui_scale);
                             },
                         );
 
                         // Message row: clean text with inline emotes aligned to center.
-                        let body_color = if message.is_highlighted {
+                        let body_color = if message.is_deleted {
+                            // Twitch paints deleted text in the muted color.
+                            palette.muted
+                        } else if message.is_highlighted {
                             let color = hex_color(&config.translation_color, Color32::from_rgb(253, 224, 71));
                             if palette.dark {
                                 color
@@ -1331,40 +1307,6 @@ impl OverlayView {
                                 }
                             },
                         );
-
-                        // Compact clip preview sub-card (thumbnail + 2-line title).
-                        if let Some(slug) = clip_slug {
-                            let thumbnail = self.clip_thumbnails.get(slug);
-                            let title = clip_title.unwrap_or(tr(language, "clip_preview_title"));
-                            if thumbnail.is_some() || clip_title.is_some() {
-                                let available = ui.available_width();
-                                let thumb = egui::vec2(96.0 * ui_scale, 54.0 * ui_scale);
-                                egui::Frame::default()
-                                    .fill(palette.card_bg)
-                                    .stroke(egui::Stroke::new(1.0_f32, palette.card_border))
-                                    .corner_radius(6.0 * ui_scale)
-                                    .inner_margin(egui::Margin::symmetric((6.0 * ui_scale).round() as i8, (3.0 * ui_scale).round() as i8))
-                                    .show(ui, |ui| {
-                                        ui.set_max_width((available - 12.0 * ui_scale).max(40.0));
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 8.0 * ui_scale;
-                                            if let Some(texture) = thumbnail {
-                                                ui.add(
-                                                    Image::new(SizedTexture::from_handle(texture))
-                                                        .fit_to_exact_size(thumb),
-                                                );
-                                            } else {
-                                                ui.allocate_space(thumb);
-                                            }
-                                            ui.label(
-                                                RichText::new(truncate_two_lines(title, 66))
-                                                    .size(11.0 * ui_scale)
-                                                    .color(palette.text),
-                                            );
-                                        });
-                                    });
-                            }
-                        }
 
                         // Inline viewer GIF/WebP (role-gated, capped).
                         if config.viewer_media_enabled {
@@ -1637,6 +1579,30 @@ impl OverlayView {
         rect.height()
     }
 
+    /// Twitch-style deletion marker: a small trash icon drawn after the username.
+    ///
+    /// Uses the Twemoji `1f5d1` asset when it is already cached (it is requested
+    /// from `request_missing_emojis` while graphical emojis are enabled),
+    /// otherwise the plain Unicode glyph is drawn so a deleted card never
+    /// depends on a network round-trip to look correct.
+    fn draw_trash_icon(&self, ui: &mut Ui, palette: OverlayPalette, ui_scale: f32) {
+        let size = (12.0 * ui_scale).max(10.0);
+        match self.emoji_cache.get("twemoji:1f5d1") {
+            Some(texture) => {
+                let image = Image::new(SizedTexture::from_handle(texture))
+                    .fit_to_exact_size(egui::Vec2::splat(size));
+                ui.add(image);
+            }
+            None => {
+                ui.label(
+                    RichText::new("\u{1F5D1}")
+                        .font(FontId::proportional(size))
+                        .color(palette.muted),
+                );
+            }
+        }
+    }
+
     /// Compact single-line badge sized exactly to its text (never stretched vertically).
     fn draw_pill(
         &self,
@@ -1675,7 +1641,11 @@ impl OverlayView {
     ) {
         // Fast path: nothing to tokenize at all.
         if message.emotes.is_empty() {
-            ui.label(RichText::new(message.text.clone()).font(font).color(color));
+            let mut text = RichText::new(message.text.clone()).font(font).color(color);
+            if message.is_deleted {
+                text = text.strikethrough();
+            }
+            ui.label(text);
             return;
         }
         // Emoji image tokens must disappear the moment the user unchecks
@@ -1686,10 +1656,17 @@ impl OverlayView {
         let mut cursor = 0usize;
         let size = (config.emote_size.clamp(14, 48) as f32 * ui_scale).round();
         let mut plain = String::new();
+        // Deleted messages are struck through like web chat; the flag travels
+        // with the buffered plain-text flush so every fragment matches.
+        let deleted = message.is_deleted;
         // Emit the buffered plain text as a single label to keep wrapping sane.
         let flush = |ui: &mut Ui, plain: &mut String, font: &FontId, color: Color32| {
             if !plain.is_empty() {
-                ui.label(RichText::new(std::mem::take(plain)).font(font.clone()).color(color));
+                let mut text = RichText::new(std::mem::take(plain)).font(font.clone()).color(color);
+                if deleted {
+                    text = text.strikethrough();
+                }
+                ui.label(text);
             }
         };
         for (start, end, id) in &message.emotes {
@@ -1766,24 +1743,41 @@ impl OverlayView {
         if !graphical {
             return;
         }
+        // Collect first: the request helper mutates `self`'s caches.
+        let mut missing: Vec<String> = Vec::new();
+        let mut trash_needed = false;
         for entry in &self.entries {
             let OverlayEntry::Chat { message, .. } = entry else { continue };
+            trash_needed |= message.is_deleted;
             for (_, _, id) in &message.emotes {
-                if !id.starts_with("twemoji:")
-                    || self.emoji_cache.contains_key(id)
-                    || self.emoji_requested.contains(id)
+                if id.starts_with("twemoji:")
+                    && !self.emoji_cache.contains_key(id)
+                    && !self.emoji_requested.contains(id)
                 {
-                    continue;
+                    missing.push(id.clone());
                 }
-                // Bound the in-flight bookkeeping: emoji ids are tiny and the
-                // texture cache evicts the oldest, so re-requests stay cheap.
-                if self.emoji_requested.len() >= 1024 {
-                    self.emoji_requested.clear();
-                }
-                self.emoji_requested.insert(id.clone());
-                handle.send_command(crate::model::ControlCommand::FetchEmote { id: id.clone() });
             }
         }
+        // The deleted-message trash icon is a Twemoji asset too: fetch it once
+        // so deletion markers match the graphical-emoji look of the chat.
+        if trash_needed {
+            missing.push("twemoji:1f5d1".to_owned());
+        }
+        for id in missing {
+            self.request_emoji(handle, &id);
+        }
+    }
+
+    /// Request one synthetic emoji id at most once per cache generation.
+    fn request_emoji(&mut self, handle: &crate::model::AppHandle, id: &str) {
+        if self.emoji_cache.contains_key(id) || self.emoji_requested.contains(id) {
+            return;
+        }
+        if self.emoji_requested.len() >= 1024 {
+            self.emoji_requested.clear();
+        }
+        self.emoji_requested.insert(id.to_owned());
+        handle.send_command(crate::model::ControlCommand::FetchEmote { id: id.to_owned() });
     }
 }
 
@@ -1972,18 +1966,6 @@ fn push_h_gradient_quad(
     }
 }
 
-fn truncate_two_lines(value: &str, max_chars: usize) -> String {
-    let clean = value.replace('\n', " ").replace('\r', " ");
-    let chars: Vec<char> = clean.chars().collect();
-    if chars.len() <= max_chars {
-        clean
-    } else {
-        let mut out: String = chars[..max_chars].iter().collect();
-        out.push('\u{2026}');
-        out
-    }
-}
-
 fn has_webp_anim_chunks(bytes: &[u8]) -> bool {
     // RIFF header: "RIFF" + size + "WEBP", then chunks: 4cc + u32le size + payload (+ pad)
     if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -2072,31 +2054,6 @@ fn load_emoji_texture(ctx: &Context, id: &str, bytes: &[u8]) -> Option<TextureHa
     Some(ctx.load_texture(
         format!("emoji_{}", id.replace(':', "_")),
         color_image,
-        TextureOptions::LINEAR,
-    ))
-}
-
-/// Load a persisted clip thumbnail from the filesystem cache.
-pub(crate) fn load_cached_clip_thumbnail(ctx: &Context, slug: &str) -> Option<TextureHandle> {
-    let path = crate::config::clip_thumbnail_path(slug)?;
-    let bytes = std::fs::read(path).ok()?;
-    load_thumbnail(ctx, slug, &bytes)
-}
-
-pub(crate) fn load_thumbnail(ctx: &Context, slug: &str, bytes: &[u8]) -> Option<TextureHandle> {
-    let img = image::load_from_memory(bytes).ok()?.thumbnail(160, 90);
-    let (width, height) = img.dimensions();
-    if width == 0 || height == 0 {
-        return None;
-    }
-    let rgba = img.to_rgba8();
-    let image = egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        rgba.as_raw(),
-    );
-    Some(ctx.load_texture(
-        format!("clip_thumb_{}", slug),
-        image,
         TextureOptions::LINEAR,
     ))
 }
@@ -2302,9 +2259,4 @@ pub fn readable_name_color(color: Color32) -> Color32 {
         value.clamp(0.0, 255.0) as u8
     };
     Color32::from_rgb(blend(r), blend(g), blend(b))
-}
-
-/// Keep bright accent colors readable on light-theme cards.
-pub fn darken_for_light(color: Color32) -> Color32 {
-    darken_to_max_luminance(color, 150.0)
 }

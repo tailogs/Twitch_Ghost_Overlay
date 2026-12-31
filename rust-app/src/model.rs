@@ -1,7 +1,6 @@
 //! Shared types and handles connecting the IRC, UI, tray and HTTP tasks.
 
 use crate::config::{AppState, FiltersConfig, OverlayConfig};
-use crate::links::{DownloadState, SavedLink};
 use crate::log::LogBuffer;
 use crate::stats::Stats;
 use std::collections::VecDeque;
@@ -87,7 +86,8 @@ pub struct ChatMessage {
     /// `egui::Id` salt for the chat card, so ids never repeat or collide when
     /// messages are trimmed or arrive in bursts.
     pub seq: u64,
-    pub id: Option<String>,
+    /// Lowercase login used by Twitch moderation events (`CLEARCHAT`).
+    pub login: String,
     pub display_name: String,
     pub text: String,
     pub name_color: String,
@@ -108,8 +108,12 @@ pub struct ChatMessage {
     pub reply_context: Option<ReplyContext>,
     /// True for known chat bots or messages with promo links (amber accent card).
     pub is_bot: bool,
-    /// Clean Twitch clip slug if the message contains a clip URL.
-    pub clip_slug: Option<String>,
+    /// Twitch message id (`id` tag). Used to match a later `CLEARMSG` /
+    /// `CLEARCHAT` deletion against the card already on screen.
+    pub msg_id: String,
+    /// True once Twitch deleted this message. The card stays visible but is
+    /// rendered with a trash icon and strikethrough text, like web chat.
+    pub is_deleted: bool,
     /// Direct GIF/WebP viewer media URL (role-gated), rendered inline when enabled.
     pub media_url: Option<String>,
     /// Twitch built-in GIF picker key (`giphy:<title>`), resolved asynchronously
@@ -138,8 +142,14 @@ pub enum UiEvent {
         translated: String,
     },
     Clear,
+    /// Twitch deleted a single message (`CLEARMSG`): the card is kept and
+    /// rendered struck through instead of being removed.
     Delete {
         id: String,
+    },
+    /// Twitch cleared every message of one user (`CLEARCHAT` with a login).
+    DeleteUser {
+        login: String,
     },
     Emote {
         id: String,
@@ -150,18 +160,6 @@ pub enum UiEvent {
         url: String,
         newer: bool,
         error: Option<String>,
-    },
-    /// OpenGraph title / thumbnail resolved for a Twitch clip.
-    ClipPreview {
-        slug: String,
-        title: Option<String>,
-        thumbnail_url: Option<String>,
-        thumbnail_bytes: Option<Vec<u8>>,
-    },
-    /// Result of a direct clip `.mp4` download.
-    LinkDownload {
-        id: u64,
-        state: DownloadState,
     },
     /// Decoded viewer GIF/WebP media image bytes (already bounded).
     ViewerMedia {
@@ -208,14 +206,6 @@ pub enum ControlCommand {
         key: String,
         title: String,
     },
-    FetchClipPreview {
-        slug: String,
-    },
-    DownloadClip {
-        id: u64,
-        slug: String,
-        title: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -251,10 +241,6 @@ pub struct SharedState {
     pub seen_ids: VecDeque<String>,
     /// Ring buffer of the last 100 parsed chat messages for `@mention` reply lookup.
     pub recent_messages: VecDeque<ChatMessage>,
-    /// Last 30 chat links (newest at the back), mirrored to `links_history.jsonl`.
-    pub links: VecDeque<SavedLink>,
-    /// Monotonic id assigned to each saved link.
-    pub next_link_id: u64,
     /// Strictly monotonic id assigned to every chat message (`ChatMessage::seq`).
     pub next_msg_id: u64,
     /// True while a deferred `USERNOTICE` flush is already scheduled, so burst
@@ -275,9 +261,7 @@ impl SharedState {
         overlay: OverlayConfig,
         app: AppState,
         filters: FiltersConfig,
-        links: VecDeque<SavedLink>,
     ) -> Self {
-        let next_link_id = links.back().map(|link| link.id.saturating_add(1)).unwrap_or(1);
         Self {
             overlay,
             app,
@@ -287,8 +271,6 @@ impl SharedState {
             pending_usernotice: VecDeque::with_capacity(12),
             seen_ids: VecDeque::with_capacity(1000),
             recent_messages: VecDeque::with_capacity(100),
-            links,
-            next_link_id,
             next_msg_id: 1,
             pending_usernotice_flush: false,
             tray_channel: String::new(),

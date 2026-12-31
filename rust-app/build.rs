@@ -32,8 +32,8 @@ fn main() {
     let rc_content = format!(
         r#"1 ICON "{icon}"
 1 VERSIONINFO
-FILEVERSION 2,3,4,0
-PRODUCTVERSION 2,3,4,0
+FILEVERSION 2,3,6,0
+PRODUCTVERSION 2,3,6,0
 FILEOS 0x40004
 FILETYPE 0x1
 FILEFLAGSMASK 0x3f
@@ -45,11 +45,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "Tailogs"
       VALUE "FileDescription", "Twitch Ghost Overlay"
-      VALUE "FileVersion", "2.3.5.0"
+      VALUE "FileVersion", "2.3.6.0"
       VALUE "InternalName", "twitch-ghost-overlay"
       VALUE "OriginalFilename", "TwitchGhostOverlay.exe"
       VALUE "ProductName", "Twitch Ghost Overlay"
-      VALUE "ProductVersion", "2.3.5"
+      VALUE "ProductVersion", "2.3.6"
       VALUE "LegalCopyright", "Tailogs, 2026"
     END
   END

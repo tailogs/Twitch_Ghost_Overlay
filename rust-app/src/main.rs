@@ -27,7 +27,6 @@ mod ui_about;
 mod ui_common;
 mod ui_connection;
 mod ui_filters;
-mod ui_links;
 mod ui_logs;
 mod ui_settings;
 mod ui_stats;
@@ -81,7 +80,6 @@ fn main() -> eframe::Result<()> {
             overlay_config.clone(),
             app_state,
             filters,
-            links::load_recent_links(),
         ))),
         logs: Arc::new(Mutex::new(log::LogBuffer::new())),
         ui_ctx: Arc::new(Mutex::new(None)),
@@ -213,8 +211,6 @@ fn run_network(
                 | ControlCommand::FetchChannelEmotes { .. }
                 | ControlCommand::FetchViewerMedia { .. }
                 | ControlCommand::ResolveBuiltinGif { .. }
-                | ControlCommand::FetchClipPreview { .. }
-                | ControlCommand::DownloadClip { .. }
                 | ControlCommand::CheckChannel { .. }
                 | ControlCommand::CheckUpdates => http_tx.send(command).await,
             };
