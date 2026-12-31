@@ -45,6 +45,16 @@ fn main() -> eframe::Result<()> {
 
     let mut overlay_config = config::load::<config::OverlayConfig>(config::OVERLAY_CONFIG_FILE);
     overlay_config.clamp();
+    // Apply the automatic resolution factor before the first frame so a 4K or
+    // 720p display gets the correct column size immediately (1080p = 1.0).
+    {
+        let monitor_index = overlay_config.monitor_index;
+        if let Some(bounds) = win32::monitor_bounds(monitor_index) {
+            let height = win32::monitor_height(monitor_index)
+                .unwrap_or_else(|| (bounds.3 - bounds.1).max(1));
+            overlay_config.resolution_scale = (height as f32 / 1080.0).clamp(0.6, 2.0);
+        }
+    }
     let mut app_state = config::load::<config::AppState>(config::APP_STATE_FILE);
     app_state.clamp();
     let mut filters = config::load::<config::FiltersConfig>(config::FILTERS_CONFIG_FILE);

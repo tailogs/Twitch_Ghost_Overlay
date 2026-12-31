@@ -74,10 +74,19 @@ pub struct PendingNotice {
     pub msg_id: String,
     pub custom_reward_id: String,
     pub received_at: Instant,
+    /// Pre-rendered card text, emitted in strict arrival order once the notice
+    /// is no longer cancelable by its companion `PRIVMSG`.
+    pub text: String,
+    /// Card style captured at arrival time.
+    pub style: SystemStyle,
 }
 
 #[derive(Debug, Clone)]
 pub struct ChatMessage {
+    /// Strictly monotonic per-session sequence number. Used as the stable
+    /// `egui::Id` salt for the chat card, so ids never repeat or collide when
+    /// messages are trimmed or arrive in bursts.
+    pub seq: u64,
     pub id: Option<String>,
     pub display_name: String,
     pub text: String,
@@ -216,6 +225,8 @@ pub enum TrayAction {
     ToggleClickThrough,
     ToggleTheme,
     ClearChat,
+    /// Connect to / disconnect from the current channel (dynamic tray item).
+    ToggleConnection,
     Quit,
 }
 
@@ -244,6 +255,15 @@ pub struct SharedState {
     pub links: VecDeque<SavedLink>,
     /// Monotonic id assigned to each saved link.
     pub next_link_id: u64,
+    /// Strictly monotonic id assigned to every chat message (`ChatMessage::seq`).
+    pub next_msg_id: u64,
+    /// True while a deferred `USERNOTICE` flush is already scheduled, so burst
+    /// notices are drained in one chronological pass instead of racing.
+    pub pending_usernotice_flush: bool,
+    /// Channel currently typed in the Settings panel, mirrored from the UI
+    /// thread so the tray thread can label its dynamic connect item without
+    /// touching the UI-owned draft.
+    pub tray_channel: String,
     /// 7TV channel emotes: emote name -> synthetic emote id (id = "7tv:<emote_id>").
     pub seventv_emotes: std::collections::HashMap<String, String>,
     /// Room id the 7TV emote map belongs to.
@@ -269,6 +289,9 @@ impl SharedState {
             recent_messages: VecDeque::with_capacity(100),
             links,
             next_link_id,
+            next_msg_id: 1,
+            pending_usernotice_flush: false,
+            tray_channel: String::new(),
             seventv_emotes: std::collections::HashMap::new(),
             seventv_room_id: None,
         }
@@ -283,6 +306,17 @@ impl SharedState {
         }
         self.seen_ids.push_back(id.to_owned());
         true
+    }
+
+    /// Allocate the next strictly monotonic chat message id.
+    ///
+    /// Never derived from the visible message count: trimming, deletions and
+    /// duplicate drops would otherwise hand out ids twice, which breaks the
+    /// `egui::Id` salt used by the overlay cards.
+    pub fn next_message_seq(&mut self) -> u64 {
+        let seq = self.next_msg_id;
+        self.next_msg_id = self.next_msg_id.wrapping_add(1).max(1);
+        seq
     }
 }
 

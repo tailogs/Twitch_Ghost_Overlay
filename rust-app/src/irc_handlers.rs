@@ -157,6 +157,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
 
     // A companion `PRIVMSG` cancels the deferred `USERNOTICE` card for Twitch
     // highlights and text-input Channel Points rewards, so the two never stack.
+    // Only the oldest matching notice is cancelled: the remaining ones are
+    // flushed in strict arrival order by `flush_pending_usernotice`.
     {
         let now = Instant::now();
         let msg_id = line.tag("msg-id");
@@ -451,7 +453,8 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         format!("{}: {}", display_name, censored_text),
     );
 
-    let message = ChatMessage {
+    let mut message = ChatMessage {
+        seq: 0,
         id: line.tags.get("id").cloned(),
         display_name,
         text: processed,
@@ -484,6 +487,7 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         }
     }
     if let Ok(mut state) = handle.state.lock() {
+        message.seq = state.next_message_seq();
         state.recent_messages.push_back(message.clone());
         while state.recent_messages.len() > 100 {
             state.recent_messages.pop_front();
@@ -556,42 +560,75 @@ pub fn usernotice(handle: &AppHandle, line: &IrcLine) {
             msg_id: msg_id.to_owned(),
             custom_reward_id: reward_id.to_owned(),
             received_at,
+            text: text.clone(),
+            style: usernotice_style(msg_id),
         });
+        // Only the first deferred notice schedules the flush: a burst of notices
+        // is then drained in one chronological pass, so cards can never be
+        // reordered by racing per-notice timers.
+        let schedule = !state.pending_usernotice_flush;
+        state.pending_usernotice_flush = true;
         drop(state);
+        if !schedule {
+            return;
+        }
         let notify_handle = handle.clone();
-        let notice_text = text;
-        let style = usernotice_style(msg_id);
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(400)).await;
             if notify_handle.is_shutting_down() {
                 return;
             }
-            let still_pending = {
-                let mut state = notify_handle.state();
-                let found = state
-                    .pending_usernotice
-                    .iter()
-                    .position(|notice| notice.received_at == received_at);
-                if let Some(pos) = found {
-                    state.pending_usernotice.remove(pos);
-                    true
-                } else {
-                    false
-                }
-            };
-            if still_pending {
-                {
-                    let mut state = notify_handle.state();
-                    state.stats.events = state.stats.events.saturating_add(1);
-                }
-                system(&notify_handle, notice_text, style);
-            }
+            flush_pending_usernotice(&notify_handle);
         });
         return;
     }
     state.stats.events = state.stats.events.saturating_add(1);
     drop(state);
     system(handle, text, usernotice_style(msg_id));
+}
+
+/// Emit every deferred `USERNOTICE` card that is no longer cancelable, oldest
+/// first, then clear the queue.
+///
+/// Strict chronological order is guaranteed because the queue is a `VecDeque`
+/// drained from the front in a single pass instead of one timer per notice.
+fn flush_pending_usernotice(handle: &AppHandle) {
+    let (ready, remaining) = {
+        let mut state = handle.state();
+        let now = Instant::now();
+        let mut ready = Vec::with_capacity(state.pending_usernotice.len());
+        while let Some(notice) = state.pending_usernotice.pop_front() {
+            // The companion PRIVMSG had 400 ms to arrive; anything older is a
+            // real standalone event that must be shown.
+            if now.duration_since(notice.received_at) < Duration::from_millis(400) {
+                state.pending_usernotice.push_front(notice);
+                break;
+            }
+            ready.push(notice);
+        }
+        let remaining = !state.pending_usernotice.is_empty();
+        state.pending_usernotice_flush = remaining;
+        (ready, remaining)
+    };
+    for notice in ready {
+        {
+            let mut state = handle.state();
+            state.stats.events = state.stats.events.saturating_add(1);
+        }
+        system(handle, notice.text, notice.style);
+    }
+    if remaining && !handle.is_shutting_down() {
+        // Younger notices in the same burst are not cancelable yet: keep the
+        // single flush chain alive instead of spawning one timer per notice.
+        let next = handle.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            if next.is_shutting_down() {
+                return;
+            }
+            flush_pending_usernotice(&next);
+        });
+    }
 }
 
 /// Localized Russian text for the common USERNOTICE alert types. Returns `None`

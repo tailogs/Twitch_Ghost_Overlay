@@ -19,6 +19,11 @@ pub const MIN_OVERLAY_HEIGHT: i32 = 180;
 pub fn default_true() -> bool {
     true
 }
+
+/// Serde default for the automatic resolution scale (1.0 = no adaptation).
+pub fn default_resolution_scale() -> f32 {
+    1.0
+}
 pub const DEFAULT_OVERLAY_WIDTH: i32 = 380;
 
 pub const OVERLAY_CONFIG_FILE: &str = "overlay_config.json";
@@ -149,6 +154,11 @@ pub struct OverlayConfig {
     pub high_quality_emotes: bool,
     /// Unified overlay scale (0.75 .. 1.5). Scales fonts, emotes, padding and card width.
     pub ui_scale: f32,
+    /// Automatic resolution adaptation factor derived from the target monitor
+    /// height (`monitor_height / 1080`, clamped to 0.6 .. 2.0). Kept separate
+    /// from the user-controlled `ui_scale` so display changes never compound.
+    #[serde(default = "default_resolution_scale")]
+    pub resolution_scale: f32,
     /// Which side of the screen the overlay cards anchor to.
     pub overlay_side: OverlaySide,
     /// Allow GIF/WebP media links from subscriber/VIP/mod messages to render inline.
@@ -210,6 +220,7 @@ impl Default for OverlayConfig {
             fps_30: true,
             high_quality_emotes: false,
             ui_scale: 1.0,
+            resolution_scale: 1.0,
             overlay_side: OverlaySide::Left,
             viewer_media_enabled: true,
             card_side_gradient: true,
@@ -246,6 +257,10 @@ impl OverlayConfig {
             self.ui_scale = 1.0;
         }
         self.ui_scale = self.ui_scale.clamp(0.75, 1.5);
+        if !self.resolution_scale.is_finite() || self.resolution_scale <= 0.0 {
+            self.resolution_scale = 1.0;
+        }
+        self.resolution_scale = self.resolution_scale.clamp(0.6, 2.0);
         if !is_hex_color(&self.text_color) {
             self.text_color = "#FFFFFF".to_owned();
         }

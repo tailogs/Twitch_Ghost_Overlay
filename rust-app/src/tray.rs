@@ -39,15 +39,17 @@ pub fn spawn(handle: AppHandle) {
 }
 
 fn run(handle: AppHandle) {
-    let language = match handle.state().app.language.as_str() {
-        "ru" => Lang::Ru,
-        _ => Lang::En,
-    };
-
     set_overlay_unlocked(handle.state().overlay.overlay_unlocked);
 
+    let language = current_language(&handle);
     let menu = Menu::new();
     let open = MenuItem::with_id("open", tr(language, "tray_open"), true, None);
+    // Dynamic connect/disconnect item: text and enabled state follow the live
+    // connection state and the remembered/typed channel.
+    let connection = {
+        let (label, enabled) = connection_item(&handle, language);
+        MenuItem::with_id("connection", label, enabled, None)
+    };
     let toggle_overlay = MenuItem::with_id(
         "toggle_overlay",
         overlay_label(language, handle.overlay_visible.load(Ordering::Relaxed)),
@@ -84,6 +86,7 @@ fn run(handle: AppHandle) {
     let quit = MenuItem::with_id("quit", tr(language, "tray_quit"), true, None);
     let _ = menu.append_items(&[
         &open,
+        &connection,
         &toggle_overlay,
         &toggle_click,
         &toggle_unlock,
@@ -129,6 +132,18 @@ fn run(handle: AppHandle) {
         }
     };
 
+    // Cached menu labels: the native menu is only touched when a value
+    // actually changes, so the 20 ms sync tick stays cheap.
+    let mut last_open = String::new();
+    let mut last_connection = String::new();
+    let mut last_connection_enabled = true;
+    let mut last_overlay = String::new();
+    let mut last_click = String::new();
+    let mut last_unlock = String::new();
+    let mut last_theme = String::new();
+    let mut last_clear = String::new();
+    let mut last_quit = String::new();
+
     while !handle.shutdown.load(Ordering::Relaxed) {
         // Drain any queued events and, crucially, wake the UI thread the moment
         // a tray click/menu action arrives. The overlay uses a 0-FPS idle repaint
@@ -138,6 +153,7 @@ fn run(handle: AppHandle) {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let action = match event.id.as_ref() {
                 "open" => Some(TrayAction::OpenControl),
+                "connection" => Some(TrayAction::ToggleConnection),
                 "toggle_overlay" => Some(TrayAction::ToggleOverlay),
                 "toggle_click" => Some(TrayAction::ToggleClickThrough),
                 "toggle_unlock" => {
@@ -197,20 +213,32 @@ fn run(handle: AppHandle) {
         }
 
         // Keep labels in sync even when toggled from the control panel.
-        toggle_overlay.set_text(overlay_label(
-            language,
-            handle.overlay_visible.load(Ordering::Relaxed),
-        ));
-        toggle_click.set_text(click_label(
-            language,
-            handle.click_through.load(Ordering::Relaxed),
-        ));
-        toggle_unlock.set_text(unlock_label(
-            language,
-            OVERLAY_UNLOCKED.load(Ordering::Relaxed),
-        ));
-        let dark_theme = handle.state().app.dark_theme;
-        toggle_theme.set_text(theme_label(language, dark_theme));
+        // The language is re-read every tick so switching it in Settings
+        // updates the whole menu without a restart.
+        let (language, dark_theme) = {
+            let state = handle.state();
+            (Lang::from_str(&state.app.language), state.app.dark_theme)
+        };
+        let overlay_text = overlay_label(language, handle.overlay_visible.load(Ordering::Relaxed));
+        let click_text = click_label(language, handle.click_through.load(Ordering::Relaxed));
+        let unlock_text = unlock_label(language, OVERLAY_UNLOCKED.load(Ordering::Relaxed));
+        let theme_text = theme_label(language, dark_theme);
+        let (connection_text, connection_enabled) = connection_item(&handle, language);
+        let quit_text = tr(language, "tray_quit").to_owned();
+        let clear_text = tr(language, "tray_clear").to_owned();
+        let open_text = tr(language, "tray_open").to_owned();
+        set_label_if_changed(&open, &open_text, &mut last_open);
+        set_label_if_changed(&connection, &connection_text, &mut last_connection);
+        if connection_enabled != last_connection_enabled {
+            last_connection_enabled = connection_enabled;
+            connection.set_enabled(connection_enabled);
+        }
+        set_label_if_changed(&toggle_overlay, overlay_text, &mut last_overlay);
+        set_label_if_changed(&toggle_click, click_text, &mut last_click);
+        set_label_if_changed(&toggle_unlock, unlock_text, &mut last_unlock);
+        set_label_if_changed(&toggle_theme, theme_text, &mut last_theme);
+        set_label_if_changed(&clear, &clear_text, &mut last_clear);
+        set_label_if_changed(&quit, &quit_text, &mut last_quit);
         #[cfg(windows)]
         apply_windows_theme(dark_theme);
 
@@ -219,6 +247,71 @@ fn run(handle: AppHandle) {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn set_label_if_changed(item: &MenuItem, text: &str, cache: &mut String) {
+    if cache != text {
+        cache.clear();
+        cache.push_str(text);
+        item.set_text(text);
+    }
+}
+
+/// Current UI language, re-read from the shared state on every sync tick so a
+/// language change in Settings relabels the tray menu without a restart.
+fn current_language(handle: &AppHandle) -> Lang {
+    Lang::from_str(&handle.state().app.language)
+}
+
+/// Label and enabled state of the dynamic connect/disconnect menu item.
+///
+/// * connected            -> enabled `Disconnect (#channel)`
+/// * connecting           -> disabled `Connecting (#channel)`
+/// * disconnected, channel -> enabled `Connect (#channel)`
+/// * disconnected, no channel -> disabled `Connect`
+fn connection_item(handle: &AppHandle, language: Lang) -> (String, bool) {
+    let (connected, connecting, active_channel, last_channel, tray_channel) = {
+        let state = handle.state();
+        (
+            state.connection.connected,
+            state.connection.connecting,
+            state.connection.channel.clone(),
+            state.app.last_channel.clone(),
+            state.tray_channel.clone(),
+        )
+    };
+    let channel = active_channel
+        .as_deref()
+        .map(|value| value.trim().trim_start_matches('#'))
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_owned())
+        .or_else(|| {
+            // Prefer the channel being typed in Settings (mirrored into shared
+            // state) over the last one that actually connected.
+            let typed = tray_channel.trim().trim_start_matches('#').to_owned();
+            if typed.is_empty() {
+                let last = last_channel.trim().trim_start_matches('#').to_owned();
+                (!last.is_empty()).then_some(last)
+            } else {
+                Some(typed)
+            }
+        })
+        .unwrap_or_default();
+    let has_channel = !channel.is_empty();
+    let base = if connecting {
+        tr(language, "connect_checking")
+    } else if connected {
+        tr(language, "disconnect")
+    } else {
+        tr(language, "connect")
+    };
+    let label = if has_channel && !connecting {
+        format!("{} (#{})", base, channel)
+    } else {
+        base.to_owned()
+    };
+    let enabled = !connecting && (connected || has_channel);
+    (label, enabled)
 }
 
 fn overlay_label(language: Lang, visible: bool) -> &'static str {

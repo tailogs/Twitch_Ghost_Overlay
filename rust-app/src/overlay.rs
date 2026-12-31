@@ -64,7 +64,15 @@ pub(crate) fn combined_scale(config: &OverlayConfig) -> f32 {
     } else {
         1.0
     };
-    (font_size / 14.0) * ui_scale
+    // Automatic resolution adaptation (1.0 at 1080p): a 4K monitor gets a
+    // larger column, a small windowed game a smaller one, without touching the
+    // user-controlled `ui_scale`.
+    let resolution_scale = if config.resolution_scale.is_finite() && config.resolution_scale > 0.0 {
+        config.resolution_scale.clamp(0.6, 2.0)
+    } else {
+        1.0
+    };
+    (font_size / 14.0) * ui_scale * resolution_scale
 }
 
 /// Theme-bound overlay palette. EVERY overlay card type shares the active
@@ -167,6 +175,9 @@ enum OverlayEntry {
         height: f32,
     },
     System {
+        /// Strictly monotonic per-session id, used as the `egui::Id` salt so
+        /// duplicate system texts never share widget state.
+        id: u64,
         text: String,
         style: SystemStyle,
         created_at: Instant,
@@ -176,6 +187,17 @@ enum OverlayEntry {
 }
 
 impl OverlayEntry {
+    /// Stable widget-id salt for this card.
+    ///
+    /// Chat cards use the message's monotonic sequence number, which is never
+    /// reused even after trimming, so egui state can never leak between cards.
+    fn id_salt(&self) -> egui::Id {
+        match self {
+            Self::Chat { message, .. } => egui::Id::new(("chat_card", message.seq)),
+            Self::System { id, .. } => egui::Id::new(("system_card", *id)),
+        }
+    }
+
     fn created_at(&self) -> Instant {
         match self {
             Self::Chat { message, .. } => message.created_at,
@@ -301,6 +323,8 @@ pub struct OverlayView {
     /// Cache for viewer media (GIF/WebP) keyed by URL.
     media_cache: HashMap<String, EmoteAnim>,
     content_height: f32,
+    /// Source of strictly monotonic ids for system entries.
+    next_system_id: u64,
 }
 
 impl OverlayView {
@@ -313,7 +337,27 @@ impl OverlayView {
             clip_thumbnails: HashMap::new(),
             media_cache: HashMap::new(),
             content_height: 0.0,
+            next_system_id: 1,
         }
+    }
+
+    /// Allocate the next system-card id (never reused, even after clearing).
+    fn next_system_id(&mut self) -> u64 {
+        let id = self.next_system_id;
+        self.next_system_id = self.next_system_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn push_system(&mut self, text: String, style: SystemStyle) {
+        let id = self.next_system_id();
+        self.entries.push(OverlayEntry::System {
+            id,
+            text,
+            style,
+            created_at: Instant::now(),
+            exiting_at: None,
+            height: 0.0,
+        });
     }
 
     pub fn clear(&mut self) {
@@ -482,13 +526,7 @@ impl OverlayView {
                 self.trim(max_messages, mode);
             }
             UiEvent::System { text, style } => {
-                self.entries.push(OverlayEntry::System {
-                    text,
-                    style,
-                    created_at: Instant::now(),
-                    exiting_at: None,
-                    height: 0.0,
-                });
+                self.push_system(text, style);
                 self.trim(max_messages, mode);
             }
             UiEvent::Translation { original, translated, .. } => {
@@ -597,13 +635,7 @@ impl OverlayView {
                     (false, true) => (tr(language, "ov_status_connecting").to_owned(), SystemStyle::Warn),
                     (false, false) => (tr(language, "ov_status_disconnected").to_owned(), SystemStyle::Info),
                 };
-                self.entries.push(OverlayEntry::System {
-                    text,
-                    style,
-                    created_at: Instant::now(),
-                    exiting_at: None,
-                    height: 0.0,
-                });
+                self.push_system(text, style);
                 self.trim(max_messages, mode);
             }
             UiEvent::UpdateStatus { .. } => {
@@ -613,13 +645,7 @@ impl OverlayView {
                 // Handled by control panel (pre-connect validation).
             }
             UiEvent::Fatal(text) => {
-                self.entries.push(OverlayEntry::System {
-                    text,
-                    style: SystemStyle::Error,
-                    created_at: Instant::now(),
-                    exiting_at: None,
-                    height: 0.0,
-                });
+                self.push_system(text, SystemStyle::Error);
                 self.trim(max_messages, mode);
             }
         }
@@ -636,9 +662,9 @@ impl OverlayView {
             .count();
         let mut to_exit = active.saturating_sub(limit);
         if mode == AnimationMode::None {
-            while self.entries.len() > limit {
-                self.entries.remove(0);
-            }
+            // Oldest cards live at the front: drain instead of shifting.
+            let excess = self.entries.len().saturating_sub(limit);
+            self.entries.drain(..excess);
         } else {
             for entry in &mut self.entries {
                 if to_exit == 0 {
@@ -650,8 +676,9 @@ impl OverlayView {
                 }
             }
             // Bound total RAM even if many exits overlap.
-            while self.entries.len() > limit + 16 {
-                self.entries.remove(0);
+            let excess = self.entries.len().saturating_sub(limit + 16);
+            if excess > 0 {
+                self.entries.drain(..excess);
             }
         }
     }
@@ -780,101 +807,106 @@ impl OverlayView {
                     for index in 0..self.entries.len() {
                         let (alpha, offset_y, slide_inset, scale) = self.entries[index].animation_state(mode);
                         let slide = slide_inset * ui_scale;
-                        let used_height = match &self.entries[index] {
-                            OverlayEntry::Chat {
-                                message,
-                                translation,
-                                clip_slug,
-                                clip_title,
-                                ..
-                            } => {
-                                // Reply cards keep the exact same horizontal edge as
-                                // normal cards; only the internal quote header differs.
-                                let card_width = card_max_width.max(80.0 * ui_scale) * scale;
-                                let mut scaled_font = font.clone();
-                                scaled_font.size *= scale;
-                                let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(content_rect.width(), 0.0),
-                                    egui::Layout::top_down(side_align),
-                                    |ui| {
-                                        ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
-                                        ui.multiply_opacity(alpha);
-                                        ui.set_max_width(content_rect.width());
-                                        if offset_y.abs() > 0.01 {
-                                            ui.add_space(offset_y);
-                                        }
-                                        ui.horizontal(|ui| {
-                                            if !right_side {
-                                                if slide > 0.01 { ui.add_space(slide); }
+                        // Every card gets its own monotonic id scope so widget
+                        // state can never be shared between cards with equal text.
+                        let entry_id = self.entries[index].id_salt();
+                        let used_height = ui
+                            .push_id(entry_id, |ui| match &self.entries[index] {
+                                OverlayEntry::Chat {
+                                    message,
+                                    translation,
+                                    clip_slug,
+                                    clip_title,
+                                    ..
+                                } => {
+                                    // Reply cards keep the exact same horizontal edge as
+                                    // normal cards; only the internal quote header differs.
+                                    let card_width = card_max_width.max(80.0 * ui_scale) * scale;
+                                    let mut scaled_font = font.clone();
+                                    scaled_font.size *= scale;
+                                    let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(content_rect.width(), 0.0),
+                                        egui::Layout::top_down(side_align),
+                                        |ui| {
+                                            ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
+                                            ui.multiply_opacity(alpha);
+                                            ui.set_max_width(content_rect.width());
+                                            if offset_y.abs() > 0.01 {
+                                                ui.add_space(offset_y);
                                             }
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(card_width, 0.0),
-                                                egui::Layout::top_down(side_align),
-                                                |ui| {
-                                                    ui.set_max_width(card_width);
-                                                    let _ = self.draw_chat_card(
-                                                        ui,
-                                                        message,
-                                                        translation.as_deref(),
-                                                        clip_slug.as_deref(),
-                                                        clip_title.as_deref(),
-                                                        config,
-                                                        scaled_font.clone(),
-                                                        palette,
-                                                        language,
-                                                        ui_scale,
-                                                        right_side,
-                                                    );
-                                                },
-                                            );
-                                            if right_side {
-                                                if slide > 0.01 { ui.add_space(slide); }
+                                            ui.horizontal(|ui| {
+                                                if !right_side {
+                                                    if slide > 0.01 { ui.add_space(slide); }
+                                                }
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(card_width, 0.0),
+                                                    egui::Layout::top_down(side_align),
+                                                    |ui| {
+                                                        ui.set_max_width(card_width);
+                                                        let _ = self.draw_chat_card(
+                                                            ui,
+                                                            message,
+                                                            translation.as_deref(),
+                                                            clip_slug.as_deref(),
+                                                            clip_title.as_deref(),
+                                                            config,
+                                                            scaled_font.clone(),
+                                                            palette,
+                                                            language,
+                                                            ui_scale,
+                                                            right_side,
+                                                        );
+                                                    },
+                                                );
+                                                if right_side {
+                                                    if slide > 0.01 { ui.add_space(slide); }
+                                                }
+                                            });
+                                        },
+                                    )
+                                    .response
+                                    .rect
+                                    .height()
+                                }
+                                OverlayEntry::System { text, style, created_at, .. } => {
+                                    let mut scaled_font = font.clone();
+                                    scaled_font.size *= scale;
+                                    let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(content_rect.width(), 0.0),
+                                        egui::Layout::top_down(side_align),
+                                        |ui| {
+                                            ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
+                                            ui.multiply_opacity(alpha);
+                                            ui.set_max_width(card_max_width * scale);
+                                            if offset_y.abs() > 0.01 {
+                                                ui.add_space(offset_y);
                                             }
-                                        });
-                                    },
-                                )
-                                .response
-                                .rect
-                                .height()
-                            }
-                            OverlayEntry::System { text, style, created_at, .. } => {
-                                let mut scaled_font = font.clone();
-                                scaled_font.size *= scale;
-                                let side_align = if right_side { egui::Align::Max } else { egui::Align::Min };
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(content_rect.width(), 0.0),
-                                    egui::Layout::top_down(side_align),
-                                    |ui| {
-                                        ui.set_clip_rect(ui.clip_rect().intersect(content_rect));
-                                        ui.multiply_opacity(alpha);
-                                        ui.set_max_width(card_max_width * scale);
-                                        if offset_y.abs() > 0.01 {
-                                            ui.add_space(offset_y);
-                                        }
-                                        ui.horizontal(|ui| {
-                                            if !right_side && slide > 0.01 { ui.add_space(slide); }
-                                            let _ = self.draw_system_entry(
-                                                ui,
-                                                text,
-                                                *style,
-                                                &scaled_font,
-                                                card_max_width * scale,
-                                                palette,
-                                                ui_scale,
-                                                right_side,
-                                                config.card_side_gradient,
-                                                created_at.elapsed().as_secs_f32(),
-                                            );
-                                            if right_side && slide > 0.01 { ui.add_space(slide); }
-                                        });
-                                    },
-                                )
-                                .response
-                                .rect
-                                .height()
-                            }
-                        };
+                                            ui.horizontal(|ui| {
+                                                if !right_side && slide > 0.01 { ui.add_space(slide); }
+                                                let _ = self.draw_system_entry(
+                                                    ui,
+                                                    text,
+                                                    *style,
+                                                    &scaled_font,
+                                                    card_max_width * scale,
+                                                    palette,
+                                                    ui_scale,
+                                                    right_side,
+                                                    config.card_side_gradient,
+                                                    created_at.elapsed().as_secs_f32(),
+                                                );
+                                                if right_side && slide > 0.01 { ui.add_space(slide); }
+                                            });
+                                        },
+                                    )
+                                    .response
+                                    .rect
+                                    .height()
+                                }
+                            })
+                            .inner;
                         heights[index] = used_height;
                         // Vertical gap between message cards.
                         ui.add_space(6.0 * ui_scale);

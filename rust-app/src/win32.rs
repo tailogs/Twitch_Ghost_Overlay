@@ -98,6 +98,109 @@ pub fn monitor_bounds(index: usize) -> Option<(i32, i32, i32, i32)> {
     chosen.map(MonitorInfo::bounds)
 }
 
+/// Full advertised pixel height of a 1-based monitor index.
+///
+/// Mirrors `monitor_bounds`: `0` means Primary / Auto, and a stale index falls
+/// back to the primary monitor, then to the first enumerated monitor. Used to
+/// derive the automatic UI scale factor from the current game resolution.
+pub fn monitor_height(index: usize) -> Option<i32> {
+    let guard = match monitor_cache().lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let list = &*guard;
+    if list.is_empty() {
+        return None;
+    }
+    let primary = list
+        .iter()
+        .find(|monitor| monitor.is_primary)
+        .or_else(|| list.first());
+    let chosen = if index == 0 {
+        primary
+    } else {
+        list.iter()
+            .find(|monitor| monitor.index == index)
+            .or(primary)
+    };
+    chosen.map(|monitor| monitor.height)
+}
+
+/// Find another top-level window owned by this process.
+///
+/// egui/eframe exposes the raw HWND of the root viewport only, so the Settings
+/// viewport handle is located through `EnumWindows` filtered by our process id.
+/// `exclude` is the overlay HWND, which must never be returned.
+#[cfg(windows)]
+pub fn find_process_window(exclude: isize) -> Option<isize> {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowThreadProcessId,
+        GWL_EXSTYLE, WS_EX_LAYERED,
+    };
+
+    struct Search {
+        pid: u32,
+        exclude: isize,
+        found: Option<isize>,
+    }
+
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+        let search = unsafe { &mut *(data as *mut Search) };
+        if window as isize == search.exclude {
+            return TRUE;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid != search.pid {
+            return TRUE;
+        }
+        // Helper/message-only windows (tray icon, IME, DDE) carry no title.
+        if unsafe { GetWindowTextLengthW(window) } <= 0 {
+            return TRUE;
+        }
+        // The overlay is always layered; the Settings window never is. This
+        // keeps the lookup correct even before the overlay HWND is known.
+        let ex_style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+        if ex_style & WS_EX_LAYERED != 0 {
+            return TRUE;
+        }
+        search.found = Some(window as isize);
+        // Returning FALSE stops the enumeration on the first match.
+        0
+    }
+
+    let mut search = Search {
+        pid: unsafe { GetCurrentProcessId() },
+        exclude,
+        found: None,
+    };
+    unsafe {
+        EnumWindows(Some(visit), &mut search as *mut Search as LPARAM);
+    }
+    search.found
+}
+
+#[cfg(not(windows))]
+pub fn find_process_window(_exclude: isize) -> Option<isize> {
+    None
+}
+
+/// True while an HWND still refers to a live window (cached handles go stale
+/// when a viewport is recreated).
+#[cfg(windows)]
+pub fn is_window(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    unsafe { IsWindow(hwnd as HWND) != 0 }
+}
+
+#[cfg(not(windows))]
+pub fn is_window(_hwnd: isize) -> bool {
+    false
+}
+
 /// Physical `(left, top, right, bottom)` window rect of an HWND, used when the
 /// unlocked overlay is dragged/resized so its geometry can sync back to config.
 #[cfg(windows)]

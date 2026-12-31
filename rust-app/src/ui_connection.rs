@@ -21,26 +21,7 @@ impl ControlUi {
     /// probe. IRC is only contacted once the probe confirms the channel exists
     /// (or when the lookup service itself is unreachable).
     fn do_connect(&mut self, handle: &AppHandle, language: Lang) {
-        self.channel = self.channel.trim().to_owned();
-        match crate::sanitize::validate_channel(&self.channel) {
-            Ok(_) => {
-                // Keep the typed casing for the UI/error text; the lookup and
-                // the IRC join normalise it to lowercase themselves.
-                let typed = self.channel.clone();
-                write_log(
-                    &handle.logs,
-                    Level::Info,
-                    format!("validating channel: #{}", typed.to_lowercase()),
-                );
-                self.channel_check = ChannelCheck::Checking {
-                    channel: typed.clone(),
-                    since: std::time::Instant::now(),
-                };
-                self.set_notice(tr(language, "connect_checking"));
-                handle.send_command(ControlCommand::CheckChannel { channel: typed });
-            }
-            Err(error) => self.set_error(tr(language, error)),
-        }
+        self.begin_connect(handle, language);
     }
 
     pub(crate) fn connection_tab(&mut self, ui: &mut Ui, handle: &AppHandle, language: Lang, theme: ThemePalette) {
@@ -231,6 +212,22 @@ impl ControlUi {
             ui.label(
                 RichText::new(tr(language, "rewards_hint"))
                     .size(11.5)
+                    .italics()
+                    .color(theme.muted),
+            );
+        });
+        // Compatibility note: a plain Win32 transparent overlay cannot draw over
+        // legacy Exclusive Fullscreen surfaces without DLL injection.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("\u{2139}")
+                    .size(12.5)
+                    .color(theme.link),
+            );
+            ui.label(
+                RichText::new(tr(language, "borderless_hint"))
+                    .size(11.0)
                     .italics()
                     .color(theme.muted),
             );

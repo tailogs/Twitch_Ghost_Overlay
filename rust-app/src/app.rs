@@ -94,6 +94,10 @@ pub struct OverlayApp {
     last_click_through: bool,
     last_overlay_visible: bool,
     last_topmost_assert: Instant,
+    /// Last known physical bounds of the target monitor plus the monitor index
+    /// they belong to. A mismatch means the display/game resolution changed and
+    /// the overlay geometry has to be recomputed.
+    last_monitor_bounds: Option<(usize, (i32, i32, i32, i32))>,
     /// While set, the overlay draws a 2px accent border so resize changes are
     /// clearly visible, and keeps repainting until the highlight expires.
     resize_highlight_until: Option<Instant>,
@@ -105,6 +109,9 @@ pub struct OverlayApp {
     control_just_opened: bool,
     #[cfg(windows)]
     hwnd: Option<isize>,
+    /// Cached HWND of the Settings viewport (resolved through `EnumWindows`).
+    #[cfg(windows)]
+    control_hwnd: Option<isize>,
 }
 
 impl OverlayApp {
@@ -141,6 +148,7 @@ impl OverlayApp {
             last_click_through: !overlay.click_through,
             last_overlay_visible: !overlay.overlay_visible,
             last_topmost_assert: Instant::now(),
+            last_monitor_bounds: None,
             resize_highlight_until: None,
             last_overlay_unlocked: overlay.overlay_unlocked,
             // Always center once at startup, regardless of persisted position.
@@ -148,6 +156,8 @@ impl OverlayApp {
             control_just_opened: false,
             #[cfg(windows)]
             hwnd: None,
+            #[cfg(windows)]
+            control_hwnd: None,
         };
 
         configure_fonts(&cc.egui_ctx);
@@ -201,7 +211,9 @@ impl OverlayApp {
             // flag keeps the builder consistent with that state.
             .with_visible(visible)
             .with_resizable(true)
-            .with_taskbar(true);
+            // Hidden to the tray: the Settings window must never occupy a
+            // taskbar button or an Alt+Tab slot (see `set_control_window_style`).
+            .with_taskbar(false);
         // Center on the primary monitor once at startup, then let the window
         // manager remember where the user moves it on subsequent re-opens.
         if !self.control_position_initialized {
@@ -354,6 +366,33 @@ impl OverlayApp {
                     self.overlay_view.clear();
                     ctx.request_repaint();
                 }
+                crate::model::TrayAction::ToggleConnection => {
+                    // Dynamic tray item: disconnect when a session is live,
+                    // otherwise validate and connect the remembered channel.
+                    let (connected, connecting, active_channel) = {
+                        let state = self.handle.state();
+                        (
+                            state.connection.connected,
+                            state.connection.connecting,
+                            state.connection.channel.clone(),
+                        )
+                    };
+                    if connected || connecting {
+                        self.handle.send_command(ControlCommand::Disconnect);
+                        self.control
+                            .set_notice(tr(self.language(), "log_disconnect_request"));
+                    } else {
+                        let channel = tray_target_channel(self, active_channel.as_deref());
+                        if channel.is_empty() {
+                            self.control
+                                .set_error(tr(self.language(), "err_empty"));
+                        } else {
+                            self.control.channel = channel;
+                            self.control.begin_connect(&self.handle, self.language());
+                        }
+                    }
+                    ctx.request_repaint();
+                }
                 crate::model::TrayAction::Quit => {
                     crate::log::log(
                         &self.handle.logs,
@@ -363,6 +402,135 @@ impl OverlayApp {
                     self.handle.request_shutdown();
                 }
             }
+        }
+    }
+
+    /// Current UI language from the shared state (never a stale startup copy).
+    fn language(&self) -> Lang {
+        let state = self.handle.state();
+        Lang::from_str(&state.app.language)
+    }
+
+    /// Re-apply the Win32 ex-styles that keep the overlay out of the taskbar and
+    /// out of Alt+Tab (`WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`).
+    #[cfg(windows)]
+    fn enforce_overlay_styles(&mut self) {
+        if let Some(hwnd) = self.hwnd {
+            if crate::win32::is_window(hwnd) {
+                apply_overlay_ex_styles(hwnd);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn enforce_overlay_styles(&mut self) {}
+
+    /// Resolve (once) and restyle the Settings viewport HWND so it never shows
+    /// up in the taskbar or Alt+Tab.
+    #[cfg(windows)]
+    fn sync_control_window_style(&mut self) {
+        let overlay_hwnd = self.hwnd.unwrap_or(0);
+        let valid = self
+            .control_hwnd
+            .is_some_and(|hwnd| crate::win32::is_window(hwnd));
+        if !valid {
+            self.control_hwnd = crate::win32::find_process_window(overlay_hwnd);
+        }
+        if let Some(hwnd) = self.control_hwnd {
+            set_control_window_style(hwnd);
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn sync_control_window_style(&mut self) {}
+
+    /// Detect a display/resolution change of the target monitor and re-fit the
+    /// overlay, so switching the game to another resolution never leaves the
+    /// chat column clipped or floating in the wrong place.
+    ///
+    /// The monitor cache is re-enumerated first (it is cached otherwise), then
+    /// compared with the last known bounds: a mismatch means the game changed
+    /// resolution, the display was unplugged, or the target monitor moved.
+    fn track_target_monitor(&mut self, ctx: &Context) {
+        let (monitor_index, overlay_unlocked) = {
+            let state = self.handle.state();
+            (state.overlay.monitor_index, state.overlay.overlay_unlocked)
+        };
+        let _ = crate::win32::refresh_monitors();
+        let Some(bounds) = crate::win32::monitor_bounds(monitor_index) else {
+            return;
+        };
+        let current = (monitor_index, bounds);
+        let previous = self.last_monitor_bounds.replace(current);
+        let Some(previous) = previous else {
+            // First observation: adopt the current layout and apply the
+            // resolution factor once, so 4K/720p displays are right immediately.
+            self.apply_resolution_scale(ctx, monitor_index, bounds);
+            return;
+        };
+        if previous == current {
+            return;
+        }
+        self.apply_resolution_scale(ctx, monitor_index, bounds);
+        // Re-fit the saved height into the new work area, keeping the user's
+        // side, width and scale preferences intact.
+        let config = {
+            let mut state = self.handle.state();
+            let (_, top, _, bottom) = bounds;
+            let max_height = (bottom - top).max(crate::config::MIN_OVERLAY_HEIGHT);
+            let height = state.overlay.height.min(max_height);
+            if height != state.overlay.height {
+                state.overlay.height = height;
+            }
+            state.overlay.clone()
+        };
+        if !overlay_unlocked {
+            self.control.draft.overlay = config.clone();
+            apply_overlay_geometry_now(ctx, &config);
+            self.last_geometry = None;
+        }
+        write_log(
+            &self.handle.logs,
+            Level::Info,
+            format!(
+                "display change detected on monitor {}: {}x{}",
+                monitor_index,
+                bounds.2 - bounds.0,
+                bounds.3 - bounds.1
+            ),
+        );
+        ctx.request_repaint_of(ViewportId::ROOT);
+        ctx.request_repaint_of(control_viewport());
+        ctx.request_repaint();
+    }
+
+    /// Store the automatic resolution factor derived from the target monitor
+    /// height (1080p = 1.0). It is kept separate from the user `ui_scale`, so
+    /// repeated display changes never compound the factor.
+    fn apply_resolution_scale(
+        &mut self,
+        ctx: &Context,
+        monitor_index: usize,
+        bounds: (i32, i32, i32, i32),
+    ) {
+        let monitor_height = crate::win32::monitor_height(monitor_index)
+            .unwrap_or_else(|| (bounds.3 - bounds.1).max(1));
+        let resolution_scale = (monitor_height as f32 / 1080.0).clamp(0.6, 2.0);
+        let changed = {
+            let mut state = self.handle.state();
+            if (state.overlay.resolution_scale - resolution_scale).abs() > 0.001 {
+                state.overlay.resolution_scale = resolution_scale;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.control.draft.overlay.resolution_scale = resolution_scale;
+            // Recompute the window size for the new effective scale.
+            self.last_geometry = None;
+            ctx.request_repaint_of(ViewportId::ROOT);
+            ctx.request_repaint();
         }
     }
 
@@ -454,14 +622,34 @@ impl OverlayApp {
             self.last_overlay_unlocked = overlay_unlocked;
         }
 
-        // Gently re-assert topmost every 2s so stubborn games cannot cover us.
-        // Uses only SetWindowPos (no hooks / OpenProcess): anti-cheat safe.
-        #[cfg(windows)]
-        if let Some(hwnd) = self.hwnd {
-            if overlay_visible && self.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
-                self.last_topmost_assert = Instant::now();
-                assert_topmost(hwnd);
+        // Detect game resolution / monitor layout changes on the same 2s tick as
+        // the topmost re-assert, so the overlay always fits the current display
+        // without polling the monitor cache every frame.
+        if self.last_topmost_assert.elapsed() >= Duration::from_secs(2) {
+            self.last_topmost_assert = Instant::now();
+            self.track_target_monitor(ctx);
+
+            // Gently re-assert topmost every 2s so stubborn games cannot cover us.
+            // Uses only SetWindowPos (no hooks / OpenProcess): anti-cheat safe.
+            #[cfg(windows)]
+            if let Some(hwnd) = self.hwnd {
+                if overlay_visible {
+                    // Games may re-add WS_EX_APPWINDOW while changing resolution:
+                    // re-assert the tool-window styles together with topmost.
+                    self.enforce_overlay_styles();
+                    assert_topmost(hwnd);
+                }
             }
+            #[cfg(not(windows))]
+            let _ = overlay_visible;
+        } else if overlay_visible {
+            // Keep the display/topmost tick alive while the overlay idle-sleeps.
+            // When the overlay is hidden there is nothing to keep topmost or
+            // re-fit, so the app may sleep indefinitely again.
+            let remaining = Duration::from_secs(2)
+                .saturating_sub(self.last_topmost_assert.elapsed())
+                .max(Duration::from_millis(50));
+            ctx.request_repaint_after(remaining);
         }
     }
 
@@ -506,7 +694,7 @@ impl OverlayApp {
             OverlaySide::Left
         };
 
-        let (changed, font_factor) = {
+        let (changed, font_factor, resolution_scale) = {
             let mut state = self.handle.state();
             let o = &mut state.overlay;
             let mut changed = false;
@@ -535,14 +723,22 @@ impl OverlayApp {
                 changed = true;
             }
             let font_factor = (o.font_size.clamp(6, 72) as f32 / 14.0).max(0.1);
+            // `compact_overlay_geometry` sizes the column from the combined
+            // scale (font * ui_scale * resolution_scale), so both factors must
+            // be divided out to recover the user-controlled `ui_scale`.
+            let resolution_scale = if o.resolution_scale.is_finite() && o.resolution_scale > 0.0 {
+                o.resolution_scale.clamp(0.6, 2.0)
+            } else {
+                1.0
+            };
             let target_scale = (w as f32
-                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor))
+                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor * resolution_scale))
                 .clamp(0.75, 1.5);
             if (o.ui_scale - target_scale).abs() > 0.002 {
                 o.ui_scale = target_scale;
                 changed = true;
             }
-            (changed, font_factor)
+            (changed, font_factor, resolution_scale)
         };
         if changed {
             let draft = &mut self.control.draft.overlay;
@@ -553,7 +749,7 @@ impl OverlayApp {
             draft.width = w;
             draft.height = h;
             draft.ui_scale = (w as f32
-                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor))
+                / (crate::overlay::OVERLAY_MIN_VIEWPORT_WIDTH * font_factor * resolution_scale))
                 .clamp(0.75, 1.5);
             // Keep autosave signature stale so the new geometry is persisted.
             ctx.request_repaint_of(control_viewport());
@@ -764,6 +960,9 @@ impl eframe::App for OverlayApp {
                     }
                 }
             });
+            // Keep the Settings window out of the taskbar and out of Alt+Tab
+            // (its HWND is resolved once and cached).
+            self.sync_control_window_style();
         }
 
         if self.control.take_geometry_slider_changed() {
@@ -887,6 +1086,31 @@ impl ControlUi {
 
     fn take_geometry_slider_changed(&mut self) -> bool {
         std::mem::take(&mut self.geometry_slider_changed)
+    }
+
+    /// Validate the current `channel` field and start the background Twitch
+    /// existence probe. Shared by the Connection tab and the tray menu.
+    pub(crate) fn begin_connect(&mut self, handle: &AppHandle, language: Lang) {
+        self.channel = self.channel.trim().to_owned();
+        match crate::sanitize::validate_channel(&self.channel) {
+            Ok(_) => {
+                // Keep the typed casing for the UI/error text; the lookup and
+                // the IRC join normalise it to lowercase themselves.
+                let typed = self.channel.clone();
+                write_log(
+                    &handle.logs,
+                    Level::Info,
+                    format!("validating channel: #{}", typed.to_lowercase()),
+                );
+                self.channel_check = ChannelCheck::Checking {
+                    channel: typed.clone(),
+                    since: Instant::now(),
+                };
+                self.set_notice(tr(language, "connect_checking"));
+                handle.send_command(ControlCommand::CheckChannel { channel: typed });
+            }
+            Err(error) => self.set_error(tr(language, error)),
+        }
     }
 
     fn trigger_update_check(&mut self, handle: &AppHandle) {
@@ -1014,6 +1238,11 @@ impl ControlUi {
             .trim_start_matches('#')
             .to_lowercase();
         self.draft.app.last_channel = channel.clone();
+        if let Ok(mut state) = handle.state.lock() {
+            // Mirror immediately: the tray thread reads this for its dynamic
+            // connect item, and the Settings draft is not flushed yet.
+            state.app.last_channel = channel.clone();
+        }
         write_log(
             &handle.logs,
             Level::Info,
@@ -1051,6 +1280,12 @@ impl ControlUi {
             state.overlay = self.draft.overlay.clone();
             state.app = self.draft.app.clone();
             state.filters = self.draft.filters.clone();
+            // Mirror the channel field so the tray thread can label its dynamic
+            // connect/disconnect item without touching the UI-owned draft.
+            let typed = self.channel.trim().trim_start_matches('#').to_owned();
+            if state.tray_channel != typed {
+                state.tray_channel = typed;
+            }
         }
         self.maybe_auto_save(handle);
 
@@ -1554,19 +1789,25 @@ fn configure_overlay_hwnd(hwnd: isize, opacity: f32, click_through: bool) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
     unsafe {
         let handle = hwnd as HWND;
         let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
-        let mut style = previous | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        // WS_EX_TOOLWINDOW hides the overlay from the taskbar AND from Alt+Tab;
+        // WS_EX_APPWINDOW must be cleared, otherwise it forces a taskbar button
+        // and wins over the tool-window style.
+        let mut style = (previous | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
+            & !WS_EX_APPWINDOW;
         if click_through {
-            style |= windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+            style |= WS_EX_TRANSPARENT;
         } else {
-            style &= !windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT;
+            style &= !WS_EX_TRANSPARENT;
         }
         SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
+        // SWP_FRAMECHANGED makes the shell re-evaluate the window (taskbar /
+        // Alt+Tab list) immediately after the ex-style change.
         SetWindowPos(
             handle,
             HWND_TOPMOST,
@@ -1574,28 +1815,73 @@ fn configure_overlay_hwnd(hwnd: isize, opacity: f32, click_through: bool) {
             0,
             0,
             0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
         );
         set_window_alpha(hwnd, opacity);
     }
 }
 
 #[cfg(windows)]
-fn set_click_through(hwnd: isize, enabled: bool) {
+fn apply_overlay_ex_styles(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     unsafe {
         let handle = hwnd as HWND;
         let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        let style = (previous | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if style == previous {
+            return;
+        }
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
+        SetWindowPos(
+            handle,
+            0 as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_overlay_ex_styles(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn set_click_through(hwnd: isize, enabled: bool) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    };
+    unsafe {
+        let handle = hwnd as HWND;
+        let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        // Re-assert the tool-window/no-activate styles on every passthrough
+        // toggle so the overlay never regains a taskbar/Alt+Tab entry.
+        let base = (previous | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
         let next = if enabled {
-            previous | WS_EX_TRANSPARENT
+            base | WS_EX_TRANSPARENT
         } else {
-            previous & !WS_EX_TRANSPARENT
+            base & !WS_EX_TRANSPARENT
         };
         if next != previous {
             SetWindowLongPtrW(handle, GWL_EXSTYLE, next as isize);
+            SetWindowPos(
+                handle,
+                0 as HWND,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
         }
     }
 }
@@ -1608,18 +1894,24 @@ fn set_click_through(_hwnd: isize, _enabled: bool) {}
 fn assert_topmost(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_APPWINDOW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
     unsafe {
-        SetWindowPos(
-            hwnd as HWND,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        let handle = hwnd as HWND;
+        // Re-assert the taskbar/Alt+Tab hiding styles as well: some games reset
+        // window styles while switching resolution or focus mode.
+        let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        let style = (previous | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        if style != previous {
+            SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
+            // Only force a frame recalculation when the styles really changed,
+            // so the steady-state 2s tick never flickers the layered window.
+            flags |= SWP_FRAMECHANGED;
+        }
+        SetWindowPos(handle, HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 }
 
@@ -1638,3 +1930,62 @@ fn set_window_alpha(hwnd: isize, opacity: f32) {
 
 #[cfg(not(windows))]
 fn set_window_alpha(_hwnd: isize, _opacity: f32) {}
+
+/// Hide the Settings window from the taskbar and from Alt+Tab.
+///
+/// The window stays a normal, focusable top-level window (it must accept typing
+/// and be restored from the tray), so only the shell-visible styles are touched:
+/// `WS_EX_APPWINDOW` is removed and `WS_EX_TOOLWINDOW` is added. It is applied
+/// both while hidden and while shown, so re-opening never re-adds a taskbar tab.
+#[cfg(windows)]
+fn set_control_window_style(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WS_EX_APPWINDOW,
+        WS_EX_TOOLWINDOW,
+    };
+    unsafe {
+        let handle = hwnd as HWND;
+        let previous = GetWindowLongPtrW(handle, GWL_EXSTYLE) as u32;
+        let style = (previous | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if style == previous {
+            return;
+        }
+        SetWindowLongPtrW(handle, GWL_EXSTYLE, style as isize);
+        SetWindowPos(
+            handle,
+            0 as HWND,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_control_window_style(_hwnd: isize) {}
+
+/// Channel the tray connect action should use: the live/remembered channel,
+/// then the channel currently typed in the Settings panel.
+fn tray_target_channel(app: &OverlayApp, active_channel: Option<&str>) -> String {
+    let (remembered, typed) = {
+        let state = app.handle.state();
+        (state.app.last_channel.clone(), state.tray_channel.clone())
+    };
+    let candidates = [
+        active_channel.unwrap_or(""),
+        typed.as_str(),
+        remembered.as_str(),
+        app.control.channel.as_str(),
+    ];
+    for candidate in candidates {
+        let trimmed = candidate.trim().trim_start_matches('#');
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    String::new()
+}
