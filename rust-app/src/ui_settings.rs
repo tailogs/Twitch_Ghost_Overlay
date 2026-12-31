@@ -402,6 +402,14 @@ impl ControlUi {
             Some(tip(language, "tip_twitch_builtin_gifs")),
             theme,
         );
+        // Colorful inline Unicode emojis (Twemoji PNGs) vs. plain text glyphs.
+        let _ = settings_checkbox_tip(
+            ui,
+            &mut self.draft.overlay.graphical_emojis,
+            tr(language, "graphical_emojis"),
+            Some(tip(language, "tip_graphical_emojis")),
+            theme,
+        );
         let _ = settings_checkbox_tip(
             ui,
             &mut self.draft.overlay.card_side_gradient,

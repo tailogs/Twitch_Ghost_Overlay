@@ -892,6 +892,7 @@ impl eframe::App for OverlayApp {
                             language,
                             animation_mode,
                             self.resize_highlight_until,
+                            &self.handle,
                         );
                     });
             }
@@ -1539,13 +1540,13 @@ pub(crate) fn config_signature(draft: &Draft) -> String {
     let mut parts = Vec::new();
     let o = &draft.overlay;
     parts.push(format!(
-        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}:{}:{}",
+        "o:{}:{}:{}:{}:{:.4}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{:.3}:{:?}:{}:{}:{}:{}:{}:{}:{}",
         o.x, o.y, o.width, o.height, o.opacity, o.font_size, norm(&o.font_family),
         norm(&o.text_color), o.max_messages, norm(&o.bg_color), o.bg_enabled,
         norm(&o.translation_color), o.emote_size, o.show_timestamps, o.animate_emotes,
         o.fps_30, o.high_quality_emotes, o.ui_scale, o.overlay_side,
         o.viewer_media_enabled, o.card_side_gradient, o.twitch_builtin_gifs,
-        o.safe_emote_fallback, o.monitor_index, o.overlay_unlocked
+        o.safe_emote_fallback, o.monitor_index, o.overlay_unlocked, o.graphical_emojis
     ));
     let a = &draft.app;
     parts.push(format!("a:{}:{}:{}:{}:{}:{}:{}:{:?}:{}", norm(&a.last_channel), norm(&a.language), a.show_events, a.auto_translate, a.censor_enabled, a.control_position_set, a.dark_theme, a.animation_mode, norm(&a.theme_name)));

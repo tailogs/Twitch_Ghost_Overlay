@@ -2,7 +2,7 @@
 
 A transparent Twitch chat overlay for Windows. Chat floats over your game, and your mouse clicks go straight through it.
 
-Current version: **v2.3.4** — native Rust, portable `.exe`, no installer.
+Current version: **v2.3.5** — native Rust, portable `.exe`, no installer.
 
 [English](#english) · [Русский](#русский)
 
@@ -95,7 +95,7 @@ MIT
 
 Twitch Ghost Overlay — прозрачный оверлей Twitch-чата для Windows: чат висит поверх игры, а клики мыши проходят сквозь него в игру.
 
-Версия **v2.3.4**. Нативное приложение на Rust: portable `.exe`, около **6 МБ**, без браузерных движков. В простое почти не ест CPU/GPU.
+Версия **v2.3.5**. Нативное приложение на Rust: portable `.exe`, около **6 МБ**, без браузерных движков. В простое почти не ест CPU/GPU.
 
 - **Анонимный IRC без токенов.** Вводите имя канала — подключение к публичному Twitch IRC. Без логина, OAuth и API-ключей.
 - **Смайлы и стикеры 7TV, BTTV, FFZ.** Анимированные эмодзи и стикеры канала прямо в карточках сообщений.

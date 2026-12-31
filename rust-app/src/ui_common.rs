@@ -251,8 +251,9 @@ pub(crate) fn store_hover(ui: &Ui, id: egui::Id, response: &egui::Response) {
 /// concrete examples and its visible effect on the overlay.
 ///
 /// The hover timer is keyed by the tooltip *content* rather than by the widget,
-/// so a label and its `(?)` badge share one state: moving the pointer 1 px
-/// between them never restarts the delay (the card simply stays open).
+/// so every control that describes the same setting shares one state: moving
+/// the pointer from the label onto its control never restarts the delay (the
+/// card simply stays open).
 pub fn rich_tooltip(response: &egui::Response, title: &str, description: &str) {
     const TOOLTIP_DELAY: f32 = 0.15;
     const TOOLTIP_FADE: f32 = 0.10;
@@ -435,19 +436,13 @@ pub(crate) fn settings_row_tooltip<R>(
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.set_max_width(left_w);
-                        let label_w = if tooltip.is_some() {
-                            (left_w - 22.0).max(40.0)
-                        } else {
-                            left_w
-                        };
                         let label_resp = ui.add_sized(
-                            egui::vec2(label_w, 20.0),
+                            egui::vec2(left_w, 20.0),
                             egui::Label::new(RichText::new(label).size(12.5).color(theme.text))
                                 .truncate(),
                         );
                         if let Some((title, description)) = tooltip {
                             rich_tooltip(&label_resp, title, description);
-                            tooltip_badge(ui, title, description, theme);
                         }
                     });
                 },
@@ -544,21 +539,6 @@ pub(crate) fn choice_pair(
     (left_clicked, right_clicked)
 }
 
-/// Subtle muted `(?)` badge drawn next to labels that carry a rich tooltip.
-/// The badge is hoverable itself and shows the same tooltip card.
-pub(crate) fn tooltip_badge(
-    ui: &mut Ui,
-    title: &str,
-    description: &str,
-    theme: ThemePalette,
-) -> egui::Response {
-    let response = ui
-        .add(egui::Label::new(RichText::new("(?)").size(10.5).color(theme.muted)).selectable(false))
-        .on_hover_cursor(CursorIcon::Help);
-    rich_tooltip(&response, title, description);
-    response
-}
-
 /// Checkbox row with an optional delayed rich tooltip on its label.
 pub(crate) fn settings_checkbox_tip(
     ui: &mut Ui,
@@ -573,7 +553,6 @@ pub(crate) fn settings_checkbox_tip(
         let response = ui.checkbox(value, RichText::new(label).size(12.5).color(theme.text));
         if let Some((title, description)) = tooltip {
             rich_tooltip(&response, title, description);
-            tooltip_badge(ui, title, description, theme);
         }
         changed = response.changed();
     });

@@ -73,11 +73,201 @@ pub fn is_invisible_tag_char(c: char) -> bool {
 
 /// Sanitise a plain-text segment between emote tokens without trimming visible
 /// characters, so adjacent emote ranges stay aligned with the resulting text.
+///
+/// Every character belonging to a graphical Unicode emoji cluster (variation
+/// selectors, skin-tone modifiers, keycap marks, regional-indicator flags and
+/// `U+200D` joiners) is kept, otherwise `\u{2764}\u{FE0F}` would lose its VS16
+/// and compound sequences such as family emojis would be torn apart before they
+/// reach the Twemoji lookup, so neither the image nor the plain-text fallback
+/// could match Twitch. A `U+200D` that is *not* part of such a cluster is still
+/// stripped as an invisible tag character.
 pub fn sanitize_plain_segment(text: &str) -> String {
-    let cleaned: String = text.chars().filter(|c| !is_forbidden_char(*c)).collect();
+    let chars: Vec<char> = text.chars().collect();
+    let mut keep = vec![false; chars.len()];
+    let mut index = 0usize;
+    while index < chars.len() {
+        match emoji_cluster_at(&chars, index) {
+            Some((_, end)) => {
+                for slot in keep.iter_mut().take(end).skip(index) {
+                    *slot = true;
+                }
+                index = end;
+            }
+            None => index += 1,
+        }
+    }
+    let cleaned: String = chars
+        .iter()
+        .enumerate()
+        .filter(|(slot, c)| keep[*slot] || !is_forbidden_char(**c))
+        .map(|(_, c)| *c)
+        .collect();
     let masked = mask_links(&cleaned);
     let collapsed = collapse_repeats(&masked);
     truncate_words(&collapsed)
+}
+
+/// True for a Unicode scalar that can start a graphical emoji cluster.
+fn is_emoji_base(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp,
+        0x00A9 | 0x00AE | 0x203C | 0x2049 | 0x2122 | 0x2139 |
+        0x2194..=0x2199 | 0x21A9..=0x21AA | 0x231A..=0x231B | 0x2328 |
+        0x23CF | 0x23E9..=0x23F3 | 0x23F8..=0x23FA |
+        0x24C2 | 0x25AA..=0x25AB | 0x25B6 | 0x25C0 | 0x25FB..=0x25FE |
+        0x2600..=0x2604 | 0x260E | 0x2611 | 0x2614..=0x2615 |
+        0x2618 | 0x261D | 0x2620 | 0x2622..=0x2623 | 0x2626 |
+        0x262A | 0x262E..=0x262F | 0x2638..=0x263A | 0x2640 | 0x2642 |
+        0x2648..=0x2653 | 0x265F..=0x2660 | 0x2663 | 0x2665..=0x2666 |
+        0x2668 | 0x267B | 0x267E..=0x267F | 0x2692..=0x2697 |
+        0x2699 | 0x269B..=0x269C | 0x26A0..=0x26A1 | 0x26A7 |
+        0x26AA..=0x26AB | 0x26B0..=0x26B1 | 0x26BD..=0x26BE |
+        0x26C4..=0x26C5 | 0x26C8 | 0x26CE..=0x26CF | 0x26D1 |
+        0x26D3..=0x26D4 | 0x26E9..=0x26EA | 0x26F0..=0x26F5 |
+        0x26F7..=0x26FA | 0x26FD | 0x2702 | 0x2705 | 0x2708..=0x270D |
+        0x270F | 0x2712 | 0x2714 | 0x2716 | 0x271D | 0x2721 |
+        0x2728 | 0x2733..=0x2734 | 0x2744 | 0x2747 | 0x274C | 0x274E |
+        0x2753..=0x2755 | 0x2757 | 0x2763..=0x2764 | 0x2795..=0x2797 |
+        0x27A1 | 0x27B0 | 0x27BF | 0x2934..=0x2935 | 0x2B05..=0x2B07 |
+        0x2B1B..=0x2B1C | 0x2B50 | 0x2B55 | 0x3030 | 0x303D | 0x3297 | 0x3299 |
+        0x1F000..=0x1F0FF | 0x1F100..=0x1F1AD | 0x1F1E6..=0x1F1FF |
+        0x1F200..=0x1F2FF | 0x1F300..=0x1F5FF | 0x1F600..=0x1F64F |
+        0x1F650..=0x1F67F | 0x1F680..=0x1F6FF | 0x1F700..=0x1F77F |
+        0x1F780..=0x1F7FF | 0x1F800..=0x1F8FF | 0x1F900..=0x1F9FF |
+        0x1FA00..=0x1FAFF | 0x1FC00..=0x1FFFD
+    )
+}
+
+/// Characters that only ever belong to an emoji cluster, never to plain words.
+fn is_emoji_cluster_extender(c: char) -> bool {
+    matches!(c as u32, 0xFE0E | 0xFE0F | 0x1F3FB..=0x1F3FF | 0x20E3)
+}
+
+/// Twemoji asset name for a codepoint sequence: lowercase hex joined by `-`.
+///
+/// Twemoji pads short codepoints to four hex digits (`00a9`, `0031-20e3`), so
+/// `{:04x}` reproduces every published asset name exactly.
+///
+/// Twemoji also strips a *standalone* `fe0f` (it is implied by the base glyph)
+/// but keeps it inside ZWJ sequences, e.g. `\u{2764}\u{FE0F}` -> `2764` while
+/// `\u{1F469}\u{200D}\u{2764}\u{FE0F}\u{200D}\u{1F469}` ->
+/// `1f469-200d-2764-fe0f-200d-1f469`.
+fn twemoji_name(codepoints: &[u32]) -> String {
+    let has_joiner = codepoints.contains(&0x200D);
+    let mut name = String::with_capacity(codepoints.len() * 5);
+    for cp in codepoints {
+        if *cp == 0xFE0F && !has_joiner {
+            continue;
+        }
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&format!("{:04x}", cp));
+    }
+    name
+}
+
+/// Match one complete graphical emoji cluster starting at `start`.
+///
+/// Returns the Twemoji asset name and the index just past the cluster, so
+/// callers can emit one inline image token per emoji exactly like Twitch web
+/// chat does. Handles variation selectors, skin tones, keycaps, regional
+/// indicator flags and ZWJ sequences.
+fn emoji_cluster_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let first = *chars.get(start)?;
+    let first_cp = first as u32;
+    // Keycap sequence: `<digit|#|*>` + U+20E3.
+    if (first.is_ascii_digit() || first == '#' || first == '*')
+        && chars.get(start + 1) == Some(&'\u{20E3}')
+    {
+        return Some((twemoji_name(&[first_cp, 0x20E3]), start + 2));
+    }
+    if !is_emoji_base(first) {
+        return None;
+    }
+    // A bare variation selector or skin-tone modifier never starts a cluster:
+    // it belongs to the preceding character and must stay plain text.
+    if is_emoji_cluster_extender(first) {
+        return None;
+    }
+    let mut end = start + 1;
+    // Variation selector + skin-tone modifier, in either order.
+    while let Some(next) = chars.get(end) {
+        if is_emoji_cluster_extender(*next) && *next != '\u{20E3}' {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    // A pair of regional indicators is a single flag emoji.
+    if (0x1F1E6..=0x1F1FF).contains(&first_cp)
+        && chars
+            .get(end)
+            .is_some_and(|next| (0x1F1E6..=0x1F1FF).contains(&(*next as u32)))
+    {
+        end += 1;
+    }
+    // Zero-width-joiner sequences (families, professions, hearts, flags...).
+    loop {
+        if chars.get(end) != Some(&'\u{200D}') {
+            break;
+        }
+        let Some(next) = chars.get(end + 1) else { break };
+        if !is_emoji_base(*next) {
+            break;
+        }
+        end += 2;
+        while let Some(after) = chars.get(end) {
+            if is_emoji_cluster_extender(*after) && *after != '\u{20E3}' {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let codepoints: Vec<u32> = chars[start..end].iter().map(|c| *c as u32).collect();
+    let name = twemoji_name(&codepoints);
+    if name.is_empty() {
+        None
+    } else {
+        Some((name, end))
+    }
+}
+
+/// Split visible chat text into plain text plus inline Unicode emoji tokens.
+///
+/// Every detected cluster becomes a synthetic emote id (`twemoji:<name>`) whose
+/// `(start, end)` char range covers the exact original characters, so the
+/// overlay can draw a colorful Twemoji image and still fall back to the very
+/// same glyphs while the PNG is loading or when it is unavailable.
+pub fn parse_unicode_emojis(text: &str) -> (String, Vec<(usize, usize, String)>) {
+    const MAX_EMOJI_TOKENS: usize = 64;
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut out_chars = 0usize;
+    let mut tokens: Vec<(usize, usize, String)> = Vec::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if tokens.len() < MAX_EMOJI_TOKENS {
+            if let Some((name, end)) = emoji_cluster_at(&chars, index) {
+                let start = out_chars;
+                for c in &chars[index..end] {
+                    out.push(*c);
+                    out_chars += 1;
+                }
+                tokens.push((start, out_chars, format!("twemoji:{}", name)));
+                index = end;
+                continue;
+            }
+        }
+        out.push(chars[index]);
+        out_chars += 1;
+        index += 1;
+    }
+    (out, tokens)
 }
 
 pub fn sanitize_username(username: &str) -> String {

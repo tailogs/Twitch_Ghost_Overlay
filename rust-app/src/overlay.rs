@@ -322,6 +322,12 @@ pub struct OverlayView {
     clip_thumbnails: HashMap<String, TextureHandle>,
     /// Cache for viewer media (GIF/WebP) keyed by URL.
     media_cache: HashMap<String, EmoteAnim>,
+    /// Decoded colorful Twemoji PNGs keyed by their `twemoji:<name>` id. Kept
+    /// separate from `emotes` so many tiny emoji images can never evict real
+    /// channel emotes; a missing entry falls back to the plain Unicode glyph.
+    emoji_cache: HashMap<String, TextureHandle>,
+    /// Ids already requested from the HTTP task (avoids duplicate downloads).
+    emoji_requested: std::collections::HashSet<String>,
     content_height: f32,
     /// Source of strictly monotonic ids for system entries.
     next_system_id: u64,
@@ -336,6 +342,8 @@ impl OverlayView {
             last_high_quality: None,
             clip_thumbnails: HashMap::new(),
             media_cache: HashMap::new(),
+            emoji_cache: HashMap::new(),
+            emoji_requested: std::collections::HashSet::new(),
             content_height: 0.0,
             next_system_id: 1,
         }
@@ -551,6 +559,25 @@ impl OverlayView {
                 });
             }
             UiEvent::Emote { id, bytes } => {
+                // Inline Unicode emojis (Twemoji PNGs) live in their own small
+                // texture cache so they never evict real channel emotes.
+                if id.starts_with("twemoji:") {
+                    if !self.emoji_cache.contains_key(&id) {
+                        if let Some(texture) = load_emoji_texture(ctx, &id, &bytes) {
+                            if self.emoji_cache.len() >= EMOTE_BYTES_LIMIT {
+                                if let Some(first) = self.emoji_cache.keys().next().cloned() {
+                                    self.emoji_cache.remove(&first);
+                                    // Allow the evicted emoji to be fetched again
+                                    // if it reappears on screen.
+                                    self.emoji_requested.remove(&first);
+                                }
+                            }
+                            self.emoji_cache.insert(id, texture);
+                            ctx.request_repaint();
+                        }
+                    }
+                    return;
+                }
                 let high_quality = self.last_high_quality.unwrap_or(false);
                 if !self.emotes.contains_key(&id) {
                     if let Some(anim) =
@@ -708,6 +735,7 @@ impl OverlayView {
         language: Lang,
         mode: AnimationMode,
         resize_highlight_until: Option<Instant>,
+        handle: &crate::model::AppHandle,
     ) {
         let ctx = ui.ctx().clone();
         let palette = OverlayPalette::from_theme(theme);
@@ -780,6 +808,9 @@ impl OverlayView {
 
         self.begin_exit_for_overflow(content_rect.height(), mode);
         self.entries.retain(|entry| !entry.is_expired(mode));
+
+        // Fetch any inline Unicode emoji PNG that is visible but not cached yet.
+        self.request_missing_emojis(handle, config.graphical_emojis);
 
         // Restore persisted clip thumbnails that are not yet in GPU memory.
         for entry in &self.entries {
@@ -1642,22 +1673,60 @@ impl OverlayView {
         color: Color32,
         ui_scale: f32,
     ) {
+        // Fast path: nothing to tokenize at all.
         if message.emotes.is_empty() {
             ui.label(RichText::new(message.text.clone()).font(font).color(color));
             return;
         }
+        // Emoji image tokens must disappear the moment the user unchecks
+        // "graphical emojis": the stored ranges keep pointing at the original
+        // characters, so we simply skip them and draw plain text instead.
+        let graphical = config.graphical_emojis;
         let chars: Vec<char> = message.text.chars().collect();
         let mut cursor = 0usize;
         let size = (config.emote_size.clamp(14, 48) as f32 * ui_scale).round();
+        let mut plain = String::new();
+        // Emit the buffered plain text as a single label to keep wrapping sane.
+        let flush = |ui: &mut Ui, plain: &mut String, font: &FontId, color: Color32| {
+            if !plain.is_empty() {
+                ui.label(RichText::new(std::mem::take(plain)).font(font.clone()).color(color));
+            }
+        };
         for (start, end, id) in &message.emotes {
             if *start < cursor || *end > chars.len() || *end <= *start {
                 continue;
             }
+            let is_emoji = id.starts_with("twemoji:");
+            if is_emoji && !graphical {
+                continue;
+            }
             if *start > cursor {
-                let fragment: String = chars[cursor..*start].iter().collect();
-                if !fragment.is_empty() {
-                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
+                plain.extend(chars[cursor..*start].iter());
+            }
+            let fragment: String = chars[*start..*end].iter().collect();
+            if is_emoji {
+                // While the PNG is still downloading (or if the CDN returned a
+                // 404 / a broken image) draw the original Unicode glyph so the
+                // message never loses content.
+                let texture = self.emoji_cache.get(id).filter(|tex| {
+                    let s = tex.size_vec2();
+                    s.x > 0.0 && s.y > 0.0
+                });
+                match texture {
+                    Some(texture) => {
+                        flush(ui, &mut plain, &font, color);
+                        let image = Image::new(SizedTexture::from_handle(texture))
+                            .fit_to_exact_size(egui::Vec2::splat(size));
+                        ui.add(image);
+                    }
+                    None => {
+                        if !fragment.is_empty() {
+                            plain.push_str(&fragment);
+                        }
+                    }
                 }
+                cursor = *end;
+                continue;
             }
             // Safe fallback: a missing, failed-to-decode or blank/zero-sized
             // emote renders the original plain-text word, never dashes or an
@@ -1674,23 +1743,48 @@ impl OverlayView {
                     s.x > 0.0 && s.y > 0.0
                 });
             if let Some(texture) = texture {
+                flush(ui, &mut plain, &font, color);
                 let image = Image::new(SizedTexture::from_handle(texture))
                     .fit_to_exact_size(egui::Vec2::splat(size));
                 ui.add(image);
-            } else {
-                let fragment: String = chars[*start..*end].iter().collect();
-                if !fragment.is_empty() {
-                    ui.label(RichText::new(fragment).font(font.clone()).color(color));
-                }
+            } else if !fragment.is_empty() {
+                plain.push_str(&fragment);
             }
             cursor = *end;
         }
         if cursor < chars.len() {
-            let fragment: String = chars[cursor..].iter().collect();
-            ui.label(RichText::new(fragment).font(font).color(color));
+            plain.extend(chars[cursor..].iter());
         }
+        flush(ui, &mut plain, &font, color);
     }
 
+    /// Kick off asynchronous Twemoji downloads for every inline emoji token in
+    /// the visible chat cards that is not cached yet. Called once per frame from
+    /// `ui`; the HTTP task answers with `UiEvent::Emote`.
+    fn request_missing_emojis(&mut self, handle: &crate::model::AppHandle, graphical: bool) {
+        // Nothing to fetch while the user prefers plain text font glyphs.
+        if !graphical {
+            return;
+        }
+        for entry in &self.entries {
+            let OverlayEntry::Chat { message, .. } = entry else { continue };
+            for (_, _, id) in &message.emotes {
+                if !id.starts_with("twemoji:")
+                    || self.emoji_cache.contains_key(id)
+                    || self.emoji_requested.contains(id)
+                {
+                    continue;
+                }
+                // Bound the in-flight bookkeeping: emoji ids are tiny and the
+                // texture cache evicts the oldest, so re-requests stay cheap.
+                if self.emoji_requested.len() >= 1024 {
+                    self.emoji_requested.clear();
+                }
+                self.emoji_requested.insert(id.clone());
+                handle.send_command(crate::model::ControlCommand::FetchEmote { id: id.clone() });
+            }
+        }
+    }
 }
 
 fn bold_font(size: f32) -> FontId {
@@ -1960,6 +2054,26 @@ fn load_media_anim(ctx: &Context, name: &str, bytes: &[u8]) -> Option<EmoteAnim>
     }
     let total_ms = frames.iter().map(|f| f.delay.as_millis() as u64).sum::<u64>().max(20);
     Some(EmoteAnim { frames, total: Duration::from_millis(total_ms) })
+}
+
+/// Decode one Twemoji PNG into a crisp texture. Emojis are drawn at emote size,
+/// so a 72x72 source is small enough to upload as-is.
+fn load_emoji_texture(ctx: &Context, id: &str, bytes: &[u8]) -> Option<TextureHandle> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > 256 || height > 256 {
+        return None;
+    }
+    let rgba = image.to_rgba8();
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+        [width as usize, height as usize],
+        rgba.as_raw(),
+    );
+    Some(ctx.load_texture(
+        format!("emoji_{}", id.replace(':', "_")),
+        color_image,
+        TextureOptions::LINEAR,
+    ))
 }
 
 /// Load a persisted clip thumbnail from the filesystem cache.

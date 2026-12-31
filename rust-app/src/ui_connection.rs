@@ -11,8 +11,6 @@ use crate::ui_common::{
 };
 use egui::{Color32, CursorIcon, RichText, Ui};
 
-/// Width of the single centered connect/disconnect toggle.
-const TOGGLE_WIDTH: f32 = 220.0;
 /// Height of the single centered connect/disconnect toggle.
 const TOGGLE_HEIGHT: f32 = 34.0;
 
@@ -140,15 +138,16 @@ impl ControlUi {
         let mut clear_overlay = false;
         let mut exit_clicked = false;
 
-        // Single centered boolean toggle: Connect / Checking... / Disconnect.
+        // Single full-width boolean toggle: Connect / Checking... / Disconnect.
         ui.vertical_centered(|ui| {
             if toggle_button(ui, theme, active, checking, language).clicked() {
                 toggle_clicked = true;
             }
         });
 
-        ui.add_space(8.0);
+        ui.add_space(6.0);
         ui.vertical_centered(|ui| {
+            let card_w = ui.available_width();
             let clear_resp = flat_button_sized(
                 ui,
                 "conn_clear_overlay",
@@ -156,7 +155,7 @@ impl ControlUi {
                     .size(12.0)
                     .color(theme.text),
                 theme,
-                egui::vec2(TOGGLE_WIDTH, 28.0),
+                egui::vec2(card_w, 28.0),
             );
             rich_tooltip(
                 &clear_resp,
@@ -173,7 +172,7 @@ impl ControlUi {
             .fill(Color32::TRANSPARENT)
             .stroke(egui::Stroke::new(1.0_f32, theme.card_border))
             .corner_radius(6.0)
-            .min_size(egui::vec2(TOGGLE_WIDTH, 28.0));
+            .min_size(egui::vec2(card_w, 28.0));
             if ui
                 .add(exit_btn)
                 .on_hover_cursor(CursorIcon::PointingHand)
@@ -202,33 +201,33 @@ impl ControlUi {
         // Compact note moved from Settings: anonymous IRC only receives text
         // Channel Points rewards; click-only rewards never reach IRC.
         ui.add_space(10.0);
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
                 RichText::new("\u{2139}")
-                    .size(12.5)
+                    .size(13.0)
                     .color(theme.link),
             );
             ui.label(
                 RichText::new(tr(language, "rewards_hint"))
-                    .size(11.5)
-                    .italics()
+                    .font(egui::FontId::proportional(12.5))
                     .color(theme.muted),
             );
         });
         // Compatibility note: a plain Win32 transparent overlay cannot draw over
         // legacy Exclusive Fullscreen surfaces without DLL injection.
+        ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
                 RichText::new("\u{2139}")
-                    .size(12.5)
+                    .size(13.0)
                     .color(theme.link),
             );
             ui.label(
                 RichText::new(tr(language, "borderless_hint"))
-                    .size(11.0)
-                    .italics()
+                    .font(egui::FontId::proportional(12.5))
                     .color(theme.muted),
             );
         });
@@ -270,7 +269,7 @@ fn toggle_button(
     checking: bool,
     language: Lang,
 ) -> egui::Response {
-    let size = egui::vec2(TOGGLE_WIDTH, TOGGLE_HEIGHT);
+    let size = egui::vec2(ui.available_width(), TOGGLE_HEIGHT);
     if checking {
         let button = egui::Button::new(
             RichText::new(tr(language, "connect_checking"))

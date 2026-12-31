@@ -9,7 +9,7 @@ use crate::log::{log as write_log, Level};
 use crate::model::AppHandle;
 use crate::ui_common::{
     chat_role_combo, elevated_card, emote_mode_combo, rich_tooltip, settings_checkbox_tip,
-    settings_row_tooltip, settings_section_header, tip, tooltip_badge, ThemePalette,
+    settings_row_tooltip, settings_section_header, tip, ThemePalette,
 };
 use egui::{RichText, Ui};
 
@@ -37,21 +37,9 @@ impl ControlUi {
                 theme,
             );
             ui.add_space(4.0);
-            let bots_label = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let resp = ui.label(
-                        RichText::new(tr(language, "custom_bots")).size(12.5).color(theme.text),
-                    );
-                    tooltip_badge(
-                        ui,
-                        tr(language, "tip_custom_bots_title"),
-                        tr(language, "tip_custom_bots_desc"),
-                        theme,
-                    );
-                    resp
-                })
-                .inner;
+            let bots_label = ui.label(
+                RichText::new(tr(language, "custom_bots")).size(12.5).color(theme.text),
+            );
             rich_tooltip(&bots_label, tr(language, "tip_custom_bots_title"), tr(language, "tip_custom_bots_desc"));
             let w = ui.available_width();
             let custom = ui.add_sized(
@@ -93,19 +81,7 @@ impl ControlUi {
         // ---- Ignored users ----------------------------------------------
         elevated_card(ui, theme, |ui| {
             settings_section_header(ui, tr(language, "ignored_section"), theme);
-            let hint = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let resp = ui.label(RichText::new(tr(language, "ignored_hint")).size(11.5).color(theme.muted));
-                    tooltip_badge(
-                        ui,
-                        tr(language, "tip_ignored_users_title"),
-                        tr(language, "tip_ignored_users_desc"),
-                        theme,
-                    );
-                    resp
-                })
-                .inner;
+            let hint = ui.label(RichText::new(tr(language, "ignored_hint")).size(11.5).color(theme.muted));
             rich_tooltip(&hint, tr(language, "tip_ignored_users_title"), tr(language, "tip_ignored_users_desc"));
             ui.horizontal(|ui| {
                 let ign = ui.text_edit_singleline(&mut self.ignored_input);
@@ -154,19 +130,7 @@ impl ControlUi {
                 &mut self.draft.filters.highlight_color,
                 theme,
             );
-            let kw_label = ui
-                .horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let resp = ui.label(tr(language, "highlight_keywords"));
-                    tooltip_badge(
-                        ui,
-                        tr(language, "tip_highlight_keywords_title"),
-                        tr(language, "tip_highlight_keywords_desc"),
-                        theme,
-                    );
-                    resp
-                })
-                .inner;
+            let kw_label = ui.label(tr(language, "highlight_keywords"));
             rich_tooltip(
                 &kw_label,
                 tr(language, "tip_highlight_keywords_title"),
@@ -211,6 +175,9 @@ fn color_field(
     value: &mut String,
     theme: ThemePalette,
 ) {
+    // `theme` is only used for the label/hint palette; the row itself uses the
+    // surrounding card's styling.
+    let _ = theme;
     let mut rgb = hex_to_srgb(value);
     ui.horizontal(|ui| {
         ui.push_id(("color_field", label), |ui| {
@@ -221,7 +188,6 @@ fn color_field(
         let resp = ui.label(label);
         if let Some((title, description)) = tooltip {
             rich_tooltip(&resp, title, description);
-            tooltip_badge(ui, title, description, theme);
         }
         ui.label(RichText::new(value.clone()).monospace());
     });

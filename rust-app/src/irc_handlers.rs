@@ -8,8 +8,9 @@ use crate::model::{
 use crate::sanitize::{
     censor_profanity, format_duration, has_highlight, mention_names,
     is_bot_message, is_invisible_tag_char, is_user_ignored,
-    parse_bot_list, parse_emotes_tag, process_chat_commands, reply_mention_prefix_len,
-    sanitize_color, sanitize_message, sanitize_plain_segment, sanitize_username, valid_emote_id,
+    parse_bot_list, parse_emotes_tag, parse_unicode_emojis, process_chat_commands,
+    reply_mention_prefix_len, sanitize_color, sanitize_message,
+    sanitize_plain_segment, sanitize_username, valid_emote_id,
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -65,15 +66,38 @@ fn system(handle: &AppHandle, text: impl Into<String>, style: SystemStyle) {
 /// ranges out *first* and only strip invisible characters from the remaining
 /// plain-text segments, so an emote such as `dearheSemaK\u{034F}rik` is
 /// replaced whole and never leaves trailing `"ik"` characters behind.
+///
+/// When `graphical_emojis` is enabled, standard Unicode emoji clusters inside
+/// the plain-text segments are additionally emitted as inline `twemoji:` emote
+/// tokens (colorful PNGs, like Twitch web chat). With the setting disabled the
+/// text is left untouched so egui renders the regular font glyphs.
 fn assemble_chat_text(
     raw: &str,
     raw_emotes: &[(usize, usize, String)],
+    graphical_emojis: bool,
 ) -> (String, Vec<(usize, usize, String)>) {
     const LIMIT: usize = 500;
     let raw_chars: Vec<char> = raw.chars().collect();
     let mut out = String::with_capacity(raw.len());
     let mut out_emotes = Vec::with_capacity(raw_emotes.len());
     let mut cursor = 0usize;
+
+    // Append one plain-text segment, collecting any inline Unicode emoji
+    // tokens with ranges rebased onto the assembled output text.
+    let push_segment = |out: &mut String,
+                        out_emotes: &mut Vec<(usize, usize, String)>,
+                        segment: &str| {
+        if graphical_emojis {
+            let base = out.chars().count();
+            let (text, emoji_tokens) = parse_unicode_emojis(&sanitize_plain_segment(segment));
+            out.push_str(&text);
+            for (start, end, id) in emoji_tokens {
+                out_emotes.push((base + start, base + end, id));
+            }
+        } else {
+            out.push_str(&sanitize_plain_segment(segment));
+        }
+    };
 
     for (start, end, id) in raw_emotes {
         let start = (*start).min(raw_chars.len());
@@ -83,7 +107,7 @@ fn assemble_chat_text(
         }
         if start > cursor {
             let segment: String = raw_chars[cursor..start].iter().collect();
-            out.push_str(&sanitize_plain_segment(&segment));
+            push_segment(&mut out, &mut out_emotes, &segment);
         }
         let clean_emote: String = raw_chars[start..end]
             .iter()
@@ -101,8 +125,11 @@ fn assemble_chat_text(
     }
     if cursor < raw_chars.len() {
         let segment: String = raw_chars[cursor..].iter().collect();
-        out.push_str(&sanitize_plain_segment(&segment));
+        push_segment(&mut out, &mut out_emotes, &segment);
     }
+    // Inline emoji tokens can only be appended after Twitch emote ranges, so a
+    // final stable sort keeps every range ordered and non-overlapping.
+    out_emotes.sort_by_key(|item| item.0);
     // Final length guard: keep ranges aligned with the truncated text.
     let max = LIMIT * 2;
     if out.chars().count() > max {
@@ -272,7 +299,11 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         }
     }
 
-    let (mut text, mut emotes) = assemble_chat_text(&body_raw, &raw_emotes);
+    let (mut text, mut emotes) = assemble_chat_text(
+        &body_raw,
+        &raw_emotes,
+        state.overlay.graphical_emojis,
+    );
     // 7TV channel emotes: match whole words not already covered by a Twitch emote.
     let seventv_map = state.seventv_emotes.clone();
     if !seventv_map.is_empty() {
@@ -335,9 +366,16 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
         text = "[GIFT] [\u{43D}\u{430}\u{433}\u{440}\u{430}\u{434}\u{430} \u{430}\u{43A}\u{442}\u{438}\u{432}\u{438}\u{440}\u{43E}\u{432}\u{430}\u{43D}\u{430}]".to_owned();
     } else if twitch_highlight {
         // Twitch prepends `* ` to highlighted messages; the compact badge in the
-        // chat card replaces that marker.
+        // chat card replaces that marker. Emote/emoji ranges are rebased so
+        // inline images stay aligned with the shortened text.
         if let Some(stripped) = text.strip_prefix("* ") {
+            let prefix = 2usize;
             text = stripped.to_owned();
+            emotes.retain(|(s, _, _)| *s >= prefix);
+            for (s, e, _) in emotes.iter_mut() {
+                *s -= prefix;
+                *e -= prefix;
+            }
         }
     }
 
@@ -411,7 +449,11 @@ pub fn privmsg(handle: &AppHandle, line: &IrcLine) {
     let auto_translate = state.app.auto_translate;
     let language_ru = state.app.language == "ru";
 
-    let (censored_text, censored_ranges) = if emotes.is_empty() && censor_enabled {
+    // Censoring is skipped for messages with real emotes (the word boundaries
+    // are unreliable there). Inline Unicode emoji tokens do not affect text
+    // boundaries, so they must not disable the profanity filter.
+    let has_real_emotes = emotes.iter().any(|(_, _, id)| !id.starts_with("twemoji:"));
+    let (censored_text, censored_ranges) = if !has_real_emotes && censor_enabled {
         censor_profanity(&text)
     } else {
         (text.clone(), Vec::new())

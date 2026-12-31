@@ -195,6 +195,10 @@ pub struct OverlayConfig {
     /// Preserve the leading `@<reply_user> ` mention on Twitch reply messages.
     #[serde(default)]
     pub keep_reply_mention: bool,
+    /// Render standard Unicode emojis as colorful Twemoji images (like Twitch
+    /// web chat). When disabled, plain monochrome font glyphs are kept.
+    #[serde(default = "default_true")]
+    pub graphical_emojis: bool,
 }
 
 impl Default for OverlayConfig {
@@ -233,6 +237,7 @@ impl Default for OverlayConfig {
             chat_role_filter: ChatRoleFilter::All,
             emote_display_mode: EmoteDisplayMode::All,
             keep_reply_mention: false,
+            graphical_emojis: true,
         }
     }
 }

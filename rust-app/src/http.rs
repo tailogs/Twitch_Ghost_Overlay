@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 const MAX_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLIP_BYTES: u64 = 1024 * 1024 * 1024;
-const USER_AGENT: &str = "TwitchGhostOverlay/2.3.4";
+const USER_AGENT: &str = "TwitchGhostOverlay/2.3.5";
 /// Fast public Twitch user lookup (no token). Used to reject non-existent
 /// channels before opening an IRC session.
 const TWITCH_USER_LOOKUP_URL: &str = "https://api.ivr.fi/v2/twitch/user?login=";
@@ -32,6 +32,10 @@ const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 const GIPHY_TRANSLATE_URL: &str = "https://api.giphy.com/v1/gifs/translate";
 const GIPHY_API_KEY: &str = "dc6zaTOxFJmzC";
 const GIPHY_MEDIA_BASE: &str = "https://media.giphy.com/media/";
+/// Colorful Twemoji PNGs (72x72) used for inline Unicode emoji rendering, so
+/// standard emojis look exactly like Twitch web chat. Asset names are lowercase
+/// hex codepoints joined by `-`.
+const TWEMOJI_BASE: &str = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/";
 const CLIP_METADATA_QUERY: &str =
     "query Clip($slug: ID!) { clip(slug: $slug) { title thumbnailURL } }";
 const VIDEO_ACCESS_TOKEN_HASH: &str =
@@ -74,6 +78,11 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                 if emote_cache.contains_key(&id) {
                     continue;
                 }
+                // Inline Unicode emojis are resolved from the Twemoji CDN and
+                // cached under their `twemoji:` synthetic id. A 404 or a decode
+                // failure simply never emits an event, so the overlay keeps
+                // showing the original Unicode text glyph instead.
+                let is_twemoji = id.starts_with("twemoji:");
                 let cached_path = safe_cache_path(&cache_dir, &id);
                 let bytes = match cached_path.as_ref().and_then(|path| fs::read(path).ok()) {
                     Some(bytes) if valid_image(&bytes) => Some(bytes),
@@ -86,7 +95,10 @@ pub async fn run(handle: AppHandle, mut commands: mpsc::Receiver<ControlCommand>
                     if let Some(path) = &cached_path {
                         let _ = fs::write(path, &bytes);
                     }
-                    if emote_cache.len() >= 256 {
+                    // Emoji PNGs are tiny but numerous: keep their own bound so
+                    // a busy chat cannot evict every real channel emote.
+                    let cache_limit = if is_twemoji { 512 } else { 256 };
+                    if emote_cache.len() >= cache_limit {
                         emote_cache.clear();
                     }
                     emote_cache.insert(id.clone(), bytes.clone());
@@ -259,6 +271,10 @@ fn safe_cache_path(dir: &std::path::Path, id: &str) -> Option<PathBuf> {
 }
 
 fn emote_url_for_id(id: &str) -> String {
+    if let Some(name) = id.strip_prefix("twemoji:") {
+        // Twemoji 72x72 PNG, e.g. `twemoji:1f973` or `twemoji:2764-fe0f`.
+        return format!("{}{}.png", TWEMOJI_BASE, name);
+    }
     if let Some(rest) = id.strip_prefix("7tv:") {
         // 7TV CDN: 1x.webp (small, fits overlay). 
         return format!("{}{}{}", SEVENTV_CDN, rest, "/1x.webp");
